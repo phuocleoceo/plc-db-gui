@@ -5,9 +5,9 @@ use mongodb::options::{ClientOptions, FindOptions};
 use mongodb::Client;
 use plc_db_core::{
     ColumnMeta, ConnectionConfig, ConnectionTestResult, DatabaseEngine, DatabaseInfo, DbDriver,
-    DbError, DbResult, DbSession, DbValue, ExplainResult, MongoCollectionInfo, MongoDocumentsPage,
-    MongoQueryRequest, QueryResult, SchemaCache, SchemaInfo, TableDataRequest, TableKind,
-    TableStructure, TableSummary,
+    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, MongoCollectionInfo,
+    MongoDocumentsPage, MongoQueryRequest, QueryResult, SchemaCache, SchemaInfo, TableDataRequest,
+    TableKind, TableStructure, TableSummary,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -217,6 +217,10 @@ impl DbSession for MongoSession {
             database: Some(database.unwrap_or(&self.default_db).to_string()),
             schemas: vec![],
             tables: vec![],
+            version: 1,
+            partial: false,
+            error: None,
+            table_hashes: std::collections::HashMap::new(),
         })
     }
 
@@ -224,6 +228,7 @@ impl DbSession for MongoSession {
         &self,
         command_json: &str,
         cancel: CancellationToken,
+        _limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
         let start = Instant::now();
         let cmd_doc = parse_json_doc(Some(command_json))?;
@@ -253,9 +258,11 @@ impl DbSession for MongoSession {
             rows: vec![vec![DbValue::Json(pretty)]],
             rows_affected: None,
             total_rows: Some(1),
+            total_rows_estimated: false,
             elapsed_ms: start.elapsed().as_millis() as u64,
             has_more: false,
             message: None,
+            result_id: None,
         }])
     }
 
@@ -339,9 +346,11 @@ impl DbSession for MongoSession {
             rows,
             rows_affected: None,
             total_rows: None,
+            total_rows_estimated: false,
             elapsed_ms: start.elapsed().as_millis() as u64,
             has_more: false,
             message: None,
+            result_id: None,
         })
     }
 

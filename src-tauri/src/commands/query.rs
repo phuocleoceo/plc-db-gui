@@ -1,20 +1,27 @@
 use crate::state::AppState;
 use chrono::Utc;
 use plc_db_core::{
-    CellInspectorPayload, DangerCheckResult, DbError, DbValue, EnvironmentTag, ErrorPayload,
-    ExecuteScriptRequest, ExplainResult, MongoDocumentsPage, MongoQueryRequest,
-    QueryExecutionEvent, QueryExecutionMode, QueryHistoryEntry, QueryResult, RedisValuePayload,
+    CellInspectorPayload, CellRange, ColumnFilter, CopyFormat, DangerCheckResult, DbError, DbValue,
+    EnvironmentTag, ErrorPayload, ExecuteScriptRequest, ExplainResult, FetchLimits,
+    MongoDocumentsPage, MongoQueryRequest, QueryExecutionEvent, QueryExecutionMode,
+    QueryHistoryEntry, QueryResult, RedisValuePayload, ResultRowsPage, TableCountResult,
     TableDataRequest,
 };
 use plc_db_sql::{
     build_order_by_clause, build_where_clause, check_dangerous_sql, format_sql,
-    split_sql_statements, statement_at_cursor, SqlDialect, SqlStatementSpan,
+    is_read_only_sql_statement, split_sql_statements, statement_at_cursor,
+    validate_filter_expression as validate_filter_expr_sql, FilterValidationResult, SqlDialect,
+    SqlStatementSpan,
 };
 use std::collections::BTreeMap;
 use std::time::Instant;
 use tauri::ipc::Channel;
 use tauri::State;
 use uuid::Uuid;
+
+/// Initial row window pushed inline over IPC when a result set is stored in `ResultStore` (U-02).
+/// Remaining rows are fetched lazily by the frontend virtualized grid via `get_result_rows`.
+const INITIAL_INLINE_WINDOW: usize = 500;
 
 #[tauri::command]
 #[specta::specta]
@@ -29,6 +36,10 @@ pub async fn execute_script(
         .map_err(ErrorPayload::from)?;
     let config = state
         .get_session_config(&request.session_id)
+        .await
+        .map_err(ErrorPayload::from)?;
+    let is_read_only = state
+        .is_session_read_only(&request.session_id)
         .await
         .map_err(ErrorPayload::from)?;
     let dialect = SqlDialect::from(session.engine());
@@ -64,7 +75,16 @@ pub async fn execute_script(
         return Ok(());
     }
 
-    // Production safety guard
+    // Read-Only enforcement in Rust (cannot be bypassed by UI or leading SQL comments, U-03)
+    if is_read_only && session.engine().is_sql() {
+        for span in &spans {
+            if !is_read_only_sql_statement(&span.sql) {
+                return Err(DbError::ReadOnly.into());
+            }
+        }
+    }
+
+    // Server-side Production safety guard (defense-in-depth alongside UI pre-check, U-03)
     if session.engine().is_sql()
         && config.environment == EnvironmentTag::Prod
         && !request.confirm_dangerous
@@ -78,8 +98,9 @@ pub async fn execute_script(
         if check.is_dangerous {
             return Err(ErrorPayload {
                 code: "DANGEROUS_PROD_QUERY".into(),
-                message: "Destructive query detected on Production connection; confirmation required."
-                    .into(),
+                message:
+                    "Destructive query detected on Production connection; confirmation required."
+                        .into(),
                 line: check.warnings.first().map(|w| w.line),
                 col: None,
                 detail: serde_json::to_string(&check.warnings).ok(),
@@ -87,26 +108,13 @@ pub async fn execute_script(
         }
     }
 
-    // Block write statements on Read-Only connections
-    if config.read_only && session.engine().is_sql() {
-        for span in &spans {
-            let up = span.sql.trim_start().to_uppercase();
-            if !(up.starts_with("SELECT")
-                || up.starts_with("WITH")
-                || up.starts_with("SHOW")
-                || up.starts_with("EXPLAIN")
-                || up.starts_with("PRAGMA")
-                || up.starts_with("DESCRIBE"))
-            {
-                return Err(DbError::ReadOnly.into());
-            }
-        }
-    }
-
     let cancel = state.register_execution(&request.execution_id).await;
     let total_start = Instant::now();
     let mut executed_count = 0u32;
     let mut was_cancelled = false;
+    let fetch_limits = FetchLimits {
+        max_rows: request.max_rows_per_result,
+    };
 
     for (idx, span) in spans.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -122,22 +130,47 @@ pub async fn execute_script(
         });
 
         let stmt_start = Instant::now();
-        match session.execute_statement(&span.sql, cancel.clone()).await {
+        // U-01: Streaming row limit is pushed directly into driver `execute_statement`
+        match session
+            .execute_statement(&span.sql, cancel.clone(), fetch_limits)
+            .await
+        {
             Ok(result_sets) => {
                 executed_count += 1;
                 let elapsed = stmt_start.elapsed().as_millis() as u64;
                 let mut total_affected = None;
                 for (rs_idx, mut rs) in result_sets.into_iter().enumerate() {
-                    if let Some(max_rows) = request.max_rows_per_result {
-                        if rs.rows.len() > max_rows as usize {
-                            rs.rows.truncate(max_rows as usize);
-                            rs.has_more = true;
-                        }
-                    }
                     if rs.rows_affected.is_some() {
                         total_affected = rs.rows_affected;
                     }
                     if !rs.columns.is_empty() {
+                        // U-02: Buffer rows in Rust `ResultStore` and ship an initial window over IPC
+                        let loaded_count = rs.rows.len();
+                        if total_affected.is_none() {
+                            total_affected = Some(loaded_count as u64);
+                        }
+                        let initial_rows = if loaded_count > INITIAL_INLINE_WINDOW {
+                            rs.rows[..INITIAL_INLINE_WINDOW].to_vec()
+                        } else {
+                            rs.rows.clone()
+                        };
+                        let result_id = state
+                            .result_store
+                            .create_buffer(
+                                request.session_id.clone(),
+                                Some(span.sql.clone()),
+                                rs.columns.clone(),
+                                rs.rows,
+                                rs.has_more,
+                                rs.elapsed_ms,
+                            )
+                            .await
+                            .ok();
+                        rs.rows = initial_rows;
+                        rs.total_rows = Some(loaded_count as u64);
+                        rs.total_rows_estimated = rs.has_more;
+                        rs.result_id = result_id;
+
                         let _ = on_event.send(QueryExecutionEvent::ResultSetReady {
                             statement_index: stmt_index,
                             result_set_index: rs_idx as u32,
@@ -179,11 +212,23 @@ pub async fn execute_script(
             Err(err) => {
                 let elapsed = stmt_start.elapsed().as_millis() as u64;
                 let payload = ErrorPayload::from(err);
+                // U-25: Translate statement-relative line/col into full editor document line/col
+                let mapped_line = match payload.line {
+                    Some(rel_line) if rel_line >= 1 => {
+                        Some(span.start_line.saturating_add(rel_line - 1))
+                    }
+                    _ => Some(span.start_line),
+                };
+                let mapped_col = match (payload.line, payload.col) {
+                    (Some(1), Some(rel_col)) => Some(span.start_col.saturating_add(rel_col - 1)),
+                    (_, Some(rel_col)) => Some(rel_col),
+                    _ => Some(span.start_col),
+                };
                 let _ = on_event.send(QueryExecutionEvent::StatementError {
                     statement_index: stmt_index,
                     message: payload.message.clone(),
-                    line: payload.line.or(Some(span.start_line)),
-                    col: payload.col.or(Some(span.start_col)),
+                    line: mapped_line,
+                    col: mapped_col,
                 });
                 let _ = state.store.record_history(&QueryHistoryEntry {
                     id: Uuid::new_v4().to_string(),
@@ -214,6 +259,116 @@ pub async fn execute_script(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn get_result_rows(
+    state: State<'_, AppState>,
+    result_id: String,
+    offset: u32,
+    limit: u32,
+) -> Result<ResultRowsPage, ErrorPayload> {
+    state
+        .result_store
+        .get_rows(&result_id, offset as usize, (limit as usize).clamp(1, 5_000))
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn fetch_more_result_rows(
+    state: State<'_, AppState>,
+    result_id: String,
+    additional_rows: u32,
+) -> Result<ResultRowsPage, ErrorPayload> {
+    let handle = state
+        .result_store
+        .get_buffer_handle(&result_id)
+        .await
+        .map_err(ErrorPayload::from)?;
+
+    let (session_id, source_sql, current_loaded) = {
+        let guard = handle.lock().await;
+        (
+            guard.session_id.clone(),
+            guard.source_sql.clone(),
+            guard.total_loaded(),
+        )
+    };
+
+    let sql = source_sql.ok_or_else(|| ErrorPayload {
+        code: "INVALID_STATE".into(),
+        message: "Cannot fetch more rows: source SQL is unavailable".into(),
+        line: None,
+        col: None,
+        detail: None,
+    })?;
+
+    let session = state
+        .get_session(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?;
+    let new_limit = (current_loaded as u32).saturating_add(additional_rows.clamp(100, 100_000));
+    let mut sets = session
+        .execute_statement(
+            &sql,
+            tokio_util::sync::CancellationToken::new(),
+            FetchLimits {
+                max_rows: Some(new_limit),
+            },
+        )
+        .await
+        .map_err(ErrorPayload::from)?;
+
+    let rs = sets.pop().ok_or_else(|| ErrorPayload {
+        code: "QUERY_FAILED".into(),
+        message: "Query returned no result set".into(),
+        line: None,
+        col: None,
+        detail: None,
+    })?;
+
+    let mut guard = handle.lock().await;
+    guard
+        .replace_rows(rs.rows, rs.has_more)
+        .map_err(ErrorPayload::from)?;
+    let rows = guard
+        .get_slice(current_loaded, INITIAL_INLINE_WINDOW)
+        .map_err(ErrorPayload::from)?;
+    Ok(ResultRowsPage {
+        result_id: guard.result_id.clone(),
+        offset: current_loaded as u32,
+        rows,
+        total_loaded: guard.total_loaded() as u32,
+        has_more: guard.has_more,
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn release_result(
+    state: State<'_, AppState>,
+    result_id: String,
+) -> Result<bool, ErrorPayload> {
+    Ok(state.result_store.release(&result_id).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn copy_result_range(
+    state: State<'_, AppState>,
+    result_id: String,
+    ranges: Vec<CellRange>,
+    format: CopyFormat,
+    table_name: Option<String>,
+) -> Result<String, ErrorPayload> {
+    state
+        .result_store
+        .copy_ranges(&result_id, &ranges, format, table_name.as_deref())
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn query_table_page(
     state: State<'_, AppState>,
     session_id: String,
@@ -240,6 +395,45 @@ pub async fn query_table_page(
         .await;
     state.unregister_execution(&execution_id).await;
     res.map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn count_table_rows(
+    state: State<'_, AppState>,
+    session_id: String,
+    schema: Option<String>,
+    table: String,
+    filters: Vec<ColumnFilter>,
+    exact: bool,
+    timeout_ms: Option<u64>,
+) -> Result<TableCountResult, ErrorPayload> {
+    // Route background counts through meta_session when available so grid navigation stays snappy
+    let session = state
+        .get_meta_session(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?;
+    let dialect = SqlDialect::from(session.engine());
+    let where_clause = build_where_clause(&filters, dialect).map_err(ErrorPayload::from)?;
+    session
+        .count_table_rows(
+            schema.as_deref(),
+            &table,
+            where_clause.as_deref(),
+            exact,
+            timeout_ms.unwrap_or(3_000),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn validate_filter_expression(
+    expression: String,
+) -> Result<FilterValidationResult, ErrorPayload> {
+    Ok(validate_filter_expr_sql(&expression))
 }
 
 #[tauri::command]
@@ -319,6 +513,13 @@ pub async fn redis_set_key(
     value: RedisValuePayload,
     ttl_seconds: Option<i64>,
 ) -> Result<(), ErrorPayload> {
+    if state
+        .is_session_read_only(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?
+    {
+        return Err(DbError::ReadOnly.into());
+    }
     let session = state
         .get_session(&session_id)
         .await
@@ -336,6 +537,13 @@ pub async fn redis_delete_key(
     session_id: String,
     key: String,
 ) -> Result<u64, ErrorPayload> {
+    if state
+        .is_session_read_only(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?
+    {
+        return Err(DbError::ReadOnly.into());
+    }
     let session = state
         .get_session(&session_id)
         .await
@@ -369,6 +577,13 @@ pub async fn mongo_insert_document(
     collection: String,
     document_json: String,
 ) -> Result<String, ErrorPayload> {
+    if state
+        .is_session_read_only(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?
+    {
+        return Err(DbError::ReadOnly.into());
+    }
     let session = state
         .get_session(&session_id)
         .await
@@ -389,6 +604,13 @@ pub async fn mongo_replace_document(
     id_json: String,
     document_json: String,
 ) -> Result<u64, ErrorPayload> {
+    if state
+        .is_session_read_only(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?
+    {
+        return Err(DbError::ReadOnly.into());
+    }
     let session = state
         .get_session(&session_id)
         .await
@@ -408,6 +630,13 @@ pub async fn mongo_delete_document(
     collection: String,
     id_json: String,
 ) -> Result<u64, ErrorPayload> {
+    if state
+        .is_session_read_only(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?
+    {
+        return Err(DbError::ReadOnly.into());
+    }
     let session = state
         .get_session(&session_id)
         .await

@@ -3,6 +3,8 @@
 > **Mục tiêu:** Xây dựng một ứng dụng desktop quản trị cơ sở dữ liệu (SQL & NoSQL) lấy cảm hứng từ những phần cốt lõi tốt nhất của **DbGate**, sử dụng **Tauri v2** (toàn bộ lõi kết nối, xử lý dữ liệu và bảo mật viết bằng **Rust**, giao diện WebView bằng **React 19 + TypeScript**), hỗ trợ đầy đủ **Linux, Windows và macOS**.
 >
 > **Nguyên tắc thiết kế:** Tập trung sâu vào các tác vụ hàng ngày của lập trình viên/DBA (quản lý kết nối, duyệt & sửa dữ liệu, viết & chạy script SQL, xem/sửa schema, import/export) — chủ động loại bỏ các phần cồng kềnh ít dùng như hệ thống dynamic plugin, theme marketplace, cloud sync, web portal hay AI chat.
+>
+> **Accessibility (U-30):** Toàn bộ giao diện tuân thủ ngữ nghĩa chuẩn (`tree`/`treeitem`, `grid`/`row`/`gridcell` kèm `aria-rowcount`/`aria-colcount`, `tablist`/`tab`), dùng `<button>` cho mọi thao tác bấm, giữ vòng focus rõ ràng (`:focus-visible`), container toast dùng `aria-live="polite"`, và đảm bảo độ tương phản WCAG AA (>= 4.5:1) trên cả Light và Dark theme.
 
 ---
 
@@ -21,18 +23,22 @@
    - Tìm kiếm mờ (fuzzy search) nhanh theo tên bảng/đối tượng.
    - Menu ngữ cảnh nhanh: `Select Top 100`, `View Structure`, `Show DDL`, `Export Data`, `Truncate`, `Drop`, `Copy Name`.
 3. **Data Grid (Duyệt, Lọc & Chỉnh Sửa Dữ Liệu)**
-   - Virtual Scrolling mượt mà cho bảng dữ liệu lớn kết hợp phân trang (`LIMIT/OFFSET`) hoặc streaming.
-   - Lọc dữ liệu trực tiếp theo từng cột (cú pháp lọc kiểu Excel như `=10`, `>100`, `~abc`, `NULL`, `IN (...)`) và sắp xếp đa cột (`ORDER BY`).
-   - **Chỉnh sửa dữ liệu tại chỗ (Inline Edit) theo cơ chế Changeset:** Đánh dấu rõ các ô bị sửa / dòng thêm mới / dòng xóa, hỗ trợ **Preview SQL Script** trước khi bấm Commit, hoặc Rollback/Discard toàn bộ thay đổi chưa lưu.
-   - Cell Inspector xem/sửa giá trị dài (Text, JSON format đẹp, Binary/Hex, `NULL`).
-   - Sao chép nhanh dữ liệu (Copy cell, Copy row dạng CSV / JSON / SQL `INSERT`).
+   - Virtual Scrolling mượt mà cho cả **hàng và cột** (`useVirtualizer` 2 chiều kết hợp tự đo độ rộng cột bằng `canvas.measureText` trên 20 dòng đầu và prefix-sum layout), phân trang Keyset (khi sort theo PK) hoặc `LIMIT/OFFSET` và cửa sổ dòng từ `ResultStore`.
+   - **Vùng chọn dạng range (`CellRange`):** Lưu selection bằng danh sách hình chữ nhật `{ r1, c1, r2, c2 }` (kiểm tra `O(số range)` thay vì lưu từng ô), hỗ trợ Shift+mũi tên, Ctrl/Cmd+A, Ctrl/Cmd+click; copy vùng lớn (>1000 ô) xử lý trực tiếp tại Rust (`copy_result_range`) với nhiều định dạng (TSV, CSV, JSON, Markdown, SQL `INSERT`/`UPDATE`).
+   - **Đếm dòng thông minh:** Không chạy `COUNT(*)` mỗi lần đổi trang — ưu tiên ước lượng catalog (`pg_class.reltuples`, `information_schema.TABLES.TABLE_ROWS`, `sys.dm_db_partition_stats`) hiển thị dạng `~1.2M rows` kèm nút **Count exact** chạy nền có timeout (`3s`).
+   - Lọc dữ liệu trực tiếp theo từng cột (cú pháp lọc kiểu Excel như `=10`, `>100`, `~abc`, `NULL`, `IN (...)`, `BETWEEN ... AND ...`) kèm kiểm tra lỗi cú pháp ngay tại chỗ (chặn áp dụng filter lỗi) và sắp xếp đa cột (`ORDER BY`).
+   - **Chỉnh sửa dữ liệu tại chỗ (Inline Edit) theo cơ chế Changeset:** Đánh dấu rõ các ô bị sửa / dòng thêm mới / dòng xóa, hỗ trợ **Preview SQL Script** trước khi bấm Commit (`Cmd/Ctrl + S`), Revert từng dòng / Undo (`Cmd/Ctrl + Z`), hoặc Revert toàn bộ; cảnh báo rõ và khóa sửa khi bảng không có Primary Key.
+   - Cell Inspector xem/sửa giá trị dài (Text, JSON format đẹp, Binary/Hex, `NULL` tách biệt hoàn toàn với chuỗi rỗng `""`).
    - Nhảy nhanh theo khóa ngoại (Foreign Key lookup / jump).
 4. **SQL / Script Editor & Query Runner**
-   - Làm việc đa tab (Multi-tab) và chia màn hình (Split pane).
-   - Syntax highlighting theo từng SQL dialect, format SQL, **Autocomplete thông minh** dựa trên metadata schema đã cache (tên bảng, cột, alias, từ khóa).
-   - Thực thi linh hoạt: Chạy toàn bộ script, chạy câu lệnh tại vị trí con trỏ, hoặc chạy vùng đang bôi đen.
-   - Hỗ trợ **Multiple Result Sets** (nhiều bảng kết quả từ 1 script), tab **Messages / Logs** (thời gian chạy, số dòng bị ảnh hưởng, vị trí lỗi `line:col`), và nút **Cancel Query** thực sự hủy truy vấn phía DB server.
-   - **Query History** (lịch sử câu lệnh đã chạy) và **Saved Scripts** (lưu script cục bộ theo thư mục/kết nối).
+   - Làm việc đa tab (Multi-tab, preview tab kiểu VS Code, tab overflow dropdown, giữ 5 tab LRU gần nhất, mở lại tab đã đóng `Shift+Cmd/Ctrl+T`) và chia màn hình (Split pane).
+   - Syntax highlighting theo từng SQL dialect, format SQL, **Autocomplete thông minh** dựa trên metadata schema tăng dần có `version` (chỉ phân tích câu lệnh hiện tại, build index 1 lần mỗi `version`).
+   - **Phím tắt an toàn (U-04):**
+     - `Cmd/Ctrl + Enter`: Chạy **vùng đang bôi đen**, nếu không bôi đen thì chạy **câu lệnh tại con trỏ** (highlight thoáng qua 300ms); không bao giờ âm thầm chạy toàn bộ script nếu con trỏ không nằm trên câu lệnh nào.
+     - `Shift + Cmd/Ctrl + Enter`: Chạy **toàn bộ script**.
+   - Kiểm tra SQL nguy hiểm (`check_sql_safety`) nối thẳng vào luồng chạy theo môi trường (Prod bắt gõ lại tên object với `DROP`/`TRUNCATE`, Staging hỏi xác nhận, Dev hỏi với `DELETE`/`UPDATE` thiếu `WHERE`); Read-Only chặn chặt tại tầng Rust.
+   - Hỗ trợ **Multiple Result Sets**, gạch chân lỗi SQL đúng `line:col` bằng `@codemirror/lint`, toast lỗi không tự tắt kèm "Copy details", tab **Messages / Logs**, và nút **Cancel** (`Esc`) thực sự hủy truy vấn phía DB server mà vẫn giữ session sống.
+   - **Query History** theo từng kết nối (tối đa 1000 mục/connection, có tìm kiếm, thời gian chạy, số dòng, trạng thái) và **Saved Scripts**.
    - Hỗ trợ chạy `EXPLAIN` xem query plan dạng text/JSON.
 5. **Quản lý Cấu trúc Bảng (Schema / DDL)**
    - Xem và chỉnh sửa cấu trúc bảng: Columns, Data Types, Nullable, Default, Primary Key, Foreign Keys, Indexes, Unique Constraints.
@@ -159,12 +165,21 @@ plc-db-gui/
      - Import/Export file hàng triệu dòng → xử lý **hoàn toàn ở Rust** (đọc DB stream → ghi thẳng ra đĩa), chỉ gửi `ProgressEvent { rows_processed, bytes_written, elapsed_ms }` qua Channel về UI mỗi ~100ms.
 3. **Hủy truy vấn thực sự (Cancellation):**
    - Mỗi lần chạy query sinh một `execution_id` gắn với `CancellationToken` trong `AppState`.
-   - Nút **Stop** gọi command `cancel_execution(execution_id)` → hủy Tokio task và gửi tín hiệu cancel trực tiếp xuống DB (`tokio_postgres::CancelToken`, `KILL QUERY` của MySQL, `sqlite3_interrupt` của SQLite).
+   - Nút **Cancel** (`Esc`) gọi command `cancel_execution(execution_id)` → hủy Tokio task và gửi tín hiệu cancel trực tiếp xuống DB (`tokio_postgres::CancelToken`, `KILL QUERY` của MySQL, `sqlite3_interrupt` của SQLite) trong khi giữ session sống.
+4. **Result Store tại Rust & API lấy dòng theo cửa sổ (U-02):**
+   - Kết quả query lớn được lưu trong `ResultStore` ở `plc-db-core` với **lock riêng cho từng buffer** (`Arc<Mutex<ResultBuffer>>`, không có global lock khi đọc).
+   - Khi vượt ngưỡng RAM (25.000 dòng), tự động spill ra file tạm có mảng chỉ mục offset `Vec<u64>` để đọc ngẫu nhiên theo `O(1)` seek.
+   - Frontend chỉ giữ cache LRU (~20 trang × 500 dòng) qua `get_result_rows(result_id, offset, limit)`, tải thêm bằng `fetch_more_result_rows`, copy lớn ở Rust bằng `copy_result_range`, và giải phóng RAM bằng `release_result` khi đóng tab/chạy lại.
+5. **Hai session riêng cho mỗi connection: `user_session` và `meta_session` (U-05):**
+   - `ActiveSessionEntry` tách biệt `user_session` (chạy query người dùng, phân trang bảng) và `meta_session` (mở lazy cho `list_*`, `get_table_structure`, `get_schema_cache`, `get_ddl`, `count_table_rows`).
+   - Nhờ đó, một câu lệnh nặng (`SELECT pg_sleep(30)`) không bao giờ làm treo Object Tree hay Autocomplete.
 
-### 4.2. Kiểu dữ liệu trung gian (`DbValue` trong `plc-db-core`)
-Để tránh mất độ chính xác số nguyên 64-bit (`BIGINT`) hoặc `DECIMAL` khi serialize JSON qua IPC sang JavaScript:
-- `Int64` vượt ngưỡng `Number.MAX_SAFE_INTEGER` (hoặc toàn bộ `Decimal`, `Bytes`, `Timestamp`) được truyền sang UI kèm type tag và chuỗi hiển thị chính xác (`DisplayValue`), đảm bảo khi sửa ô khác trong cùng dòng không bao giờ làm sai lệch dữ liệu gốc.
-- Các ô `Bytes`/Text rất lớn (>64KB) chỉ gửi bản xem trước (preview + kích thước) trên grid; chỉ tải toàn bộ nội dung khi người dùng mở **Cell Inspector**.
+### 4.2. Kiểu dữ liệu trung gian (`DbValue`), giới hạn tại driver & payload IPC
+- **Giới hạn số dòng ngay tại driver (`FetchLimits`, U-01):** Mọi driver SQL đều stream kết quả (`query_raw` ở Postgres, `result_set.stream` ở MySQL, `step()` ở SQLite/DuckDB, `QueryStream` ở MSSQL), đọc tối đa `max_rows + 1` dòng để xác định `has_more` rồi dừng/cancel ngay phía server — không bao giờ collect toàn bộ bảng lớn vào RAM.
+- **Định dạng payload IPC (`DbValue`, U-12):**
+  - `Int64` vượt ngưỡng `Number.MAX_SAFE_INTEGER` (cùng `Decimal`, `Bytes`, `Timestamp`) được truyền sang UI kèm type tag và chuỗi hiển thị chính xác, đảm bảo sửa ô khác không làm sai lệch dữ liệu gốc.
+  - Các ô `Bytes`/Text rất lớn (>64KB) chỉ gửi bản xem trước (preview + kích thước) trên grid; chỉ tải toàn bộ nội dung khi người dùng mở **Cell Inspector**.
+  - Các kết quả >500 dòng chỉ đẩy cửa sổ đầu tiên qua IPC `ResultSetReady`, phần còn lại đọc theo cửa sổ từ `ResultStore`; có thể tối ưu thêm bằng raw bytes/columnar nếu benchmark vượt 50ms/5000 dòng.
 
 ### 4.3. Cơ chế Changeset & An Toàn Dữ Liệu (Học hỏi từ DbGate)
 - Mọi thao tác sửa ô, thêm dòng, xóa dòng trên DataGrid được gom thành `TableChangeSet` (khóa theo Primary Key; cảnh báo rõ nếu bảng không có PK).
@@ -246,9 +261,19 @@ plc-db-gui/
 
 ---
 
-## 7. Tiêu Chí Thành Công (Success Metrics)
+## 7. Tiêu Chí Thành Công & Ngân Sách Hiệu Năng (Success Metrics)
 
-- **Dung lượng bộ cài:** `< 20MB` trên macOS/Windows/Linux (nhỏ hơn ~10 lần so với Electron).
+- **Dung lượng bộ cài:** `< 20MB` trên macOS/Windows/Linux (nhỏ hơn ~10 lần so với Electron); chunk JS khởi tạo `< 400KB` gzip.
 - **Thời gian khởi động (Cold start):** `< 800ms` trên cả 3 hệ điều hành.
-- **Mức tiêu thụ RAM:** `~80–180MB` khi mở nhiều tab dữ liệu/query; RAM tầng Rust giữ ổn định (`< 50MB` tăng thêm) khi streaming export bảng 1.000.000 dòng.
-- **Độ tin cậy & An toàn:** Hủy query treo hoạt động tức thì; chỉnh sửa dữ liệu luôn preview được SQL và bọc trong transaction; tự động lưu nháp (auto-save) các tab SQL chưa lưu khi đóng app.
+- **Mức tiêu thụ RAM:** `~80–180MB` khi mở nhiều tab dữ liệu/query; RAM tầng Rust giữ ổn định (`< 50MB` tăng thêm) khi streaming query/export bảng 10.000.000 dòng.
+- **Độ tin cậy & An toàn:** Hủy query treo hoạt động tức thì mà không rớt session; chỉnh sửa dữ liệu luôn preview được SQL và bọc trong transaction; kiểm tra SQL nguy hiểm chặn thao tác phá hoại trên Prod; tự động lưu nháp (auto-save có debounce) các tab SQL chưa lưu khi đóng app.
+
+| Chỉ số hiệu năng | Mục tiêu |
+|---|---|
+| Dòng đầu tiên của `SELECT *` bảng 10M dòng | `< 1s`, RSS Rust tăng `< 50MB` (U-01) |
+| Chuyển trang bảng 50M dòng | `< 200ms` (U-07, U-11) |
+| Cuộn grid 100k dòng × 80 cột | `60fps`, số DOM node không tăng theo số dòng (U-08) |
+| Chọn tất cả rồi copy 100k dòng | chọn `< 16ms`, copy `< 1s` qua Rust `ResultStore` (U-06) |
+| Object Tree 10k bảng: mở schema / gõ ô lọc | `< 100ms` / `< 16ms` mỗi lần gõ phím (U-09) |
+| Autocomplete trên schema 10k bảng | `< 30ms` mỗi lần gõ (U-10) |
+| Metadata phản hồi khi đang chạy query dài | Có — nhờ tách `meta_session` riêng (U-05) |

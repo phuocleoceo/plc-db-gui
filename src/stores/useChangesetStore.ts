@@ -1,14 +1,34 @@
 import { create } from "zustand";
 import type { DbValue, RowDelete, RowInsert, RowUpdate, TableChangeSet } from "../lib/bindings";
 
+interface ChangesetSnapshot {
+  updatesByPk: Record<string, RowUpdate>;
+  deletesByPk: Record<string, RowDelete>;
+  inserts: RowInsert[];
+}
+
 interface TabChangesetBucket {
   schema: string | null;
   table: string;
   primaryKeyColumns: string[];
-  /** Keyed by stable serialized PK JSON string */
+  /** Keyed by stable serialized PK JSON string — O(1) lookup */
   updatesByPk: Record<string, RowUpdate>;
   deletesByPk: Record<string, RowDelete>;
   inserts: RowInsert[];
+  /** Bounded undo stack for Mod+Z in DataGrid (U-26) */
+  undoStack: ChangesetSnapshot[];
+}
+
+const MAX_UNDO_DEPTH = 40;
+
+function pushUndo(bucket: TabChangesetBucket): ChangesetSnapshot[] {
+  const snap: ChangesetSnapshot = {
+    updatesByPk: bucket.updatesByPk,
+    deletesByPk: bucket.deletesByPk,
+    inserts: bucket.inserts,
+  };
+  const next = [...bucket.undoStack, snap];
+  return next.length > MAX_UNDO_DEPTH ? next.slice(next.length - MAX_UNDO_DEPTH) : next;
 }
 
 interface ChangesetStoreState {
@@ -27,6 +47,7 @@ interface ChangesetStoreState {
     newValue: DbValue,
   ) => void;
   toggleDeleteRow: (tabId: string, primaryKey: Record<string, DbValue>) => void;
+  revertRow: (tabId: string, primaryKey: Record<string, DbValue>) => void;
   addInsertedRow: (tabId: string, initialValues: Record<string, DbValue>) => string;
   updateInsertedRowCell: (
     tabId: string,
@@ -35,6 +56,7 @@ interface ChangesetStoreState {
     value: DbValue,
   ) => void;
   removeInsertedRow: (tabId: string, clientRowId: string) => void;
+  undoLast: (tabId: string) => boolean;
   discardTab: (tabId: string) => void;
   toTableChangeSet: (tabId: string) => TableChangeSet | null;
   getChangeCounts: (tabId: string) => { inserts: number; updates: number; deletes: number };
@@ -68,6 +90,7 @@ export const useChangesetStore = create<ChangesetStoreState>((set, get) => ({
             updatesByPk: {},
             deletesByPk: {},
             inserts: [],
+            undoStack: [],
           },
         },
       };
@@ -84,6 +107,7 @@ export const useChangesetStore = create<ChangesetStoreState>((set, get) => ({
           ...state.byTab,
           [tabId]: {
             ...bucket,
+            undoStack: pushUndo(bucket),
             updatesByPk: {
               ...bucket.updatesByPk,
               [pkKey]: {
@@ -110,7 +134,30 @@ export const useChangesetStore = create<ChangesetStoreState>((set, get) => ({
       return {
         byTab: {
           ...state.byTab,
-          [tabId]: { ...bucket, deletesByPk: nextDeletes },
+          [tabId]: { ...bucket, undoStack: pushUndo(bucket), deletesByPk: nextDeletes },
+        },
+      };
+    }),
+
+  revertRow: (tabId, primaryKey) =>
+    set((state) => {
+      const bucket = state.byTab[tabId];
+      if (!bucket) return state;
+      const pkKey = serializePk(primaryKey);
+      if (!bucket.updatesByPk[pkKey] && !bucket.deletesByPk[pkKey]) return state;
+      const nextUpdates = { ...bucket.updatesByPk };
+      const nextDeletes = { ...bucket.deletesByPk };
+      delete nextUpdates[pkKey];
+      delete nextDeletes[pkKey];
+      return {
+        byTab: {
+          ...state.byTab,
+          [tabId]: {
+            ...bucket,
+            undoStack: pushUndo(bucket),
+            updatesByPk: nextUpdates,
+            deletesByPk: nextDeletes,
+          },
         },
       };
     }),
@@ -125,6 +172,7 @@ export const useChangesetStore = create<ChangesetStoreState>((set, get) => ({
           ...state.byTab,
           [tabId]: {
             ...bucket,
+            undoStack: pushUndo(bucket),
             inserts: [...bucket.inserts, { clientRowId, values: initialValues }],
           },
         },
@@ -142,6 +190,7 @@ export const useChangesetStore = create<ChangesetStoreState>((set, get) => ({
           ...state.byTab,
           [tabId]: {
             ...bucket,
+            undoStack: pushUndo(bucket),
             inserts: bucket.inserts.map((r) =>
               r.clientRowId === clientRowId
                 ? { ...r, values: { ...r.values, [column]: value } }
@@ -161,11 +210,31 @@ export const useChangesetStore = create<ChangesetStoreState>((set, get) => ({
           ...state.byTab,
           [tabId]: {
             ...bucket,
+            undoStack: pushUndo(bucket),
             inserts: bucket.inserts.filter((r) => r.clientRowId !== clientRowId),
           },
         },
       };
     }),
+
+  undoLast: (tabId) => {
+    const bucket = get().byTab[tabId];
+    if (!bucket || bucket.undoStack.length === 0) return false;
+    const prev = bucket.undoStack[bucket.undoStack.length - 1];
+    set((state) => ({
+      byTab: {
+        ...state.byTab,
+        [tabId]: {
+          ...bucket,
+          updatesByPk: prev.updatesByPk,
+          deletesByPk: prev.deletesByPk,
+          inserts: prev.inserts,
+          undoStack: bucket.undoStack.slice(0, -1),
+        },
+      },
+    }));
+    return true;
+  },
 
   discardTab: (tabId) =>
     set((state) => {
@@ -179,6 +248,7 @@ export const useChangesetStore = create<ChangesetStoreState>((set, get) => ({
             updatesByPk: {},
             deletesByPk: {},
             inserts: [],
+            undoStack: [],
           },
         },
       };

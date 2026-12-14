@@ -50,10 +50,16 @@ pub struct ImportRequest {
     pub batch_size: usize,
     #[serde(default)]
     pub truncate_before_import: bool,
+    #[serde(default = "default_true")]
+    pub use_transaction: bool,
 }
 
 fn default_import_batch() -> usize {
-    500
+    2000
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Reads the first `max_rows` (typically 20) from CSV, JSON, NDJSON, or XLSX
@@ -236,7 +242,6 @@ where
     }
 
     let batch_size = request.batch_size.clamp(10, 5000);
-    let mut pending_sql = Vec::with_capacity(batch_size);
     let mut rows_processed = 0u64;
     let mut bytes_processed = 0u64;
 
@@ -352,8 +357,9 @@ where
         }
     };
 
+    // U-44: Prefer native bulk import (`COPY FROM STDIN` on Postgres, batched multi-row INSERT on MySQL/MSSQL/SQLite)
     let total_rows = rows_data.len().max(1) as u64;
-    for row_vals in rows_data {
+    for chunk in rows_data.chunks(batch_size) {
         if cancel.is_cancelled() {
             let evt = IoProgressEvent {
                 job_id: request.job_id.clone(),
@@ -369,44 +375,66 @@ where
             return Ok(evt);
         }
 
-        let sql = build_insert_sql(
-            request.schema.as_deref(),
-            &request.target_table,
-            &target_cols,
-            &row_vals,
-            dialect,
-        );
-        pending_sql.push(sql);
-
-        if pending_sql.len() >= batch_size {
-            session
-                .execute_transaction(&pending_sql, cancel.clone())
-                .await?;
-            rows_processed += pending_sql.len() as u64;
-            bytes_processed = (total_bytes * rows_processed) / total_rows;
-            pending_sql.clear();
-
-            if last_emit.elapsed() >= Duration::from_millis(100) {
+        match session
+            .bulk_import_rows(
+                request.schema.as_deref(),
+                &request.target_table,
+                &target_cols,
+                chunk,
+                request.use_transaction,
+                cancel.clone(),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(DbError::Unsupported { .. }) => {
+                let statements: Vec<String> = chunk
+                    .iter()
+                    .map(|row_vals| {
+                        build_insert_sql(
+                            request.schema.as_deref(),
+                            &request.target_table,
+                            &target_cols,
+                            row_vals,
+                            dialect,
+                        )
+                    })
+                    .collect();
+                session
+                    .execute_transaction(&statements, cancel.clone())
+                    .await?;
+            }
+            Err(err) => {
                 on_progress(IoProgressEvent {
                     job_id: request.job_id.clone(),
                     rows_processed,
                     bytes_processed,
                     total_bytes: Some(total_bytes),
                     elapsed_ms: start.elapsed().as_millis() as u64,
-                    status: IoJobStatus::Running,
-                    message: Some(format!("Imported {rows_processed} rows...")),
-                    error: None,
+                    status: IoJobStatus::Failed,
+                    message: None,
+                    error: Some(err.to_string()),
                 });
-                last_emit = Instant::now();
+                return Err(err);
             }
         }
-    }
 
-    if !pending_sql.is_empty() {
-        session
-            .execute_transaction(&pending_sql, cancel.clone())
-            .await?;
-        rows_processed += pending_sql.len() as u64;
+        rows_processed += chunk.len() as u64;
+        bytes_processed = (total_bytes * rows_processed) / total_rows;
+
+        if last_emit.elapsed() >= Duration::from_millis(100) {
+            on_progress(IoProgressEvent {
+                job_id: request.job_id.clone(),
+                rows_processed,
+                bytes_processed,
+                total_bytes: Some(total_bytes),
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                status: IoJobStatus::Running,
+                message: Some(format!("Imported {rows_processed} rows...")),
+                error: None,
+            });
+            last_emit = Instant::now();
+        }
     }
 
     let final_evt = IoProgressEvent {

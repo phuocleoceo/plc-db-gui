@@ -236,6 +236,57 @@ export function ConnectionModal() {
 
       {section === "general" && (
         <div className="grid grid-cols-2 gap-3 text-xs">
+          {/* U-28: Environment, Color & Read-Only at the TOP — editable even while connected */}
+          <div
+            className="col-span-2 grid grid-cols-12 items-center gap-2 rounded border border-border bg-surface p-2.5"
+            style={form.color ? { borderLeft: `4px solid ${form.color}` } : undefined}
+          >
+            <label className="col-span-5 space-y-1">
+              <span className="font-medium text-muted">Environment</span>
+              <select
+                value={form.environment}
+                onChange={(e) => {
+                  const env = e.target.value as EnvironmentTag;
+                  const color =
+                    env === "prod" ? "#ef4444" : env === "staging" ? "#f59e0b" : "#10b981";
+                  setForm({ ...form, environment: env, color });
+                }}
+                className="h-7 w-full rounded border border-border bg-background px-2 text-xs text-foreground"
+              >
+                <option value="dev">Dev (Green)</option>
+                <option value="staging">Staging (Amber)</option>
+                <option value="prod">Production (Red + Safety Guard)</option>
+              </select>
+            </label>
+
+            <label className="col-span-3 space-y-1">
+              <span className="font-medium text-muted">Accent Color</span>
+              <div className="flex h-7 items-center gap-1.5 rounded border border-border bg-background px-2">
+                <input
+                  type="color"
+                  aria-label="Connection accent color"
+                  value={form.color ?? "#10b981"}
+                  onChange={(e) => setForm({ ...form, color: e.target.value })}
+                  className="h-4 w-5 cursor-pointer border-0 bg-transparent p-0"
+                />
+                <span className="font-mono text-[10px] text-muted">
+                  {form.color ?? "#10b981"}
+                </span>
+              </div>
+            </label>
+
+            <div className="col-span-4 flex items-center justify-between gap-2 pt-4">
+              <div>
+                <div className="font-medium text-foreground">Read-Only</div>
+                <div className="text-[10px] text-muted">Blocks all writes</div>
+              </div>
+              <Switch
+                checked={form.readOnly}
+                onCheckedChange={(checked) => setForm({ ...form, readOnly: checked })}
+              />
+            </div>
+          </div>
+
           <div className="col-span-2 grid grid-cols-2 gap-3">
             <label className="space-y-1">
               <span className="font-medium text-muted">Connection Name *</span>
@@ -337,38 +388,6 @@ export function ConnectionModal() {
               )}
             </>
           )}
-
-          {/* Environment & Safety */}
-          <label className="space-y-1">
-            <span className="font-medium text-muted">Environment Tag</span>
-            <select
-              value={form.environment}
-              onChange={(e) => {
-                const env = e.target.value as EnvironmentTag;
-                const color =
-                  env === "prod" ? "#ef4444" : env === "staging" ? "#f59e0b" : "#10b981";
-                setForm({ ...form, environment: env, color });
-              }}
-              className="h-7 w-full rounded border border-border bg-background px-2 text-xs text-foreground"
-            >
-              <option value="dev">Dev (Green)</option>
-              <option value="staging">Staging (Amber)</option>
-              <option value="prod">Production (Red + Safety Guard)</option>
-            </select>
-          </label>
-
-          <div className="col-span-2 flex items-center justify-between rounded border border-border bg-surface px-3 py-2">
-            <div>
-              <div className="font-medium text-foreground">Read-Only Protection</div>
-              <div className="text-[11px] text-muted">
-                Block INSERT, UPDATE, DELETE, DROP, and inline data commits.
-              </div>
-            </div>
-            <Switch
-              checked={form.readOnly}
-              onCheckedChange={(checked) => setForm({ ...form, readOnly: checked })}
-            />
-          </div>
         </div>
       )}
 

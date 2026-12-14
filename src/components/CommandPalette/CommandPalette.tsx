@@ -1,5 +1,16 @@
 import { Command } from "cmdk";
-import { Database, FileCode2, FileUp, Moon, Plus, Search, Sun, Table2 } from "lucide-react";
+import {
+  Database,
+  FileCode2,
+  FileUp,
+  Moon,
+  Plus,
+  RotateCcw,
+  Rows3,
+  Search,
+  Sun,
+  Table2,
+} from "lucide-react";
 import { useEffect } from "react";
 import { useConnectionStore } from "../../stores/useConnectionStore";
 import { useSchemaStore } from "../../stores/useSchemaStore";
@@ -13,6 +24,8 @@ export function CommandPalette() {
   const openImportExportModal = useUiStore((s) => s.openImportExportModal);
   const theme = useUiStore((s) => s.theme);
   const setTheme = useUiStore((s) => s.setTheme);
+  const density = useUiStore((s) => s.density);
+  const setDensity = useUiStore((s) => s.setDensity);
 
   const connections = useConnectionStore((s) => s.connections);
   const activeSessions = useConnectionStore((s) => s.activeSessions);
@@ -23,6 +36,8 @@ export function CommandPalette() {
   const schemaBySession = useSchemaStore((s) => s.bySession);
   const openTableTab = useWorkspaceStore((s) => s.openTableTab);
   const openQueryTab = useWorkspaceStore((s) => s.openQueryTab);
+  const closedTabs = useWorkspaceStore((s) => s.closedTabs);
+  const reopenLastClosedTab = useWorkspaceStore((s) => s.reopenLastClosedTab);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -119,6 +134,30 @@ export function CommandPalette() {
                 {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
                 Toggle Light / Dark Theme
               </Command.Item>
+
+              <Command.Item
+                onSelect={() => {
+                  setDensity(density === "compact" ? "comfortable" : "compact");
+                  setOpen(false);
+                }}
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+              >
+                <Rows3 className="h-3.5 w-3.5 text-muted" />
+                Toggle Density ({density === "compact" ? "Comfortable" : "Compact"})
+              </Command.Item>
+
+              {closedTabs.length > 0 && (
+                <Command.Item
+                  onSelect={() => {
+                    reopenLastClosedTab();
+                    setOpen(false);
+                  }}
+                  className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+                >
+                  <RotateCcw className="h-3.5 w-3.5 text-muted" />
+                  Reopen Last Closed Tab ({closedTabs[0].title})
+                </Command.Item>
+              )}
             </Command.Group>
 
             {activeSession && activeTables.length > 0 && (

@@ -1,5 +1,5 @@
 use crate::state::AppState;
-use plc_db_core::ErrorPayload;
+use plc_db_core::{DbError, ErrorPayload};
 use plc_db_io::{
     export_streaming, import_streaming, preview_import_file, run_sql_file_streaming, ExportRequest,
     ImportFormat, ImportPreview, ImportRequest, IoProgressEvent, SqlFileRunRequest,
@@ -54,6 +54,13 @@ pub async fn import_data(
     request: ImportRequest,
     on_progress: Channel<IoProgressEvent>,
 ) -> Result<IoProgressEvent, ErrorPayload> {
+    if state
+        .is_session_read_only(&request.session_id)
+        .await
+        .map_err(ErrorPayload::from)?
+    {
+        return Err(DbError::ReadOnly.into());
+    }
     let session = state
         .get_session(&request.session_id)
         .await
@@ -74,6 +81,13 @@ pub async fn run_sql_file(
     request: SqlFileRunRequest,
     on_progress: Channel<IoProgressEvent>,
 ) -> Result<IoProgressEvent, ErrorPayload> {
+    if state
+        .is_session_read_only(&request.session_id)
+        .await
+        .map_err(ErrorPayload::from)?
+    {
+        return Err(DbError::ReadOnly.into());
+    }
     let session = state
         .get_session(&request.session_id)
         .await

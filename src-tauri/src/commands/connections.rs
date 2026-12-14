@@ -2,7 +2,7 @@ use crate::state::{ActiveSessionEntry, AppState};
 use chrono::Utc;
 use plc_db_core::{
     parse_connection_uri, ConnectionConfig, ConnectionFolder, ConnectionTestResult, DatabaseEngine,
-    ErrorPayload, ParsedConnectionUri,
+    EnvironmentTag, ErrorPayload, ParsedConnectionUri,
 };
 use plc_db_storage::{HybridVault, SecretVault};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,9 @@ pub struct ActiveSessionInfo {
     pub connection_id: String,
     pub connection_name: String,
     pub engine: DatabaseEngine,
+    pub environment: EnvironmentTag,
+    pub color: Option<String>,
+    pub database: Option<String>,
     pub read_only: bool,
     pub server_version: Option<String>,
     pub ssh_tunnel_active: bool,
@@ -73,6 +76,8 @@ pub async fn save_connection(
         .store
         .upsert_connection(&sanitized)
         .map_err(ErrorPayload::from)?;
+    // U-28: Apply environment / color / read-only edits live to open sessions
+    state.sync_connection_metadata(&sanitized).await;
     Ok(sanitized)
 }
 
@@ -228,8 +233,11 @@ pub async fn connect_session(
         connection_id: stored.id.clone(),
         connection_name: stored.name.clone(),
         engine: stored.engine,
+        environment: stored.environment,
+        color: stored.color.clone(),
+        database: stored.database.clone(),
         read_only: stored.read_only,
-        server_version,
+        server_version: server_version.clone(),
         ssh_tunnel_active,
     };
 
@@ -238,8 +246,13 @@ pub async fn connect_session(
         ActiveSessionEntry {
             session_id,
             config: stored.sanitized(),
-            session,
+            resolved_config: resolved,
+            user_session: session,
+            meta_session: None,
             schema_cache: None,
+            schema_version: 0,
+            server_version,
+            ssh_tunnel_active,
         },
     );
 
@@ -253,6 +266,7 @@ pub async fn disconnect_session(
     session_id: String,
 ) -> Result<(), ErrorPayload> {
     state.sessions.write().await.remove(&session_id);
+    state.result_store.release_session(&session_id).await;
     state.ssh_tunnels.close_tunnel(&session_id).await;
     Ok(())
 }
@@ -270,13 +284,12 @@ pub async fn list_active_sessions(
             connection_id: entry.config.id.clone(),
             connection_name: entry.config.name.clone(),
             engine: entry.config.engine,
+            environment: entry.config.environment,
+            color: entry.config.color.clone(),
+            database: entry.config.database.clone(),
             read_only: entry.config.read_only,
-            server_version: None,
-            ssh_tunnel_active: entry
-                .config
-                .ssh_tunnel
-                .as_ref()
-                .is_some_and(|s| s.enabled),
+            server_version: entry.server_version.clone(),
+            ssh_tunnel_active: entry.ssh_tunnel_active,
         })
         .collect();
     Ok(out)

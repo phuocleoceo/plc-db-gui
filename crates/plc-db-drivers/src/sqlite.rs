@@ -2,16 +2,16 @@ use crate::build_cell_inspector_payload;
 use async_trait::async_trait;
 use plc_db_core::{
     CachedColumnMeta, CachedTableMeta, CellInspectorPayload, ColumnDef, ColumnMeta,
-    ConnectionConfig, ConnectionTestResult, DatabaseEngine, DatabaseInfo, DbDriver, DbError,
-    DbResult, DbSession, DbValue, ExplainResult, ForeignKeyDef, IndexDef, PrimaryKeyDef,
-    QueryResult, SchemaCache, SchemaInfo, TableDataRequest, TableKind, TableStructure,
-    TableSummary, TriggerDef,
+    ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
+    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
+    PrimaryKeyDef, QueryResult, SchemaCache, SchemaInfo, TableCountResult, TableDataRequest,
+    TableKind, TableStructure, TableSummary, TriggerDef,
 };
-use plc_db_sql::{build_count_sql, build_select_page_sql, SqlDialect};
+use plc_db_sql::{build_count_sql, build_select_page_sql_with_keyset, SqlDialect};
 use rusqlite::{types::ValueRef, Connection, OpenFlags};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 pub struct SqliteDriver;
@@ -91,7 +91,13 @@ fn sqlite_val_to_db_value(v: ValueRef<'_>) -> DbValue {
     }
 }
 
-fn run_query_sync(conn: &Connection, sql: &str, truncate_large: bool) -> DbResult<QueryResult> {
+fn run_query_sync(
+    conn: &Connection,
+    sql: &str,
+    truncate_large: bool,
+    limits: FetchLimits,
+    cancel: &CancellationToken,
+) -> DbResult<QueryResult> {
     let start = Instant::now();
     let mut stmt = conn.prepare(sql).map_err(|e| DbError::QueryFailed {
         message: e.to_string(),
@@ -113,9 +119,11 @@ fn run_query_sync(conn: &Connection, sql: &str, truncate_large: bool) -> DbResul
             rows: vec![],
             rows_affected: Some(affected as u64),
             total_rows: None,
+            total_rows_estimated: false,
             elapsed_ms: start.elapsed().as_millis() as u64,
             has_more: false,
             message: Some(format!("{affected} row(s) affected")),
+            result_id: None,
         });
     }
 
@@ -135,7 +143,9 @@ fn run_query_sync(conn: &Connection, sql: &str, truncate_large: bool) -> DbResul
         })
         .collect();
 
-    let mut rows_out = Vec::new();
+    let max_rows = limits.max_rows.map(|m| m as usize);
+    let mut rows_out = Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));
+    let mut has_more = false;
     let mut rows = stmt.query([]).map_err(|e| DbError::QueryFailed {
         message: e.to_string(),
         line: None,
@@ -143,6 +153,7 @@ fn run_query_sync(conn: &Connection, sql: &str, truncate_large: bool) -> DbResul
         detail: None,
     })?;
 
+    let mut stepped = 0usize;
     while let Some(row) = rows.next().map_err(|e| {
         if matches!(
             e,
@@ -164,6 +175,16 @@ fn run_query_sync(conn: &Connection, sql: &str, truncate_large: bool) -> DbResul
             }
         }
     })? {
+        stepped += 1;
+        if stepped % 256 == 0 && cancel.is_cancelled() {
+            return Err(DbError::Cancelled);
+        }
+        if let Some(limit) = max_rows {
+            if rows_out.len() >= limit {
+                has_more = true;
+                break;
+            }
+        }
         let mut vals = Vec::with_capacity(col_count);
         for idx in 0..col_count {
             let v = sqlite_val_to_db_value(row.get_ref(idx).unwrap_or(ValueRef::Null));
@@ -181,9 +202,11 @@ fn run_query_sync(conn: &Connection, sql: &str, truncate_large: bool) -> DbResul
         rows: rows_out,
         rows_affected: None,
         total_rows: None,
+        total_rows_estimated: false,
         elapsed_ms: start.elapsed().as_millis() as u64,
-        has_more: false,
+        has_more,
         message: None,
+        result_id: None,
     })
 }
 
@@ -501,17 +524,46 @@ impl DbSession for SqliteSession {
                 });
             }
         }
+        let table_hashes = self.schema_fingerprints(None).await.ok().flatten().unwrap_or_default();
         Ok(SchemaCache {
             database: Some("main".into()),
             schemas: vec!["main".into()],
             tables: cached,
+            version: 1,
+            partial: false,
+            error: None,
+            table_hashes,
         })
+    }
+
+    async fn schema_fingerprints(
+        &self,
+        _database: Option<&str>,
+    ) -> DbResult<Option<HashMap<String, String>>> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+            let mut stmt = guard
+                .prepare("SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'")
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+            let mut map = HashMap::new();
+            for r in rows.flatten() {
+                map.insert(format!("main.{}", r.0), r.1);
+            }
+            Ok(Some(map))
+        })
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?
     }
 
     async fn execute_statement(
         &self,
         sql: &str,
         cancel: CancellationToken,
+        limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
         let conn = Arc::clone(&self.conn);
         let sql_owned = sql.to_string();
@@ -521,14 +573,15 @@ impl DbSession for SqliteSession {
             let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
             guard.get_interrupt_handle()
         };
+        let cancel_clone = cancel.clone();
         let cancel_watcher = tokio::spawn(async move {
-            cancel.cancelled().await;
+            cancel_clone.cancelled().await;
             interrupt_handle.interrupt();
         });
 
         let result = tokio::task::spawn_blocking(move || {
             let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
-            run_query_sync(&guard, &sql_owned, true)
+            run_query_sync(&guard, &sql_owned, true, limits, &cancel)
         })
         .await
         .map_err(|e| DbError::Internal(e.to_string()))?;
@@ -579,6 +632,61 @@ impl DbSession for SqliteSession {
         .map_err(|e| DbError::Internal(e.to_string()))?
     }
 
+    async fn bulk_import_rows(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        columns: &[String],
+        rows: &[Vec<DbValue>],
+        use_transaction: bool,
+        _cancel: CancellationToken,
+    ) -> DbResult<u64> {
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
+        if rows.is_empty() || columns.is_empty() {
+            return Ok(0);
+        }
+        let dialect = SqlDialect::Sqlite;
+        let target = dialect.quote_table(schema, table);
+        let cols: Vec<String> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
+        let prefix = format!("INSERT INTO {target} ({}) VALUES ", cols.join(", "));
+        let mut statements = Vec::new();
+        for chunk in rows.chunks(500) {
+            let tuples: Vec<String> = chunk
+                .iter()
+                .map(|r| {
+                    let vals: Vec<String> =
+                        r.iter().map(|v| dialect.format_literal(v)).collect();
+                    format!("({})", vals.join(", "))
+                })
+                .collect();
+            statements.push(format!("{prefix}{}", tuples.join(", ")));
+        }
+        if use_transaction {
+            self.execute_transaction(&statements, CancellationToken::new())
+                .await
+        } else {
+            let conn = Arc::clone(&self.conn);
+            tokio::task::spawn_blocking(move || {
+                let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+                let mut total = 0u64;
+                for sql in &statements {
+                    let n = guard.execute(sql, []).map_err(|e| DbError::QueryFailed {
+                        message: e.to_string(),
+                        line: None,
+                        col: None,
+                        detail: None,
+                    })?;
+                    total += n as u64;
+                }
+                Ok(total)
+            })
+            .await
+            .map_err(|e| DbError::Internal(e.to_string()))?
+        }
+    }
+
     async fn query_table_page(
         &self,
         request: &TableDataRequest,
@@ -587,30 +695,36 @@ impl DbSession for SqliteSession {
         cancel: CancellationToken,
     ) -> DbResult<QueryResult> {
         let fetch_limit = request.limit.saturating_add(1);
-        let sql = build_select_page_sql(
+        let sql = build_select_page_sql_with_keyset(
             request.schema.as_deref(),
             &request.table,
             where_clause,
             &request.sorts,
             fetch_limit,
             request.offset,
+            request.keyset_cursor.as_ref(),
             SqlDialect::Sqlite,
         );
-        let mut results = self.execute_statement(&sql, cancel).await?;
+        let mut results = self
+            .execute_statement(
+                &sql,
+                cancel.clone(),
+                FetchLimits {
+                    max_rows: Some(request.limit),
+                },
+            )
+            .await?;
         let mut page = results.pop().unwrap_or(QueryResult {
             columns: vec![],
             rows: vec![],
             rows_affected: None,
             total_rows: None,
+            total_rows_estimated: false,
             elapsed_ms: 0,
             has_more: false,
             message: None,
+            result_id: None,
         });
-
-        if page.rows.len() > request.limit as usize {
-            page.rows.truncate(request.limit as usize);
-            page.has_more = true;
-        }
 
         // Enrich column metadata with PK and FK info
         if let Ok(structure) = self
@@ -634,27 +748,86 @@ impl DbSession for SqliteSession {
             }
         }
 
-        if request.include_total_count {
-            let count_sql = build_count_sql(
-                request.schema.as_deref(),
-                &request.table,
-                where_clause,
-                SqlDialect::Sqlite,
-            );
-            let conn = Arc::clone(&self.conn);
-            if let Ok(Ok(total)) = tokio::task::spawn_blocking(move || {
-                let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
-                guard
-                    .query_row(&count_sql, [], |r| r.get::<_, i64>(0))
-                    .map_err(|e| DbError::Internal(e.to_string()))
-            })
-            .await
+        let effective_mode = match request.count_mode {
+            CountMode::None if request.include_total_count => CountMode::Estimated,
+            other => other,
+        };
+        if effective_mode != CountMode::None {
+            if let Ok(cnt) = self
+                .count_table_rows(
+                    request.schema.as_deref(),
+                    &request.table,
+                    where_clause,
+                    effective_mode == CountMode::Exact,
+                    3_000,
+                    cancel,
+                )
+                .await
             {
-                page.total_rows = Some(total.max(0) as u64);
+                page.total_rows = cnt.count;
+                page.total_rows_estimated = cnt.estimated;
             }
         }
 
         Ok(page)
+    }
+
+    async fn count_table_rows(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        where_clause: Option<&str>,
+        _exact: bool,
+        timeout_ms: u64,
+        cancel: CancellationToken,
+    ) -> DbResult<TableCountResult> {
+        let start = Instant::now();
+        let count_sql = build_count_sql(schema, table, where_clause, SqlDialect::Sqlite);
+        let conn = Arc::clone(&self.conn);
+        let interrupt_handle = {
+            let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+            guard.get_interrupt_handle()
+        };
+        let timeout_clamped = timeout_ms.clamp(200, 30_000);
+        let timer = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                tokio::select! {
+                    _ = cancel.cancelled() => interrupt_handle.interrupt(),
+                    _ = tokio::time::sleep(Duration::from_millis(timeout_clamped)) => interrupt_handle.interrupt(),
+                }
+            }
+        });
+
+        let res = tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+            guard.query_row(&count_sql, [], |r| r.get::<_, i64>(0))
+        })
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?;
+        timer.abort();
+
+        match res {
+            Ok(total) => Ok(TableCountResult {
+                count: Some(total.max(0) as u64),
+                estimated: false,
+                timed_out: false,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            }),
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::OperationInterrupted,
+                    ..
+                },
+                _,
+            )) => Ok(TableCountResult {
+                count: None,
+                estimated: false,
+                timed_out: true,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            }),
+            Err(e) => Err(DbError::Internal(e.to_string())),
+        }
     }
 
     async fn fetch_full_cell(
@@ -679,7 +852,13 @@ impl DbSession for SqliteSession {
         let col_name = column.to_string();
         let val = tokio::task::spawn_blocking(move || {
             let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
-            let res = run_query_sync(&guard, &sql, false)?;
+            let res = run_query_sync(
+                &guard,
+                &sql,
+                false,
+                FetchLimits { max_rows: Some(1) },
+                &CancellationToken::new(),
+            )?;
             Ok::<DbValue, DbError>(
                 res.rows
                     .into_iter()
@@ -697,7 +876,11 @@ impl DbSession for SqliteSession {
     async fn explain(&self, sql: &str, cancel: CancellationToken) -> DbResult<ExplainResult> {
         let start = Instant::now();
         let res = self
-            .execute_statement(&format!("EXPLAIN QUERY PLAN {sql}"), cancel)
+            .execute_statement(
+                &format!("EXPLAIN QUERY PLAN {sql}"),
+                cancel,
+                FetchLimits::default(),
+            )
             .await?;
         let mut lines = Vec::new();
         if let Some(first) = res.first() {

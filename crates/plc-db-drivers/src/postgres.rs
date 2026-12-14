@@ -1,18 +1,22 @@
 use crate::{build_cell_inspector_payload, tls::build_rustls_config};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use futures::{pin_mut, SinkExt, TryStreamExt};
 use plc_db_core::{
     CachedColumnMeta, CachedTableMeta, CellInspectorPayload, ColumnDef, ColumnMeta,
-    ConnectionConfig, ConnectionTestResult, DatabaseEngine, DatabaseInfo, DbDriver, DbError,
-    DbResult, DbSession, DbValue, ExplainResult, ForeignKeyDef, IndexDef, PrimaryKeyDef,
-    QueryResult, RoutineDef, SchemaCache, SchemaInfo, SslMode, TableDataRequest, TableKind,
-    TableStructure, TableSummary, TriggerDef,
+    ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
+    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
+    PrimaryKeyDef, QueryResult, RoutineDef, SchemaCache, SchemaInfo, SslMode, TableCountResult,
+    TableDataRequest, TableKind, TableStructure, TableSummary, TriggerDef,
 };
-use plc_db_sql::{build_count_sql, build_select_page_sql, SqlDialect};
+use plc_db_sql::{
+    build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
+};
 use postgres_types::Type as PgType;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio_postgres::error::ErrorPosition;
 use tokio_postgres::{CancelToken, Client, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tokio_util::sync::CancellationToken;
@@ -100,14 +104,24 @@ impl DbDriver for PostgresDriver {
 }
 
 fn pg_error_to_db_error(err: tokio_postgres::Error) -> DbError {
+    pg_error_to_db_error_with_sql(err, None)
+}
+
+fn pg_error_to_db_error_with_sql(err: tokio_postgres::Error, sql: Option<&str>) -> DbError {
     if let Some(db_err) = err.as_db_error() {
         if db_err.code().code() == "57014" {
             return DbError::Cancelled;
         }
+        let (line, col) = match (db_err.position(), sql) {
+            (Some(ErrorPosition::Original(pos)), Some(src)) if *pos > 0 => {
+                char_pos_to_line_col(src, (*pos - 1) as usize)
+            }
+            _ => (None, None),
+        };
         return DbError::QueryFailed {
             message: db_err.message().to_string(),
-            line: None,
-            col: None,
+            line,
+            col,
             detail: db_err.detail().map(ToString::to_string),
         };
     }
@@ -117,6 +131,23 @@ fn pg_error_to_db_error(err: tokio_postgres::Error) -> DbError {
         col: None,
         detail: None,
     }
+}
+
+fn char_pos_to_line_col(src: &str, char_index: usize) -> (Option<u32>, Option<u32>) {
+    let mut line = 1u32;
+    let mut col = 1u32;
+    for (idx, ch) in src.chars().enumerate() {
+        if idx >= char_index {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (Some(line), Some(col))
 }
 
 fn decode_pg_value(row: &Row, idx: usize, truncate_large: bool) -> DbValue {
@@ -228,6 +259,19 @@ fn decode_pg_value(row: &Row, idx: usize, truncate_large: bool) -> DbValue {
 }
 
 impl PostgresSession {
+    async fn send_cancel(&self) {
+        if self.use_tls {
+            if let Ok(cfg) = build_rustls_config(&self.ssl_config) {
+                let _ = self
+                    .cancel_token
+                    .cancel_query(MakeRustlsConnect::new(cfg))
+                    .await;
+            }
+        } else {
+            let _ = self.cancel_token.cancel_query(NoTls).await;
+        }
+    }
+
     fn spawn_cancel_listener(&self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
         let token = self.cancel_token.clone();
         let use_tls = self.use_tls;
@@ -622,20 +666,60 @@ impl DbSession for PostgresSession {
             })
             .collect();
 
+        let table_hashes = self.schema_fingerprints(database).await.ok().flatten().unwrap_or_default();
+
         Ok(SchemaCache {
             database: database.map(ToString::to_string),
             schemas,
             tables,
+            version: 1,
+            partial: false,
+            error: None,
+            table_hashes,
         })
+    }
+
+    async fn schema_fingerprints(
+        &self,
+        _database: Option<&str>,
+    ) -> DbResult<Option<HashMap<String, String>>> {
+        // Modeled after DbGate's tableModifications.js incremental catalog hash (U-10)
+        let rows = self
+            .client
+            .query(
+                "SELECT n.nspname, c.relname, \
+                        md5(COALESCE((SELECT string_agg(a.attname || ':' || pg_catalog.format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text, ',' ORDER BY a.attnum) \
+                                      FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '')) \
+                        || ':' || \
+                        md5(COALESCE((SELECT string_agg(con.conname || ':' || con.contype::text, ',' ORDER BY con.conname) \
+                                      FROM pg_catalog.pg_constraint con WHERE con.conrelid = c.oid), '')) \
+                 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') \
+                   AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+                   AND n.nspname NOT LIKE 'pg_toast%'",
+                &[],
+            )
+            .await
+            .map_err(pg_error_to_db_error)?;
+        let mut map = HashMap::with_capacity(rows.len());
+        for r in rows {
+            let schema: String = r.get(0);
+            let table: String = r.get(1);
+            let hash: String = r.get(2);
+            map.insert(format!("{schema}.{table}"), hash);
+        }
+        Ok(Some(map))
     }
 
     async fn execute_statement(
         &self,
         sql: &str,
         cancel: CancellationToken,
+        limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
         let start = Instant::now();
-        let watcher = self.spawn_cancel_listener(cancel);
+        let watcher = self.spawn_cancel_listener(cancel.clone());
         let stmt_res = self.client.prepare(sql).await;
 
         let result = match stmt_res {
@@ -645,15 +729,17 @@ impl DbSession for PostgresSession {
                         .client
                         .execute(&stmt, &[])
                         .await
-                        .map_err(pg_error_to_db_error)?;
+                        .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?;
                     Ok(QueryResult {
                         columns: vec![],
                         rows: vec![],
                         rows_affected: Some(affected),
                         total_rows: None,
+                        total_rows_estimated: false,
                         elapsed_ms: start.elapsed().as_millis() as u64,
                         has_more: false,
                         message: Some(format!("{affected} row(s) affected")),
+                        result_id: None,
                     })
                 } else {
                     let columns: Vec<ColumnMeta> = stmt
@@ -668,35 +754,174 @@ impl DbSession for PostgresSession {
                             fk_ref_column: None,
                         })
                         .collect();
-                    let pg_rows = self
+
+                    // U-01: Stream rows via `query_raw` and stop immediately at `max_rows + 1`
+                    let max_rows = limits.max_rows.map(|m| m as usize);
+                    let empty_params: [&(dyn tokio_postgres::types::ToSql + Sync); 0] = [];
+                    let stream = self
                         .client
-                        .query(&stmt, &[])
+                        .query_raw(&stmt, empty_params)
                         .await
-                        .map_err(pg_error_to_db_error)?;
-                    let rows: Vec<Vec<DbValue>> = pg_rows
-                        .iter()
-                        .map(|r| {
-                            (0..columns.len())
-                                .map(|idx| decode_pg_value(r, idx, true))
-                                .collect()
-                        })
-                        .collect();
+                        .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?;
+                    pin_mut!(stream);
+
+                    let mut rows: Vec<Vec<DbValue>> =
+                        Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));
+                    let mut has_more = false;
+                    let mut hit_limit = false;
+
+                    while let Some(pg_row) = stream
+                        .try_next()
+                        .await
+                        .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?
+                    {
+                        if let Some(limit) = max_rows {
+                            if rows.len() >= limit {
+                                has_more = true;
+                                hit_limit = true;
+                                break;
+                            }
+                        }
+                        let decoded: Vec<DbValue> = (0..columns.len())
+                            .map(|idx| decode_pg_value(&pg_row, idx, true))
+                            .collect();
+                        rows.push(decoded);
+                    }
+
+                    // Drop stream before potentially cancelling remaining server output
+                    drop(stream);
+                    if hit_limit {
+                        // Signal server to stop producing unread tuples so connection drains fast
+                        self.send_cancel().await;
+                    }
+
                     Ok(QueryResult {
                         columns,
                         rows,
                         rows_affected: None,
                         total_rows: None,
+                        total_rows_estimated: false,
                         elapsed_ms: start.elapsed().as_millis() as u64,
-                        has_more: false,
+                        has_more,
                         message: None,
+                        result_id: None,
                     })
                 }
             }
-            Err(err) => Err(pg_error_to_db_error(err)),
+            Err(err) => Err(pg_error_to_db_error_with_sql(err, Some(sql))),
         };
 
         watcher.abort();
         result.map(|r| vec![r])
+    }
+
+    async fn bulk_import_rows(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        columns: &[String],
+        rows: &[Vec<DbValue>],
+        use_transaction: bool,
+        cancel: CancellationToken,
+    ) -> DbResult<u64> {
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
+        if rows.is_empty() || columns.is_empty() {
+            return Ok(0);
+        }
+        let watcher = self.spawn_cancel_listener(cancel);
+        let dialect = SqlDialect::Postgres;
+        let target = dialect.quote_table(schema, table);
+        let col_list: Vec<String> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
+        let copy_sql = format!(
+            "COPY {target} ({}) FROM STDIN WITH (FORMAT csv, NULL '\\N')",
+            col_list.join(", ")
+        );
+
+        if use_transaction {
+            self.client
+                .batch_execute("BEGIN")
+                .await
+                .map_err(pg_error_to_db_error)?;
+        }
+
+        let copy_res: DbResult<u64> = async {
+            let sink = self
+                .client
+                .copy_in(&copy_sql)
+                .await
+                .map_err(pg_error_to_db_error)?;
+            pin_mut!(sink);
+
+            let mut csv_buf = String::with_capacity(64 * 1024);
+            for row in rows {
+                for (idx, cell) in row.iter().enumerate() {
+                    if idx > 0 {
+                        csv_buf.push(',');
+                    }
+                    match cell {
+                        DbValue::Null => csv_buf.push_str("\\N"),
+                        other => {
+                            let s = other.to_display_string();
+                            if s.contains(',')
+                                || s.contains('"')
+                                || s.contains('\n')
+                                || s.contains('\r')
+                                || s == "\\N"
+                            {
+                                csv_buf.push('"');
+                                for ch in s.chars() {
+                                    if ch == '"' {
+                                        csv_buf.push('"');
+                                    }
+                                    csv_buf.push(ch);
+                                }
+                                csv_buf.push('"');
+                            } else {
+                                csv_buf.push_str(&s);
+                            }
+                        }
+                    }
+                }
+                csv_buf.push('\n');
+                if csv_buf.len() >= 64 * 1024 {
+                    let chunk = std::mem::take(&mut csv_buf).into_bytes();
+                    sink.send(std::io::Cursor::new(chunk))
+                        .await
+                        .map_err(pg_error_to_db_error)?;
+                }
+            }
+            if !csv_buf.is_empty() {
+                sink.send(std::io::Cursor::new(csv_buf.into_bytes()))
+                    .await
+                    .map_err(pg_error_to_db_error)?;
+            }
+            let written = sink.finish().await.map_err(pg_error_to_db_error)?;
+            Ok(written)
+        }
+        .await;
+
+        let final_res = match copy_res {
+            Ok(n) => {
+                if use_transaction {
+                    self.client
+                        .batch_execute("COMMIT")
+                        .await
+                        .map_err(pg_error_to_db_error)?;
+                }
+                Ok(n)
+            }
+            Err(err) => {
+                if use_transaction {
+                    let _ = self.client.batch_execute("ROLLBACK").await;
+                }
+                Err(err)
+            }
+        };
+
+        watcher.abort();
+        final_res
     }
 
     async fn execute_transaction(
@@ -739,30 +964,36 @@ impl DbSession for PostgresSession {
         cancel: CancellationToken,
     ) -> DbResult<QueryResult> {
         let fetch_limit = request.limit.saturating_add(1);
-        let sql = build_select_page_sql(
+        let sql = build_select_page_sql_with_keyset(
             request.schema.as_deref(),
             &request.table,
             where_clause,
             &request.sorts,
             fetch_limit,
             request.offset,
+            request.keyset_cursor.as_ref(),
             SqlDialect::Postgres,
         );
-        let mut results = self.execute_statement(&sql, cancel).await?;
+        let mut results = self
+            .execute_statement(
+                &sql,
+                cancel.clone(),
+                FetchLimits {
+                    max_rows: Some(request.limit),
+                },
+            )
+            .await?;
         let mut page = results.pop().unwrap_or(QueryResult {
             columns: vec![],
             rows: vec![],
             rows_affected: None,
             total_rows: None,
+            total_rows_estimated: false,
             elapsed_ms: 0,
             has_more: false,
             message: None,
+            result_id: None,
         });
-
-        if page.rows.len() > request.limit as usize {
-            page.rows.truncate(request.limit as usize);
-            page.has_more = true;
-        }
 
         if let Ok(structure) = self
             .get_table_structure(request.schema.as_deref(), &request.table)
@@ -784,20 +1015,122 @@ impl DbSession for PostgresSession {
             }
         }
 
-        if request.include_total_count {
-            let count_sql = build_count_sql(
-                request.schema.as_deref(),
-                &request.table,
-                where_clause,
-                SqlDialect::Postgres,
-            );
-            if let Ok(row) = self.client.query_one(&count_sql, &[]).await {
-                let total: i64 = row.get(0);
-                page.total_rows = Some(total.max(0) as u64);
+        let effective_mode = match request.count_mode {
+            CountMode::None if request.include_total_count => CountMode::Estimated,
+            other => other,
+        };
+
+        match effective_mode {
+            CountMode::None => {}
+            CountMode::Estimated => {
+                if let Ok(cnt) = self
+                    .count_table_rows(
+                        request.schema.as_deref(),
+                        &request.table,
+                        where_clause,
+                        false,
+                        3_000,
+                        cancel,
+                    )
+                    .await
+                {
+                    page.total_rows = cnt.count;
+                    page.total_rows_estimated = cnt.estimated;
+                }
+            }
+            CountMode::Exact => {
+                if let Ok(cnt) = self
+                    .count_table_rows(
+                        request.schema.as_deref(),
+                        &request.table,
+                        where_clause,
+                        true,
+                        3_000,
+                        cancel,
+                    )
+                    .await
+                {
+                    page.total_rows = cnt.count;
+                    page.total_rows_estimated = cnt.estimated;
+                }
             }
         }
 
         Ok(page)
+    }
+
+    async fn count_table_rows(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        where_clause: Option<&str>,
+        exact: bool,
+        timeout_ms: u64,
+        cancel: CancellationToken,
+    ) -> DbResult<TableCountResult> {
+        let start = Instant::now();
+        let has_filter = where_clause.is_some_and(|w| !w.trim().is_empty());
+
+        // Fast catalog estimate via pg_class.reltuples when no WHERE filter is active (U-07)
+        if !exact && !has_filter {
+            if let Some(est_sql) = build_estimated_count_sql(schema, table, SqlDialect::Postgres) {
+                if let Ok(Some(row)) = self.client.query_opt(&est_sql, &[]).await {
+                    let est: i64 = row.get(0);
+                    if est >= 0 {
+                        return Ok(TableCountResult {
+                            count: Some(est as u64),
+                            estimated: true,
+                            timed_out: false,
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Exact count guarded by `SET LOCAL statement_timeout` so large scans cannot stall the session
+        let watcher = self.spawn_cancel_listener(cancel);
+        let count_sql = build_count_sql(schema, table, where_clause, SqlDialect::Postgres);
+        let timeout_clamped = timeout_ms.clamp(200, 30_000);
+        let begin_ok = self.client.batch_execute("BEGIN").await.is_ok();
+        if begin_ok {
+            let _ = self
+                .client
+                .batch_execute(&format!("SET LOCAL statement_timeout = '{timeout_clamped}ms'"))
+                .await;
+        }
+        let res = self.client.query_one(&count_sql, &[]).await;
+        if begin_ok {
+            let _ = self.client.batch_execute("COMMIT").await;
+        }
+        watcher.abort();
+
+        match res {
+            Ok(row) => {
+                let total: i64 = row.get(0);
+                Ok(TableCountResult {
+                    count: Some(total.max(0) as u64),
+                    estimated: false,
+                    timed_out: false,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                })
+            }
+            Err(err) => {
+                if err
+                    .as_db_error()
+                    .is_some_and(|d| d.code().code() == "57014")
+                {
+                    Ok(TableCountResult {
+                        count: None,
+                        estimated: false,
+                        timed_out: true,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                    })
+                } else {
+                    Err(pg_error_to_db_error(err))
+                }
+            }
+        }
     }
 
     async fn fetch_full_cell(
@@ -832,7 +1165,11 @@ impl DbSession for PostgresSession {
     async fn explain(&self, sql: &str, cancel: CancellationToken) -> DbResult<ExplainResult> {
         let start = Instant::now();
         let res = self
-            .execute_statement(&format!("EXPLAIN (FORMAT JSON) {sql}"), cancel)
+            .execute_statement(
+                &format!("EXPLAIN (FORMAT JSON) {sql}"),
+                cancel,
+                FetchLimits::default(),
+            )
             .await?;
         let plan = res
             .first()

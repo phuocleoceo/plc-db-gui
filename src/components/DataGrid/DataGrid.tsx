@@ -1,33 +1,71 @@
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import {
-  flexRender,
-  getCoreRowModel,
-  useReactTable,
-  type ColumnDef,
-} from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, ArrowUp, ExternalLink, KeyRound, Trash2 } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
-import type { ColumnMeta, ColumnSort, DbValue, RowInsert } from "../../lib/bindings";
+import {
+  ArrowDown,
+  ArrowUp,
+  Ban,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  RotateCcw,
+  Trash2,
+} from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  api,
+  type ColumnMeta,
+  type ColumnSort,
+  type CopyFormat,
+  type DbValue,
+  type RowInsert,
+} from "../../lib/bindings";
 import { cn } from "../../lib/cn";
 import {
   formatDbValue,
+  formatGridSelection,
   parseEditedCellValue,
-  rowToCsv,
-  rowToJson,
-  rowToSqlInsert,
 } from "../../lib/format";
+import { isModKey } from "../../lib/shortcuts";
 import { serializePk } from "../../stores/useChangesetStore";
+import { useUiStore } from "../../stores/useUiStore";
 import type { InspectedCellTarget } from "./CellInspector";
+import { buildColumnPrefixLayout, computeAutoColumnWidths } from "./columnSizing";
+import {
+  addRangeSelection,
+  collectSelectedIndices,
+  countSelectedCells,
+  EMPTY_SELECTION,
+  extendSelectionTo,
+  isCellSelected,
+  selectAllCells,
+  selectEntireColumn,
+  selectEntireRow,
+  selectSingleCell,
+  type GridSelection,
+} from "./selection";
+import { useResultPages } from "./useResultPages";
+
+const ROW_NUM_COL_WIDTH = 48;
+const COPY_FORMAT_OPTIONS: { value: CopyFormat; label: string }[] = [
+  { value: "tsv", label: "TSV (Spreadsheet)" },
+  { value: "csv", label: "CSV" },
+  { value: "json", label: "JSON" },
+  { value: "markdown", label: "Markdown Table" },
+  { value: "sqlInsert", label: "SQL INSERT" },
+  { value: "sqlUpdate", label: "SQL UPDATE" },
+];
 
 interface DataGridProps {
   tableName?: string;
   columns: ColumnMeta[];
   rows: DbValue[][];
+  /** Optional Rust `ResultStore` handle for windowed virtual scrolling over huge query results (U-02). */
+  resultId?: string | null;
+  /** Total rows buffered in `ResultStore` (defaults to `rows.length`). */
+  totalRowCount?: number;
   sorts?: ColumnSort[];
   editable?: boolean;
   primaryKeyColumns?: string[];
-  /** Pending edits from Changeset store */
   updatesByPk?: Record<string, { changes: Record<string, DbValue> }>;
   deletesByPk?: Record<string, unknown>;
   insertedRows?: RowInsert[];
@@ -35,24 +73,141 @@ interface DataGridProps {
   onEditCell?: (pk: Record<string, DbValue>, column: string, newValue: DbValue) => void;
   onEditInsertedCell?: (clientRowId: string, column: string, newValue: DbValue) => void;
   onToggleDeleteRow?: (pk: Record<string, DbValue>) => void;
+  onRevertRow?: (pk: Record<string, DbValue>) => void;
   onRemoveInsertedRow?: (clientRowId: string) => void;
+  onUndo?: () => void;
+  onSave?: () => void;
   onInspectCell?: (target: InspectedCellTarget) => void;
   onForeignKeyJump?: (refTable: string, refColumn: string, value: DbValue) => void;
 }
 
-interface GridRowModel {
-  kind: "existing" | "inserted";
-  index: number;
-  clientRowId?: string;
-  cells: DbValue[];
-  pk?: Record<string, DbValue>;
-  pkKey?: string;
+interface GridCellProps {
+  rowIdx: number;
+  colIdx: number;
+  width: number;
+  left: number;
+  value: DbValue | undefined;
+  isSelected: boolean;
+  isFocused: boolean;
+  isModified: boolean;
+  isEditing: boolean;
+  editDraft: string;
+  fkRefTable?: string | null;
+  fkRefColumn?: string | null;
+  onDraftChange: (next: string) => void;
+  onCommitEdit: () => void;
+  onCancelEdit: () => void;
+  onForeignKeyJump?: (refTable: string, refColumn: string, value: DbValue) => void;
 }
+
+/**
+ * Memoized grid cell avoiding per-cell closure allocation; click/mousedown/dblclick
+ * are delegated on the container via `data-row` / `data-col` attributes (U-08).
+ */
+const GridCell = React.memo(function GridCell({
+  rowIdx,
+  colIdx,
+  width,
+  left,
+  value,
+  isSelected,
+  isFocused,
+  isModified,
+  isEditing,
+  editDraft,
+  fkRefTable,
+  fkRefColumn,
+  onDraftChange,
+  onCommitEdit,
+  onCancelEdit,
+  onForeignKeyJump,
+}: GridCellProps) {
+  const isNull = !value || value.type === "null";
+  const isEmptyString = !isNull && value.type === "text" && value.value === "";
+
+  return (
+    <div
+      role="gridcell"
+      aria-colindex={colIdx + 2}
+      aria-selected={isSelected}
+      data-row={rowIdx}
+      data-col={colIdx}
+      style={{
+        position: "absolute",
+        top: 0,
+        left,
+        width,
+        height: "100%",
+      }}
+      className={cn(
+        "border-r border-border/60",
+        isModified && "bg-amber-500/20",
+        isSelected && "bg-primary/15",
+        isFocused && "ring-2 ring-inset ring-primary",
+      )}
+    >
+      {isEditing ? (
+        <input
+          autoFocus
+          value={editDraft}
+          onChange={(e) => onDraftChange(e.target.value)}
+          onBlur={onCommitEdit}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              onCommitEdit();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              onCancelEdit();
+            }
+          }}
+          className="h-full w-full bg-background px-1.5 font-mono text-xs text-foreground outline-2 outline-primary"
+        />
+      ) : (
+        <div
+          className={cn(
+            "flex h-full w-full items-center justify-between gap-1 truncate px-2 font-mono text-xs select-none",
+            isNull && "italic text-slate-600 dark:text-slate-400",
+          )}
+        >
+          {isNull ? (
+            <span className="rounded bg-surface-muted px-1 text-[10px] font-medium tracking-wide text-slate-600 dark:text-slate-300">
+              NULL
+            </span>
+          ) : isEmptyString ? (
+            <span className="italic text-[11px] text-slate-500 dark:text-slate-400" title="Empty string ('')">
+              &quot;&quot;
+            </span>
+          ) : (
+            <span className="truncate">{formatDbValue(value)}</span>
+          )}
+          {fkRefTable && fkRefColumn && !isNull && value && onForeignKeyJump && (
+            <button
+              type="button"
+              aria-label={`Jump to ${fkRefTable}.${fkRefColumn}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onForeignKeyJump(fkRefTable, fkRefColumn, value);
+              }}
+              title={`Jump to ${fkRefTable}.${fkRefColumn}`}
+              className="shrink-0 rounded p-0.5 text-primary opacity-75 hover:bg-primary/15 hover:opacity-100 focus-visible:ring-2 focus-visible:ring-primary/50"
+            >
+              <ExternalLink className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
 
 export function DataGrid({
   tableName = "result",
   columns,
   rows,
+  resultId,
+  totalRowCount,
   sorts = [],
   editable = false,
   primaryKeyColumns = [],
@@ -63,17 +218,57 @@ export function DataGrid({
   onEditCell,
   onEditInsertedCell,
   onToggleDeleteRow,
+  onRevertRow,
   onRemoveInsertedRow,
+  onUndo,
+  onSave,
   onInspectCell,
   onForeignKeyJump,
 }: DataGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [selectedCell, setSelectedCell] = useState<{ row: number; col: number } | null>(null);
+  const draggingRef = useRef(false);
+  const density = useUiStore((s) => s.density);
+  const defaultCopyFormat = useUiStore((s) => s.defaultCopyFormat);
+  const setDefaultCopyFormat = useUiStore((s) => s.setDefaultCopyFormat);
+  const setStatusMessage = useUiStore((s) => s.setStatusMessage);
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  const rowHeight = density === "comfortable" ? 34 : 26;
+  const headerHeight = density === "comfortable" ? 36 : 30;
+
+  const existingRowCount = resultId ? Math.max(rows.length, totalRowCount ?? rows.length) : rows.length;
+  const totalDisplayRows = insertedRows.length + existingRowCount;
+
+  // U-02: LRU windowed row cache over Rust ResultStore
+  const { getRow, ensureRowLoaded } = useResultPages(resultId, rows, existingRowCount);
+
+  const [selection, setSelection] = useState<GridSelection>(EMPTY_SELECTION);
   const [editingCell, setEditingCell] = useState<{
     row: number;
     col: number;
     draft: string;
+    dirty: boolean;
   } | null>(null);
+  const [contextRowIdx, setContextRowIdx] = useState<number>(0);
+
+  // U-08: Auto-measured column widths via canvas.measureText on first 20 rows, plus user overrides
+  const columnKey = useMemo(() => columns.map((c) => c.name).join("\0"), [columns]);
+  const baseWidths = useMemo(
+    () => computeAutoColumnWidths(columns, rows),
+    // Recompute auto widths only when column set changes (or initial rows arrive)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [columnKey, rows.length > 0],
+  );
+  const [widthOverrides, setWidthOverrides] = useState<Record<number, number>>({});
+  useEffect(() => {
+    setWidthOverrides({});
+  }, [columnKey]);
+
+  const effectiveWidths = useMemo(
+    () => baseWidths.map((w, idx) => widthOverrides[idx] ?? w),
+    [baseWidths, widthOverrides],
+  );
+  const colLayout = useMemo(() => buildColumnPrefixLayout(effectiveWidths), [effectiveWidths]);
 
   const pkIndices = useMemo(
     () =>
@@ -83,191 +278,406 @@ export function DataGrid({
     [primaryKeyColumns, columns],
   );
 
-  const data: GridRowModel[] = useMemo(() => {
-    const insertedModels: GridRowModel[] = insertedRows.map((ins, i) => ({
-      kind: "inserted",
-      index: i,
-      clientRowId: ins.clientRowId,
-      cells: columns.map((col) => ins.values[col.name] ?? { type: "null" }),
-    }));
-
-    const existingModels: GridRowModel[] = rows.map((r, i) => {
+  // Extract row cells + PK on demand for visible rows only (zero upfront O(N) model allocation!)
+  const resolveRow = useCallback(
+    (displayRowIdx: number) => {
+      if (displayRowIdx < insertedRows.length) {
+        const ins = insertedRows[displayRowIdx];
+        return {
+          kind: "inserted" as const,
+          displayIdx: displayRowIdx,
+          existingIdx: -1,
+          clientRowId: ins.clientRowId,
+          cells: columns.map((c) => ins.values[c.name] ?? ({ type: "null" } as DbValue)),
+          pk: undefined as Record<string, DbValue> | undefined,
+          pkKey: undefined as string | undefined,
+          loading: false,
+        };
+      }
+      const existingIdx = displayRowIdx - insertedRows.length;
+      const cells = getRow(existingIdx);
+      if (!cells) {
+        return {
+          kind: "existing" as const,
+          displayIdx: displayRowIdx,
+          existingIdx,
+          clientRowId: undefined,
+          cells: undefined,
+          pk: undefined,
+          pkKey: undefined,
+          loading: true,
+        };
+      }
       let pk: Record<string, DbValue> | undefined;
       let pkKey: string | undefined;
       if (pkIndices.length > 0) {
         pk = {};
         for (const item of pkIndices) {
-          pk[item.name] = r[item.idx] ?? { type: "null" };
+          pk[item.name] = cells[item.idx] ?? { type: "null" };
         }
         pkKey = serializePk(pk);
       }
-      return { kind: "existing", index: i, cells: r, pk, pkKey };
-    });
-
-    return [...insertedModels, ...existingModels];
-  }, [insertedRows, rows, columns, pkIndices]);
-
-  const tableColumns = useMemo<ColumnDef<GridRowModel>[]>(
-    () =>
-      columns.map((col, colIdx) => ({
-        id: col.name,
-        header: () => {
-          const sortEntry = sorts.find((s) => s.column === col.name);
-          return (
-            <button
-              type="button"
-              onClick={(e) => onToggleSort?.(col.name, e.shiftKey)}
-              className="flex w-full items-center justify-between gap-1 text-left"
-              title={`${col.name} (${col.dataType})`}
-            >
-              <span className="flex items-center gap-1 truncate font-semibold">
-                {col.isPrimaryKey && <KeyRound className="h-3 w-3 shrink-0 text-amber-500" />}
-                <span className="truncate">{col.name}</span>
-              </span>
-              <span className="flex shrink-0 items-center gap-0.5 text-[10px] text-muted">
-                {sortEntry?.direction === "asc" && <ArrowUp className="h-3 w-3 text-primary" />}
-                {sortEntry?.direction === "desc" && <ArrowDown className="h-3 w-3 text-primary" />}
-              </span>
-            </button>
-          );
-        },
-        size: 160,
-        minSize: 70,
-        maxSize: 600,
-        cell: ({ row }) => {
-          const model = row.original;
-          const baseVal = model.cells[colIdx] ?? { type: "null" };
-          const pendingPatch =
-            model.kind === "existing" && model.pkKey
-              ? updatesByPk[model.pkKey]?.changes[col.name]
-              : undefined;
-          const displayVal = pendingPatch ?? baseVal;
-          const isModified = pendingPatch !== undefined;
-          const isSelected = selectedCell?.row === row.index && selectedCell?.col === colIdx;
-          const isEditing = editingCell?.row === row.index && editingCell?.col === colIdx;
-
-          if (isEditing) {
-            return (
-              <input
-                autoFocus
-                value={editingCell.draft}
-                onChange={(e) =>
-                  setEditingCell({ ...editingCell, draft: e.target.value })
-                }
-                onBlur={() => commitInlineEdit(model, col, colIdx, displayVal, editingCell.draft)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    commitInlineEdit(model, col, colIdx, displayVal, editingCell.draft);
-                  } else if (e.key === "Escape") {
-                    setEditingCell(null);
-                  }
-                }}
-                className="h-full w-full bg-background px-1.5 font-mono text-xs text-foreground outline-2 outline-primary"
-              />
-            );
-          }
-
-          return (
-            <div
-              onClick={() => {
-                setSelectedCell({ row: row.index, col: colIdx });
-                onInspectCell?.({
-                  columnName: col.name,
-                  value: displayVal,
-                  rowIndex: row.index,
-                  primaryKey: model.pk,
-                });
-              }}
-              onDoubleClick={() => {
-                if (!editable) return;
-                if (model.kind === "existing" && !model.pk) return;
-                setEditingCell({
-                  row: row.index,
-                  col: colIdx,
-                  draft: displayVal.type === "null" ? "" : formatDbValue(displayVal),
-                });
-              }}
-              className={cn(
-                "flex h-full w-full items-center justify-between gap-1 truncate px-2 font-mono text-xs select-none",
-                displayVal.type === "null" && "italic text-muted",
-                isModified && "bg-amber-500/20 text-foreground",
-                isSelected && "ring-1 ring-inset ring-primary bg-primary/10",
-              )}
-            >
-              <span className="truncate">{formatDbValue(displayVal)}</span>
-              {col.fkRefTable && col.fkRefColumn && displayVal.type !== "null" && onForeignKeyJump && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onForeignKeyJump(col.fkRefTable!, col.fkRefColumn!, displayVal);
-                  }}
-                  title={`Jump to ${col.fkRefTable}.${col.fkRefColumn}`}
-                  className="shrink-0 rounded p-0.5 text-primary opacity-70 hover:bg-primary/15 hover:opacity-100"
-                >
-                  <ExternalLink className="h-3 w-3" />
-                </button>
-              )}
-            </div>
-          );
-        },
-      })),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [columns, sorts, updatesByPk, selectedCell, editingCell, editable],
+      return {
+        kind: "existing" as const,
+        displayIdx: displayRowIdx,
+        existingIdx,
+        clientRowId: undefined,
+        cells,
+        pk,
+        pkKey,
+        loading: false,
+      };
+    },
+    [insertedRows, columns, getRow, pkIndices],
   );
 
-  const commitInlineEdit = (
-    model: GridRowModel,
-    col: ColumnMeta,
-    _colIdx: number,
-    originalVal: DbValue,
-    draft: string,
-  ) => {
+  const rowVirtualizer = useVirtualizer({
+    count: totalDisplayRows,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => rowHeight,
+    overscan: 16,
+  });
+
+  // U-08: Horizontal column virtualization (especially vital for 30-200+ column tables)
+  const colVirtualizer = useVirtualizer({
+    horizontal: true,
+    count: columns.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: (idx) => effectiveWidths[idx] ?? 150,
+    overscan: 6,
+  });
+
+  useEffect(() => {
+    colVirtualizer.measure();
+  }, [effectiveWidths, colVirtualizer]);
+
+  useEffect(() => {
+    rowVirtualizer.measure();
+  }, [rowHeight, rowVirtualizer]);
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const virtualCols = colVirtualizer.getVirtualItems();
+
+  // Prefetch visible ResultStore pages when scrolling (U-02)
+  useEffect(() => {
+    if (!resultId || virtualRows.length === 0) return;
+    const firstExisting = Math.max(0, virtualRows[0].index - insertedRows.length);
+    const lastExisting = Math.max(0, virtualRows[virtualRows.length - 1].index - insertedRows.length);
+    ensureRowLoaded(firstExisting);
+    ensureRowLoaded(lastExisting);
+  }, [resultId, virtualRows, insertedRows.length, ensureRowLoaded]);
+
+  // Stop drag selection on window mouseup
+  useEffect(() => {
+    const onUp = () => {
+      draggingRef.current = false;
+    };
+    window.addEventListener("mouseup", onUp);
+    return () => window.removeEventListener("mouseup", onUp);
+  }, []);
+
+  const startResizeColumn = (colIdx: number, startX: number) => {
+    const initialW = effectiveWidths[colIdx] ?? 150;
+    const onMove = (ev: MouseEvent) => {
+      const nextW = Math.max(64, Math.min(800, initialW + (ev.clientX - startX)));
+      setWidthOverrides((prev) => ({ ...prev, [colIdx]: nextW }));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const getDisplayCellValue = useCallback(
+    (displayRowIdx: number, colIdx: number): DbValue | undefined => {
+      const model = resolveRow(displayRowIdx);
+      if (!model.cells) return undefined;
+      const baseVal = model.cells[colIdx] ?? { type: "null" };
+      if (model.kind === "existing" && model.pkKey) {
+        const colName = columns[colIdx]?.name;
+        const patch = colName ? updatesByPk[model.pkKey]?.changes[colName] : undefined;
+        if (patch !== undefined) return patch;
+      }
+      return baseVal;
+    },
+    [resolveRow, columns, updatesByPk],
+  );
+
+  const commitCellValue = useCallback(
+    (displayRowIdx: number, colIdx: number, nextVal: DbValue) => {
+      const model = resolveRow(displayRowIdx);
+      const col = columns[colIdx];
+      if (!col) return;
+      if (model.kind === "inserted" && model.clientRowId) {
+        onEditInsertedCell?.(model.clientRowId, col.name, nextVal);
+      } else if (model.kind === "existing" && model.pk) {
+        onEditCell?.(model.pk, col.name, nextVal);
+      }
+    },
+    [resolveRow, columns, onEditInsertedCell, onEditCell],
+  );
+
+  const commitInlineEdit = useCallback(() => {
+    if (!editingCell) return;
+    const { row, col, draft, dirty } = editingCell;
+    const currentVal = getDisplayCellValue(row, col);
     setEditingCell(null);
-    const parsed = parseEditedCellValue(draft, originalVal);
-    if (model.kind === "inserted" && model.clientRowId) {
-      onEditInsertedCell?.(model.clientRowId, col.name, parsed);
-    } else if (model.kind === "existing" && model.pk) {
-      onEditCell?.(model.pk, col.name, parsed);
+    if (!dirty) return;
+    const parsed = parseEditedCellValue(draft, currentVal, dirty);
+    commitCellValue(row, col, parsed);
+  }, [editingCell, getDisplayCellValue, commitCellValue]);
+
+  const beginEditCell = useCallback(
+    (rowIdx: number, colIdx: number) => {
+      if (!editable) return;
+      const model = resolveRow(rowIdx);
+      if (model.loading) return;
+      if (model.kind === "existing" && !model.pk) return;
+      const val = getDisplayCellValue(rowIdx, colIdx);
+      setEditingCell({
+        row: rowIdx,
+        col: colIdx,
+        draft: !val || val.type === "null" ? "" : formatDbValue(val),
+        dirty: false,
+      });
+    },
+    [editable, resolveRow, getDisplayCellValue],
+  );
+
+  const setSelectedCellsToNull = useCallback(() => {
+    if (!editable || selection.ranges.length === 0) return;
+    const { rowIndices, colIndices } = collectSelectedIndices(
+      selection,
+      totalDisplayRows,
+      columns.length,
+    );
+    for (const r of rowIndices) {
+      for (const c of colIndices) {
+        commitCellValue(r, c, { type: "null" });
+      }
+    }
+  }, [editable, selection, totalDisplayRows, columns.length, commitCellValue]);
+
+  // U-06 & U-43: Copy selection — delegates massive ranges to Rust `copy_result_range`!
+  const copySelection = useCallback(
+    async (format: CopyFormat, remember = false) => {
+      if (remember) {
+        setDefaultCopyFormat(format);
+      }
+      if (selection.ranges.length === 0) return;
+
+      const selectedCells = countSelectedCells(selection);
+      try {
+        let text = "";
+        if (resultId && insertedRows.length === 0 && (selectedCells > 1000 || totalDisplayRows > 500)) {
+          // Offload large copy directly to Rust ResultStore (U-06: 100k rows < 1s without UI jank)
+          text = await api.copyResultRange(resultId, selection.ranges, format, tableName);
+        } else {
+          const { rowIndices, colIndices } = collectSelectedIndices(
+            selection,
+            totalDisplayRows,
+            columns.length,
+          );
+          if (rowIndices.length === 1 && colIndices.length === 1 && format === defaultCopyFormat) {
+            const val = getDisplayCellValue(rowIndices[0], colIndices[0]);
+            text = !val || val.type === "null" ? "NULL" : formatDbValue(val);
+          } else {
+            const selectedRows: DbValue[][] = rowIndices.map((ri) =>
+              columns.map((_, ci): DbValue => getDisplayCellValue(ri, ci) ?? { type: "null" }),
+            );
+            text = formatGridSelection(tableName, columns, selectedRows, colIndices, format);
+          }
+        }
+        await navigator.clipboard.writeText(text);
+        setStatusMessage(`Copied ${selectedCells.toLocaleString()} cell(s) as ${format.toUpperCase()}`);
+      } catch (err) {
+        pushToast({
+          kind: "error",
+          title: "Copy failed",
+          detail: String(err),
+        });
+      }
+    },
+    [
+      selection,
+      resultId,
+      insertedRows.length,
+      totalDisplayRows,
+      tableName,
+      columns,
+      defaultCopyFormat,
+      getDisplayCellValue,
+      setDefaultCopyFormat,
+      setStatusMessage,
+      pushToast,
+    ],
+  );
+
+  // Event delegation helpers (U-08: avoids creating per-cell closures)
+  const extractCellCoords = (target: EventTarget | null): { row: number; col: number } | null => {
+    const el = (target as HTMLElement | null)?.closest<HTMLElement>("[data-row][data-col]");
+    if (!el) return null;
+    const row = Number(el.dataset.row);
+    const col = Number(el.dataset.col);
+    if (Number.isNaN(row) || Number.isNaN(col)) return null;
+    return { row, col };
+  };
+
+  const inspectCellAt = useCallback(
+    (rowIdx: number, colIdx: number) => {
+      if (!onInspectCell) return;
+      const model = resolveRow(rowIdx);
+      const col = columns[colIdx];
+      const val = getDisplayCellValue(rowIdx, colIdx);
+      if (!col || !val) return;
+      onInspectCell({
+        columnName: col.name,
+        value: val,
+        rowIndex: rowIdx,
+        primaryKey: model.pk,
+      });
+    },
+    [onInspectCell, resolveRow, columns, getDisplayCellValue],
+  );
+
+  const handleContainerMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("input, button")) return;
+    const coords = extractCellCoords(e.target);
+    if (!coords) return;
+
+    if (e.shiftKey) {
+      setSelection((prev) => extendSelectionTo(prev, coords.row, coords.col));
+    } else if (isModKey(e)) {
+      setSelection((prev) => addRangeSelection(prev, coords.row, coords.col));
+    } else {
+      setSelection(selectSingleCell(coords.row, coords.col));
+      draggingRef.current = true;
+    }
+    inspectCellAt(coords.row, coords.col);
+  };
+
+  const handleContainerMouseOver = (e: React.MouseEvent) => {
+    if (!draggingRef.current) return;
+    const coords = extractCellCoords(e.target);
+    if (!coords) return;
+    // U-06: Only updates state when hovered cell actually changes
+    setSelection((prev) => extendSelectionTo(prev, coords.row, coords.col));
+  };
+
+  const handleContainerDoubleClick = (e: React.MouseEvent) => {
+    const coords = extractCellCoords(e.target);
+    if (!coords) return;
+    beginEditCell(coords.row, coords.col);
+  };
+
+  const handleContainerContextMenu = (e: React.MouseEvent) => {
+    const coords = extractCellCoords(e.target);
+    if (coords) {
+      setContextRowIdx(coords.row);
+      if (!isCellSelected(selection, coords.row, coords.col)) {
+        setSelection(selectSingleCell(coords.row, coords.col));
+      }
     }
   };
 
-  const table = useReactTable({
-    data,
-    columns: tableColumns,
-    columnResizeMode: "onChange",
-    getCoreRowModel: getCoreRowModel(),
-  });
-
-  const tableRows = table.getRowModel().rows;
-  const rowVirtualizer = useVirtualizer({
-    count: tableRows.length,
-    getScrollElement: () => scrollRef.current,
-    estimateSize: () => 28,
-    overscan: 20,
-  });
-
+  // U-06 & U-26: Complete keyboard navigation, range selection, editing, copy/paste, undo
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (!selectedCell || editingCell) return;
-    const { row, col } = selectedCell;
-    if (e.key === "ArrowDown") {
+    if (editingCell) return;
+    const mod = isModKey(e);
+    const keyLower = e.key.toLowerCase();
+
+    if (mod && keyLower === "a") {
       e.preventDefault();
-      setSelectedCell({ row: Math.min(tableRows.length - 1, row + 1), col });
+      setSelection(selectAllCells(totalDisplayRows, columns.length));
+      return;
+    }
+    if (mod && keyLower === "c") {
+      e.preventDefault();
+      void copySelection(defaultCopyFormat);
+      return;
+    }
+    if (mod && keyLower === "v" && editable && selection.focus) {
+      e.preventDefault();
+      const { row, col } = selection.focus;
+      void navigator.clipboard.readText().then((clip) => {
+        const cur = getDisplayCellValue(row, col);
+        commitCellValue(row, col, parseEditedCellValue(clip, cur, true));
+      });
+      return;
+    }
+    if (mod && keyLower === "z" && editable && onUndo) {
+      e.preventDefault();
+      onUndo();
+      return;
+    }
+    if (mod && keyLower === "s" && editable && onSave) {
+      e.preventDefault();
+      onSave();
+      return;
+    }
+    // Explicit Set NULL shortcut: Mod+Shift+N or Delete/Backspace on editable cell (U-26 & U-27)
+    if (
+      editable &&
+      selection.focus &&
+      ((mod && e.shiftKey && keyLower === "n") || e.key === "Delete" || e.key === "Backspace")
+    ) {
+      e.preventDefault();
+      setSelectedCellsToNull();
+      return;
+    }
+
+    const focus = selection.focus ?? { row: 0, col: 0 };
+    if (e.key === "Enter" || e.key === "F2") {
+      e.preventDefault();
+      beginEditCell(focus.row, focus.col);
+      return;
+    }
+
+    let nextRow = focus.row;
+    let nextCol = focus.col;
+    let moved = false;
+
+    if (mod && e.key === "End") {
+      nextRow = Math.max(0, totalDisplayRows - 1);
+      nextCol = Math.max(0, columns.length - 1);
+      moved = true;
+    } else if (mod && e.key === "Home") {
+      nextRow = 0;
+      nextCol = 0;
+      moved = true;
+    } else if (e.key === "ArrowDown") {
+      nextRow = Math.min(totalDisplayRows - 1, focus.row + 1);
+      moved = true;
     } else if (e.key === "ArrowUp") {
+      nextRow = Math.max(0, focus.row - 1);
+      moved = true;
+    } else if (e.key === "ArrowRight" || (e.key === "Tab" && !e.shiftKey)) {
+      nextCol = Math.min(columns.length - 1, focus.col + 1);
+      moved = true;
+    } else if (e.key === "ArrowLeft" || (e.key === "Tab" && e.shiftKey)) {
+      nextCol = Math.max(0, focus.col - 1);
+      moved = true;
+    } else if (e.key === "PageDown") {
+      nextRow = Math.min(totalDisplayRows - 1, focus.row + 20);
+      moved = true;
+    } else if (e.key === "PageUp") {
+      nextRow = Math.max(0, focus.row - 20);
+      moved = true;
+    }
+
+    if (moved && totalDisplayRows > 0 && columns.length > 0) {
       e.preventDefault();
-      setSelectedCell({ row: Math.max(0, row - 1), col });
-    } else if (e.key === "ArrowRight" || e.key === "Tab") {
-      e.preventDefault();
-      setSelectedCell({ row, col: Math.min(columns.length - 1, col + 1) });
-    } else if (e.key === "ArrowLeft") {
-      e.preventDefault();
-      setSelectedCell({ row, col: Math.max(0, col - 1) });
-    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "c") {
-      const model = tableRows[row]?.original;
-      if (model) {
-        const val = model.cells[col];
-        void navigator.clipboard.writeText(formatDbValue(val));
+      if (e.shiftKey && e.key !== "Tab") {
+        setSelection((prev) => extendSelectionTo(prev, nextRow, nextCol));
+      } else {
+        setSelection(selectSingleCell(nextRow, nextCol));
       }
+      rowVirtualizer.scrollToIndex(nextRow, { align: "auto" });
+      colVirtualizer.scrollToIndex(nextCol, { align: "auto" });
+      inspectCellAt(nextRow, nextCol);
     }
   };
 
@@ -279,142 +689,300 @@ export function DataGrid({
     );
   }
 
+  const contextModel = resolveRow(contextRowIdx);
+  const contextRowDeleted = Boolean(
+    contextModel.kind === "existing" && contextModel.pkKey && deletesByPk[contextModel.pkKey],
+  );
+  const contextRowModified = Boolean(
+    contextModel.kind === "existing" &&
+      contextModel.pkKey &&
+      (updatesByPk[contextModel.pkKey] || deletesByPk[contextModel.pkKey]),
+  );
+
+  const totalWidth = ROW_NUM_COL_WIDTH + colLayout.totalWidth;
+
   return (
-    <div
-      ref={scrollRef}
-      tabIndex={0}
-      onKeyDown={handleKeyDown}
-      className="relative h-full w-full overflow-auto bg-background focus:outline-none"
-    >
-      <div style={{ width: table.getTotalSize() + 44 }} className="min-w-full">
-        {/* Sticky Header */}
-        <div className="sticky top-0 z-10 flex border-b border-border bg-surface text-xs">
-          <div className="flex w-11 shrink-0 items-center justify-center border-r border-border text-[10px] font-semibold text-muted">
-            #
-          </div>
-          {table.getHeaderGroups().map((hg) =>
-            hg.headers.map((header) => (
-              <div
-                key={header.id}
-                style={{ width: header.getSize() }}
-                className="relative flex h-8 shrink-0 items-center border-r border-border px-2 text-foreground"
-              >
-                {flexRender(header.column.columnDef.header, header.getContext())}
-                <div
-                  onMouseDown={header.getResizeHandler()}
-                  onTouchStart={header.getResizeHandler()}
-                  className="absolute right-0 top-0 h-full w-1.5 cursor-col-resize hover:bg-primary/60"
-                />
-              </div>
-            )),
-          )}
-        </div>
-
-        {/* Virtualized Rows */}
+    <ContextMenu.Root>
+      <ContextMenu.Trigger asChild>
         <div
-          style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: "relative" }}
+          ref={scrollRef}
+          role="grid"
+          aria-rowcount={totalDisplayRows + 1}
+          aria-colcount={columns.length + 1}
+          tabIndex={0}
+          onKeyDown={handleKeyDown}
+          onMouseDown={handleContainerMouseDown}
+          onMouseOver={handleContainerMouseOver}
+          onDoubleClick={handleContainerDoubleClick}
+          onContextMenu={handleContainerContextMenu}
+          className="relative h-full w-full overflow-auto bg-background focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/50"
         >
-          {rowVirtualizer.getVirtualItems().map((vRow) => {
-            const row = tableRows[vRow.index];
-            const model = row.original;
-            const isDeleted = Boolean(
-              model.kind === "existing" && model.pkKey && deletesByPk[model.pkKey],
-            );
-            const isInserted = model.kind === "inserted";
+          <div style={{ width: totalWidth, minWidth: "100%" }}>
+            {/* Sticky Header with Virtualized Columns */}
+            <div
+              role="row"
+              aria-rowindex={1}
+              style={{ height: headerHeight, width: totalWidth }}
+              className="sticky top-0 z-20 flex border-b border-border bg-surface text-xs"
+            >
+              {/* Top-left Select All corner */}
+              <button
+                type="button"
+                aria-label="Select all cells"
+                title="Select all (Cmd/Ctrl+A)"
+                onClick={() => setSelection(selectAllCells(totalDisplayRows, columns.length))}
+                style={{ width: ROW_NUM_COL_WIDTH, height: headerHeight }}
+                className="sticky left-0 z-30 flex shrink-0 items-center justify-center border-r border-border bg-surface text-[10px] font-semibold text-muted hover:bg-surface-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/50"
+              >
+                #
+              </button>
 
-            return (
-              <ContextMenu.Root key={row.id}>
-                <ContextMenu.Trigger asChild>
+              <div className="relative h-full flex-1">
+                {virtualCols.map((vCol) => {
+                  const col = columns[vCol.index];
+                  const sortEntry = sorts.find((s) => s.column === col.name);
+                  const left = colLayout.offsets[vCol.index];
+                  const width = effectiveWidths[vCol.index];
+
+                  return (
+                    <div
+                      key={col.name}
+                      role="columnheader"
+                      aria-colindex={vCol.index + 2}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left,
+                        width,
+                        height: headerHeight,
+                      }}
+                      className="flex items-center border-r border-border bg-surface px-2 text-foreground"
+                    >
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          if (e.altKey) {
+                            setSelection((prev) =>
+                              selectEntireColumn(prev, vCol.index, totalDisplayRows, isModKey(e)),
+                            );
+                          } else if (onToggleSort) {
+                            onToggleSort(col.name, e.shiftKey);
+                          } else {
+                            setSelection((prev) =>
+                              selectEntireColumn(prev, vCol.index, totalDisplayRows, isModKey(e)),
+                            );
+                          }
+                        }}
+                        className="flex w-full items-center justify-between gap-1 text-left focus-visible:ring-2 focus-visible:ring-primary/50 rounded"
+                        title={`${col.name} (${col.dataType}) — click to sort, Alt+click to select column`}
+                      >
+                        <span className="flex items-center gap-1 truncate font-semibold">
+                          {col.isPrimaryKey && (
+                            <KeyRound className="h-3 w-3 shrink-0 text-amber-500" />
+                          )}
+                          <span className="truncate">{col.name}</span>
+                        </span>
+                        <span className="flex shrink-0 items-center gap-0.5 text-[10px] text-muted">
+                          {sortEntry?.direction === "asc" && (
+                            <ArrowUp className="h-3 w-3 text-primary" />
+                          )}
+                          {sortEntry?.direction === "desc" && (
+                            <ArrowDown className="h-3 w-3 text-primary" />
+                          )}
+                        </span>
+                      </button>
+                      <div
+                        role="separator"
+                        aria-orientation="vertical"
+                        onMouseDown={(e) => {
+                          e.stopPropagation();
+                          startResizeColumn(vCol.index, e.clientX);
+                        }}
+                        className="absolute right-0 top-0 h-full w-1.5 cursor-col-resize hover:bg-primary/60"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Virtualized Rows x Virtualized Columns */}
+            <div
+              style={{
+                height: rowVirtualizer.getTotalSize(),
+                width: totalWidth,
+                position: "relative",
+              }}
+            >
+              {virtualRows.map((vRow) => {
+                const model = resolveRow(vRow.index);
+                const isDeleted = Boolean(
+                  model.kind === "existing" && model.pkKey && deletesByPk[model.pkKey],
+                );
+                const isInserted = model.kind === "inserted";
+
+                return (
                   <div
+                    key={vRow.key}
+                    role="row"
+                    aria-rowindex={vRow.index + 2}
                     style={{
                       position: "absolute",
                       top: 0,
                       left: 0,
-                      width: "100%",
-                      height: `${vRow.size}px`,
+                      width: totalWidth,
+                      height: vRow.size,
                       transform: `translateY(${vRow.start}px)`,
                     }}
                     className={cn(
-                      "flex border-b border-border/60 hover:bg-surface-muted/60",
+                      "flex border-b border-border/60 hover:bg-surface-muted/50",
                       isInserted && "bg-emerald-500/10",
                       isDeleted && "bg-red-500/15 line-through opacity-75",
                     )}
                   >
-                    <div className="flex w-11 shrink-0 items-center justify-center border-r border-border bg-surface/60 font-mono text-[10px] text-muted">
-                      {isInserted ? "+" : model.index + 1}
-                    </div>
-                    {row.getVisibleCells().map((cell) => (
-                      <div
-                        key={cell.id}
-                        style={{ width: cell.column.getSize() }}
-                        className="h-full shrink-0 border-r border-border/60"
-                      >
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                      </div>
-                    ))}
-                  </div>
-                </ContextMenu.Trigger>
-
-                <ContextMenu.Portal>
-                  <ContextMenu.Content className="z-50 min-w-44 rounded-md border border-border bg-background p-1 text-xs shadow-lg">
-                    <ContextMenu.Item
-                      onSelect={() => {
-                        const colIdx = selectedCell?.col ?? 0;
-                        void navigator.clipboard.writeText(formatDbValue(model.cells[colIdx]));
-                      }}
-                      className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
-                    >
-                      Copy Cell Value
-                    </ContextMenu.Item>
-                    <ContextMenu.Item
-                      onSelect={() => void navigator.clipboard.writeText(rowToCsv(model.cells))}
-                      className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
-                    >
-                      Copy Row as CSV
-                    </ContextMenu.Item>
-                    <ContextMenu.Item
-                      onSelect={() =>
-                        void navigator.clipboard.writeText(rowToJson(columns, model.cells))
-                      }
-                      className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
-                    >
-                      Copy Row as JSON
-                    </ContextMenu.Item>
-                    <ContextMenu.Item
-                      onSelect={() =>
-                        void navigator.clipboard.writeText(
-                          rowToSqlInsert(tableName, columns, model.cells),
+                    {/* Sticky Row Number Gutter */}
+                    <button
+                      type="button"
+                      aria-label={`Select row ${vRow.index + 1}`}
+                      onClick={(e) =>
+                        setSelection((prev) =>
+                          selectEntireRow(prev, vRow.index, columns.length, isModKey(e)),
                         )
                       }
-                      className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
+                      style={{ width: ROW_NUM_COL_WIDTH }}
+                      className="sticky left-0 z-10 flex h-full shrink-0 items-center justify-center border-r border-border bg-surface/90 font-mono text-[10px] text-muted hover:bg-surface-muted hover:text-foreground"
                     >
-                      Copy Row as SQL INSERT
-                    </ContextMenu.Item>
-                    {editable && (
-                      <>
-                        <ContextMenu.Separator className="my-1 h-px bg-border" />
-                        <ContextMenu.Item
-                          onSelect={() => {
-                            if (model.kind === "inserted" && model.clientRowId) {
-                              onRemoveInsertedRow?.(model.clientRowId);
-                            } else if (model.pk) {
-                              onToggleDeleteRow?.(model.pk);
-                            }
-                          }}
-                          className="flex cursor-pointer items-center gap-1.5 rounded px-2 py-1.5 text-danger hover:bg-danger/10 focus:outline-none"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          {isDeleted ? "Undo Delete Row" : "Mark Row for Deletion"}
-                        </ContextMenu.Item>
-                      </>
-                    )}
-                  </ContextMenu.Content>
-                </ContextMenu.Portal>
-              </ContextMenu.Root>
-            );
-          })}
+                      {isInserted ? "+" : model.existingIdx + 1}
+                    </button>
+
+                    {/* Virtualized Cells */}
+                    <div className="relative h-full flex-1">
+                      {model.loading ? (
+                        <div className="flex h-full items-center px-3 font-mono text-[11px] text-muted">
+                          Loading rows...
+                        </div>
+                      ) : (
+                        virtualCols.map((vCol) => {
+                          const colIdx = vCol.index;
+                          const col = columns[colIdx];
+                          const baseVal = model.cells?.[colIdx] ?? { type: "null" };
+                          const patch =
+                            model.kind === "existing" && model.pkKey
+                              ? updatesByPk[model.pkKey]?.changes[col.name]
+                              : undefined;
+                          const displayVal = patch ?? baseVal;
+                          const isSelected = isCellSelected(selection, vRow.index, colIdx);
+                          const isFocused =
+                            selection.focus?.row === vRow.index &&
+                            selection.focus?.col === colIdx;
+                          const isEditing =
+                            editingCell?.row === vRow.index && editingCell?.col === colIdx;
+
+                          return (
+                            <GridCell
+                              key={colIdx}
+                              rowIdx={vRow.index}
+                              colIdx={colIdx}
+                              width={effectiveWidths[colIdx]}
+                              left={colLayout.offsets[colIdx]}
+                              value={displayVal}
+                              isSelected={isSelected}
+                              isFocused={isFocused}
+                              isModified={patch !== undefined}
+                              isEditing={isEditing}
+                              editDraft={isEditing ? editingCell.draft : ""}
+                              fkRefTable={col.fkRefTable}
+                              fkRefColumn={col.fkRefColumn}
+                              onDraftChange={(draft) =>
+                                setEditingCell((prev) =>
+                                  prev ? { ...prev, draft, dirty: true } : null,
+                                )
+                              }
+                              onCommitEdit={commitInlineEdit}
+                              onCancelEdit={() => setEditingCell(null)}
+                              onForeignKeyJump={onForeignKeyJump}
+                            />
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         </div>
-      </div>
-    </div>
+      </ContextMenu.Trigger>
+
+      <ContextMenu.Portal>
+        <ContextMenu.Content className="z-50 min-w-52 rounded-md border border-border bg-background p-1 text-xs shadow-lg">
+          <ContextMenu.Item
+            onSelect={() => void copySelection(defaultCopyFormat)}
+            className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
+          >
+            <Copy className="h-3.5 w-3.5 text-muted" />
+            Copy Selection ({defaultCopyFormat.toUpperCase()})
+          </ContextMenu.Item>
+
+          <ContextMenu.Sub>
+            <ContextMenu.SubTrigger className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none">
+              <span>Copy As...</span>
+              <span className="text-[10px] text-muted">▸</span>
+            </ContextMenu.SubTrigger>
+            <ContextMenu.Portal>
+              <ContextMenu.SubContent className="z-50 min-w-44 rounded-md border border-border bg-background p-1 text-xs shadow-lg">
+                {COPY_FORMAT_OPTIONS.map((opt) => (
+                  <ContextMenu.Item
+                    key={opt.value}
+                    onSelect={() => void copySelection(opt.value, true)}
+                    className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
+                  >
+                    <span>{opt.label}</span>
+                    {defaultCopyFormat === opt.value && (
+                      <span className="text-[10px] font-semibold text-primary">default</span>
+                    )}
+                  </ContextMenu.Item>
+                ))}
+              </ContextMenu.SubContent>
+            </ContextMenu.Portal>
+          </ContextMenu.Sub>
+
+          {editable && (
+            <>
+              <ContextMenu.Separator className="my-1 h-px bg-border" />
+              <ContextMenu.Item
+                onSelect={setSelectedCellsToNull}
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
+              >
+                <Ban className="h-3.5 w-3.5 text-muted" />
+                Set Selected to NULL
+              </ContextMenu.Item>
+              {contextRowModified && contextModel.pk && onRevertRow && (
+                <ContextMenu.Item
+                  onSelect={() => onRevertRow(contextModel.pk!)}
+                  className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
+                >
+                  <RotateCcw className="h-3.5 w-3.5 text-muted" />
+                  Revert Row Changes
+                </ContextMenu.Item>
+              )}
+              <ContextMenu.Item
+                onSelect={() => {
+                  if (contextModel.kind === "inserted" && contextModel.clientRowId) {
+                    onRemoveInsertedRow?.(contextModel.clientRowId);
+                  } else if (contextModel.pk) {
+                    onToggleDeleteRow?.(contextModel.pk);
+                  }
+                }}
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-danger hover:bg-danger/10 focus:outline-none"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {contextRowDeleted ? "Undo Delete Row" : "Mark Row for Deletion"}
+              </ContextMenu.Item>
+            </>
+          )}
+        </ContextMenu.Content>
+      </ContextMenu.Portal>
+    </ContextMenu.Root>
   );
 }

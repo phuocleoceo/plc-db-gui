@@ -126,6 +126,18 @@ pub struct SchemaCache {
     pub database: Option<String>,
     pub schemas: Vec<String>,
     pub tables: Vec<CachedTableMeta>,
+    /// Monotonically increasing cache version for frontend autocomplete memoization (U-10).
+    #[serde(default)]
+    pub version: u64,
+    /// `true` if some schema queries failed and the cache is incomplete (avoiding DbGate's swallowed errors).
+    #[serde(default)]
+    pub partial: bool,
+    /// Optional diagnostic message when `partial == true`.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Lightweight per-table fingerprint (`schema.table` -> hash) for incremental refresh (U-10).
+    #[serde(default)]
+    pub table_hashes: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]

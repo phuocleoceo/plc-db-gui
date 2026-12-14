@@ -1,9 +1,135 @@
 use crate::dialect::SqlDialect;
 use plc_db_core::{ColumnFilter, DbError, DbResult};
+use serde::{Deserialize, Serialize};
+use specta::Type;
 use winnow::ascii::{caseless, multispace0, multispace1};
 use winnow::combinator::{alt, delimited, opt, preceded, separated};
 use winnow::prelude::*;
 use winnow::token::take_while;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterValidationResult {
+    pub valid: bool,
+    pub error: Option<String>,
+    /// 0-based character offset where the syntax error starts (U-24).
+    pub position: Option<u32>,
+}
+
+/// Validates a filter expression and returns a structured error with character offset
+/// when an explicit operator/keyword syntax is malformed (U-24).
+pub fn validate_filter_expression(input: &str) -> FilterValidationResult {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return FilterValidationResult {
+            valid: true,
+            error: None,
+            position: None,
+        };
+    }
+
+    if let Some((msg, pos)) = detect_syntax_error(trimmed) {
+        return FilterValidationResult {
+            valid: false,
+            error: Some(msg),
+            position: Some(pos as u32),
+        };
+    }
+
+    match parse_filter_expression(trimmed) {
+        Ok(_) => FilterValidationResult {
+            valid: true,
+            error: None,
+            position: None,
+        },
+        Err(err) => FilterValidationResult {
+            valid: false,
+            error: Some(err.to_string()),
+            position: Some(0),
+        },
+    }
+}
+
+fn detect_syntax_error(trimmed: &str) -> Option<(String, usize)> {
+    let upper = trimmed.to_uppercase();
+
+    // Check unclosed single quote
+    if trimmed.chars().filter(|&c| c == '\'').count() % 2 == 1 {
+        let pos = trimmed.rfind('\'').unwrap_or(0);
+        return Some(("Unclosed single quote (') in filter value".into(), pos));
+    }
+
+    // Bare comparison operators without a value
+    for op in [">=", "<=", "!=", "<>", "!~", "=", ">", "<", "~", "^"] {
+        if let Some(rest) = trimmed.strip_prefix(op) {
+            if rest.trim().is_empty() {
+                return Some((
+                    format!("Operator '{op}' requires a value after it"),
+                    op.len(),
+                ));
+            }
+            return None;
+        }
+    }
+
+    // Explicit IN / NOT IN syntax check
+    if upper == "IN"
+        || upper.starts_with("IN ")
+        || upper.starts_with("IN(")
+        || upper == "NOT IN"
+        || upper.starts_with("NOT IN ")
+        || upper.starts_with("NOT IN(")
+    {
+        let open_pos = trimmed.find('(');
+        let Some(open) = open_pos else {
+            return Some((
+                "Expected '(' after IN, e.g. IN (1, 2, 3)".into(),
+                trimmed.len(),
+            ));
+        };
+        let Some(close) = trimmed.rfind(')') else {
+            return Some(("Missing closing ')' for IN (...)".into(), trimmed.len()));
+        };
+        if close <= open + 1 || trimmed[open + 1..close].trim().is_empty() {
+            return Some(("IN (...) list cannot be empty".into(), open + 1));
+        }
+        if !trimmed[close + 1..].trim().is_empty() {
+            return Some((
+                "Unexpected trailing characters after ')'".into(),
+                close + 1,
+            ));
+        }
+        return None;
+    }
+
+    // Explicit BETWEEN syntax check
+    if upper == "BETWEEN" || upper.starts_with("BETWEEN ") {
+        let rest = trimmed["BETWEEN".len()..].trim();
+        if rest.is_empty() {
+            return Some((
+                "Expected range after BETWEEN, e.g. BETWEEN 10 AND 20".into(),
+                "BETWEEN".len(),
+            ));
+        }
+        let rest_upper = rest.to_uppercase();
+        if !rest_upper.contains(" AND ") {
+            return Some((
+                "BETWEEN requires 'AND <upper>', e.g. BETWEEN 10 AND 20".into(),
+                trimmed.len(),
+            ));
+        }
+        let parts: Vec<&str> = rest_upper.splitn(2, " AND ").collect();
+        if parts.len() < 2 || parts[0].trim().is_empty() || parts[1].trim().is_empty() {
+            return Some((
+                "BETWEEN requires both lower and upper bounds".into(),
+                trimmed.len(),
+            ));
+        }
+        return None;
+    }
+
+    None
+}
 
 /// Safe AST produced by parsing an Excel-like column filter string.
 ///
@@ -39,6 +165,10 @@ pub fn parse_filter_expression(input: &str) -> DbResult<FilterExpr> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(DbError::InvalidFilter("Filter expression is empty".into()));
+    }
+
+    if let Some((msg, pos)) = detect_syntax_error(trimmed) {
+        return Err(DbError::InvalidFilter(format!("{msg} (at char {pos})")));
     }
 
     let mut slice = trimmed;

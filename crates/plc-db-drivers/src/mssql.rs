@@ -1,15 +1,19 @@
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use plc_db_core::{
     CachedColumnMeta, CachedTableMeta, ColumnDef, ColumnMeta, ConnectionConfig,
-    ConnectionTestResult, DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult, DbSession,
-    DbValue, ExplainResult, ForeignKeyDef, IndexDef, PrimaryKeyDef, QueryResult, SchemaCache,
-    SchemaInfo, SslMode, TableDataRequest, TableKind, TableStructure, TableSummary,
+    ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult,
+    DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef, PrimaryKeyDef,
+    QueryResult, SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind,
+    TableStructure, TableSummary,
 };
-use plc_db_sql::{build_count_sql, build_select_page_sql, SqlDialect};
+use plc_db_sql::{
+    build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
-use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, Row};
+use std::time::{Duration, Instant};
+use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem, Row};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
@@ -78,9 +82,13 @@ impl DbDriver for MssqlDriver {
 }
 
 fn map_tds_err(err: tiberius::error::Error) -> DbError {
+    let line = match &err {
+        tiberius::error::Error::Server(tok) => Some(tok.line()),
+        _ => None,
+    };
     DbError::QueryFailed {
         message: err.to_string(),
-        line: None,
+        line,
         col: None,
         detail: None,
     }
@@ -428,6 +436,10 @@ impl DbSession for MssqlSession {
             database: database.or(self.database.as_deref()).map(ToString::to_string),
             schemas: vec!["dbo".into()],
             tables: cached,
+            version: 1,
+            partial: false,
+            error: None,
+            table_hashes: std::collections::HashMap::new(),
         })
     }
 
@@ -435,51 +447,109 @@ impl DbSession for MssqlSession {
         &self,
         sql: &str,
         cancel: CancellationToken,
+        limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
         let start = Instant::now();
         let mut client = self.client.lock().await;
+        let max_rows = limits.max_rows.map(|m| m as usize);
 
         let fut = async {
-            let stream = client.simple_query(sql).await.map_err(map_tds_err)?;
-            let sets = stream.into_results().await.map_err(map_tds_err)?;
-            let mut out = Vec::new();
-            for rows in sets {
-                let columns: Vec<ColumnMeta> = rows
-                    .first()
-                    .map(|r| {
-                        r.columns()
-                            .iter()
-                            .map(|c| ColumnMeta {
-                                name: c.name().to_string(),
-                                data_type: format!("{:?}", c.column_type()),
-                                nullable: true,
-                                is_primary_key: false,
-                                fk_ref_table: None,
-                                fk_ref_column: None,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let data_rows: Vec<Vec<DbValue>> = rows.iter().map(row_to_values).collect();
+            // U-01: Stream QueryItems from tiberius and stop at max_rows + 1
+            let mut stream = client.simple_query(sql).await.map_err(map_tds_err)?;
+            let mut out: Vec<QueryResult> = Vec::new();
+            let mut current_cols: Option<Vec<ColumnMeta>> = None;
+            let mut current_rows: Vec<Vec<DbValue>> = Vec::new();
+            let mut current_has_more = false;
+            let mut skip_rest_of_set = false;
+
+            while let Some(item) = stream.try_next().await.map_err(map_tds_err)? {
+                match item {
+                    QueryItem::Metadata(meta) => {
+                        if let Some(cols) = current_cols.take() {
+                            out.push(QueryResult {
+                                columns: cols,
+                                rows: std::mem::take(&mut current_rows),
+                                rows_affected: None,
+                                total_rows: None,
+                                total_rows_estimated: false,
+                                elapsed_ms: start.elapsed().as_millis() as u64,
+                                has_more: current_has_more,
+                                message: None,
+                                result_id: None,
+                            });
+                            current_has_more = false;
+                            skip_rest_of_set = false;
+                        }
+                        current_cols = Some(
+                            meta.columns()
+                                .iter()
+                                .map(|c| ColumnMeta {
+                                    name: c.name().to_string(),
+                                    data_type: format!("{:?}", c.column_type()),
+                                    nullable: true,
+                                    is_primary_key: false,
+                                    fk_ref_table: None,
+                                    fk_ref_column: None,
+                                })
+                                .collect(),
+                        );
+                    }
+                    QueryItem::Row(row) => {
+                        if skip_rest_of_set {
+                            continue;
+                        }
+                        if current_cols.is_none() {
+                            current_cols = Some(
+                                row.columns()
+                                    .iter()
+                                    .map(|c| ColumnMeta {
+                                        name: c.name().to_string(),
+                                        data_type: format!("{:?}", c.column_type()),
+                                        nullable: true,
+                                        is_primary_key: false,
+                                        fk_ref_table: None,
+                                        fk_ref_column: None,
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        if let Some(limit) = max_rows {
+                            if current_rows.len() >= limit {
+                                current_has_more = true;
+                                skip_rest_of_set = true;
+                                break;
+                            }
+                        }
+                        current_rows.push(row_to_values(&row));
+                    }
+                }
+            }
+
+            if let Some(cols) = current_cols {
                 out.push(QueryResult {
-                    columns,
-                    rows: data_rows,
+                    columns: cols,
+                    rows: current_rows,
                     rows_affected: None,
                     total_rows: None,
+                    total_rows_estimated: false,
                     elapsed_ms: start.elapsed().as_millis() as u64,
-                    has_more: false,
+                    has_more: current_has_more,
                     message: None,
+                    result_id: None,
                 });
             }
+
             if out.is_empty() {
                 out.push(QueryResult {
                     columns: vec![],
                     rows: vec![],
                     rows_affected: Some(0),
                     total_rows: None,
+                    total_rows_estimated: false,
                     elapsed_ms: start.elapsed().as_millis() as u64,
                     has_more: false,
                     message: Some("Command completed successfully".into()),
+                    result_id: None,
                 });
             }
             Ok::<Vec<QueryResult>, DbError>(out)
@@ -528,6 +598,51 @@ impl DbSession for MssqlSession {
         Ok(total)
     }
 
+    async fn bulk_import_rows(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        columns: &[String],
+        rows: &[Vec<DbValue>],
+        use_transaction: bool,
+        cancel: CancellationToken,
+    ) -> DbResult<u64> {
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
+        if rows.is_empty() || columns.is_empty() {
+            return Ok(0);
+        }
+        let dialect = SqlDialect::Mssql;
+        let target = dialect.quote_table(schema, table);
+        let cols: Vec<String> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
+        let prefix = format!("INSERT INTO {target} ({}) VALUES ", cols.join(", "));
+        // MSSQL supports up to 1000 row constructors per INSERT statement
+        let mut statements = Vec::new();
+        for chunk in rows.chunks(500) {
+            let tuples: Vec<String> = chunk
+                .iter()
+                .map(|r| {
+                    let vals: Vec<String> =
+                        r.iter().map(|v| dialect.format_literal(v)).collect();
+                    format!("({})", vals.join(", "))
+                })
+                .collect();
+            statements.push(format!("{prefix}{}", tuples.join(", ")));
+        }
+        if use_transaction {
+            self.execute_transaction(&statements, cancel).await
+        } else {
+            let mut client = self.client.lock().await;
+            let mut total = 0u64;
+            for stmt in &statements {
+                let res = client.execute(stmt, &[]).await.map_err(map_tds_err)?;
+                total += res.total();
+            }
+            Ok(total)
+        }
+    }
+
     async fn query_table_page(
         &self,
         request: &TableDataRequest,
@@ -536,52 +651,131 @@ impl DbSession for MssqlSession {
         cancel: CancellationToken,
     ) -> DbResult<QueryResult> {
         let fetch_limit = request.limit.saturating_add(1);
-        let sql = build_select_page_sql(
+        let sql = build_select_page_sql_with_keyset(
             request.schema.as_deref(),
             &request.table,
             where_clause,
             &request.sorts,
             fetch_limit,
             request.offset,
+            request.keyset_cursor.as_ref(),
             SqlDialect::Mssql,
         );
-        let mut results = self.execute_statement(&sql, cancel).await?;
+        let mut results = self
+            .execute_statement(
+                &sql,
+                cancel.clone(),
+                FetchLimits {
+                    max_rows: Some(request.limit),
+                },
+            )
+            .await?;
         let mut page = results.pop().unwrap_or(QueryResult {
             columns: vec![],
             rows: vec![],
             rows_affected: None,
             total_rows: None,
+            total_rows_estimated: false,
             elapsed_ms: 0,
             has_more: false,
             message: None,
+            result_id: None,
         });
-        if page.rows.len() > request.limit as usize {
-            page.rows.truncate(request.limit as usize);
-            page.has_more = true;
-        }
-        if request.include_total_count {
-            let count_sql = build_count_sql(
-                request.schema.as_deref(),
-                &request.table,
-                where_clause,
-                SqlDialect::Mssql,
-            );
-            let mut client = self.client.lock().await;
-            if let Ok(stream) = client.simple_query(&count_sql).await {
-                if let Ok(rows) = stream.into_first_result().await {
-                    if let Some(cnt) = rows.first().and_then(|r| r.get::<i32, _>(0)) {
-                        page.total_rows = Some(cnt.max(0) as u64);
-                    }
-                }
+
+        let effective_mode = match request.count_mode {
+            CountMode::None if request.include_total_count => CountMode::Estimated,
+            other => other,
+        };
+        if effective_mode != CountMode::None {
+            if let Ok(cnt) = self
+                .count_table_rows(
+                    request.schema.as_deref(),
+                    &request.table,
+                    where_clause,
+                    effective_mode == CountMode::Exact,
+                    3_000,
+                    cancel,
+                )
+                .await
+            {
+                page.total_rows = cnt.count;
+                page.total_rows_estimated = cnt.estimated;
             }
         }
         Ok(page)
     }
 
+    async fn count_table_rows(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        where_clause: Option<&str>,
+        exact: bool,
+        timeout_ms: u64,
+        _cancel: CancellationToken,
+    ) -> DbResult<TableCountResult> {
+        let start = Instant::now();
+        let has_filter = where_clause.is_some_and(|w| !w.trim().is_empty());
+
+        if !exact && !has_filter {
+            if let Some(est_sql) = build_estimated_count_sql(schema, table, SqlDialect::Mssql) {
+                let mut client = self.client.lock().await;
+                if let Ok(stream) = client.simple_query(&est_sql).await {
+                    if let Ok(rows) = stream.into_first_result().await {
+                        if let Some(cnt) = rows.first().and_then(|r| r.get::<i64, _>(0)) {
+                            if cnt >= 0 {
+                                return Ok(TableCountResult {
+                                    count: Some(cnt as u64),
+                                    estimated: true,
+                                    timed_out: false,
+                                    elapsed_ms: start.elapsed().as_millis() as u64,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let count_sql = build_count_sql(schema, table, where_clause, SqlDialect::Mssql);
+        let timeout_clamped = timeout_ms.clamp(200, 30_000);
+        let mut client = self.client.lock().await;
+        let query_fut = async {
+            let stream = client
+                .simple_query(&format!("SET LOCK_TIMEOUT {timeout_clamped}; {count_sql}"))
+                .await
+                .map_err(map_tds_err)?;
+            let rows = stream.into_first_result().await.map_err(map_tds_err)?;
+            let cnt = rows
+                .first()
+                .and_then(|r| r.get::<i32, _>(0).map(i64::from).or_else(|| r.get::<i64, _>(0)))
+                .unwrap_or(0);
+            Ok::<u64, DbError>(cnt.max(0) as u64)
+        };
+
+        match tokio::time::timeout(Duration::from_millis(timeout_clamped), query_fut).await {
+            Ok(Ok(total)) => Ok(TableCountResult {
+                count: Some(total),
+                estimated: false,
+                timed_out: false,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Ok(TableCountResult {
+                count: None,
+                estimated: false,
+                timed_out: true,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            }),
+        }
+    }
+
     async fn explain(&self, sql: &str, cancel: CancellationToken) -> DbResult<ExplainResult> {
         let start = Instant::now();
         let batch = format!("SET SHOWPLAN_TEXT ON;\nGO\n{sql}");
-        let res = self.execute_statement(&batch, cancel).await;
+        let res = self
+            .execute_statement(&batch, cancel, FetchLimits::default())
+            .await;
         let plan = match res {
             Ok(sets) => sets
                 .into_iter()

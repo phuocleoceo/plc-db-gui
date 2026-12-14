@@ -1,5 +1,5 @@
 use crate::progress::{IoJobStatus, IoProgressEvent};
-use plc_db_core::{DbError, DbResult, DbSession, DbValue, TableDataRequest};
+use plc_db_core::{CountMode, DbError, DbResult, DbSession, DbValue, FetchLimits, TableDataRequest};
 use plc_db_sql::{build_insert_sql, SqlDialect};
 use rust_xlsxwriter::Workbook;
 use serde::{Deserialize, Serialize};
@@ -107,8 +107,172 @@ where
 
     let mut xlsx_row = 0u32;
 
-    loop {
-        if cancel.is_cancelled() {
+    let run_res: DbResult<bool> = async {
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(true);
+            }
+
+            let page = if let Some(sql) = &request.custom_sql {
+                if !first_batch {
+                    break;
+                }
+                let mut sets = session
+                    .execute_statement(sql, cancel.clone(), FetchLimits::default())
+                    .await?;
+                sets.pop()
+                    .ok_or_else(|| DbError::Io("Query returned no result set".into()))?
+            } else {
+                let req = TableDataRequest {
+                    schema: request.schema.clone(),
+                    table: table_name.clone(),
+                    limit: batch_size,
+                    offset,
+                    sorts: vec![],
+                    filters: vec![],
+                    include_total_count: false,
+                    count_mode: CountMode::None,
+                    keyset_cursor: None,
+                };
+                session
+                    .query_table_page(&req, None, None, cancel.clone())
+                    .await?
+            };
+
+            if first_batch {
+                headers = page.columns.iter().map(|c| c.name.clone()).collect();
+                if request.include_headers {
+                    if let Some(w) = csv_writer.as_mut() {
+                        w.write_record(&headers)
+                            .map_err(|e| DbError::Io(e.to_string()))?;
+                    }
+                    if let Some(wb) = workbook.as_mut() {
+                        if let Some(ws) = wb.worksheets_mut().first_mut() {
+                            for (col_idx, h) in headers.iter().enumerate() {
+                                ws.write_string(0, col_idx as u16, h)
+                                    .map_err(|e| DbError::Io(format!("XLSX header write: {e}")))?;
+                            }
+                            xlsx_row = 1;
+                        }
+                    }
+                }
+                first_batch = false;
+            }
+
+            if page.rows.is_empty() {
+                break;
+            }
+
+            for row in &page.rows {
+                match request.format {
+                    ExportFormat::Csv => {
+                        if let Some(w) = csv_writer.as_mut() {
+                            let rec: Vec<String> =
+                                row.iter().map(DbValue::to_display_string).collect();
+                            bytes_written += rec.iter().map(|s| s.len() as u64 + 1).sum::<u64>();
+                            w.write_record(&rec)
+                                .map_err(|e| DbError::Io(e.to_string()))?;
+                        }
+                    }
+                    ExportFormat::Json => {
+                        if let Some(w) = text_writer.as_mut() {
+                            if rows_processed > 0 {
+                                w.write_all(b",\n")?;
+                                bytes_written += 2;
+                            }
+                            let obj = row_to_json_map(&headers, row);
+                            let line = serde_json::to_string(&obj)?;
+                            w.write_all(b"  ")?;
+                            w.write_all(line.as_bytes())?;
+                            bytes_written += line.len() as u64 + 2;
+                        }
+                    }
+                    ExportFormat::Ndjson => {
+                        if let Some(w) = text_writer.as_mut() {
+                            let obj = row_to_json_map(&headers, row);
+                            let line = serde_json::to_string(&obj)?;
+                            w.write_all(line.as_bytes())?;
+                            w.write_all(b"\n")?;
+                            bytes_written += line.len() as u64 + 1;
+                        }
+                    }
+                    ExportFormat::SqlInsert => {
+                        if let Some(w) = text_writer.as_mut() {
+                            let stmt = build_insert_sql(
+                                request.schema.as_deref(),
+                                &table_name,
+                                &headers,
+                                row,
+                                dialect,
+                            );
+                            w.write_all(stmt.as_bytes())?;
+                            w.write_all(b";\n")?;
+                            bytes_written += stmt.len() as u64 + 2;
+                        }
+                    }
+                    ExportFormat::Xlsx => {
+                        if let Some(wb) = workbook.as_mut() {
+                            if let Some(ws) = wb.worksheets_mut().first_mut() {
+                                for (col_idx, cell) in row.iter().enumerate() {
+                                    match cell {
+                                        DbValue::Null => {}
+                                        DbValue::Bool(b) => {
+                                            ws.write_boolean(xlsx_row, col_idx as u16, *b)
+                                                .map_err(|e| DbError::Io(e.to_string()))?;
+                                        }
+                                        DbValue::Float64(f) => {
+                                            ws.write_number(xlsx_row, col_idx as u16, *f)
+                                                .map_err(|e| DbError::Io(e.to_string()))?;
+                                        }
+                                        other => {
+                                            let s = other.to_display_string();
+                                            bytes_written += s.len() as u64;
+                                            ws.write_string(xlsx_row, col_idx as u16, &s)
+                                                .map_err(|e| DbError::Io(e.to_string()))?;
+                                        }
+                                    }
+                                }
+                                xlsx_row += 1;
+                            }
+                        }
+                    }
+                }
+                rows_processed += 1;
+            }
+
+            // Respect backpressure by flushing buffered writers per batch (U-45)
+            if let Some(w) = csv_writer.as_mut() {
+                w.flush().map_err(|e| DbError::Io(e.to_string()))?;
+            }
+            if let Some(w) = text_writer.as_mut() {
+                w.flush()?;
+            }
+
+            if last_emit.elapsed() >= Duration::from_millis(100) {
+                on_progress(IoProgressEvent {
+                    job_id: request.job_id.clone(),
+                    rows_processed,
+                    bytes_processed: bytes_written,
+                    total_bytes: None,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    status: IoJobStatus::Running,
+                    message: Some(format!("Exported {rows_processed} rows...")),
+                    error: None,
+                });
+                last_emit = Instant::now();
+            }
+
+            if request.custom_sql.is_some() || !page.has_more {
+                break;
+            }
+            offset += page.rows.len() as u64;
+        }
+        Ok(false)
+    }
+    .await;
+
+    match run_res {
+        Ok(true) => {
             let evt = IoProgressEvent {
                 job_id: request.job_id.clone(),
                 rows_processed,
@@ -122,142 +286,22 @@ where
             on_progress(evt.clone());
             return Ok(evt);
         }
-
-        let page = if let Some(sql) = &request.custom_sql {
-            if !first_batch {
-                break;
-            }
-            let mut sets = session.execute_statement(sql, cancel.clone()).await?;
-            sets.pop().ok_or_else(|| DbError::Io("Query returned no result set".into()))?
-        } else {
-            let req = TableDataRequest {
-                schema: request.schema.clone(),
-                table: table_name.clone(),
-                limit: batch_size,
-                offset,
-                sorts: vec![],
-                filters: vec![],
-                include_total_count: false,
-            };
-            session
-                .query_table_page(&req, None, None, cancel.clone())
-                .await?
-        };
-
-        if first_batch {
-            headers = page.columns.iter().map(|c| c.name.clone()).collect();
-            if request.include_headers {
-                if let Some(w) = csv_writer.as_mut() {
-                    w.write_record(&headers)
-                        .map_err(|e| DbError::Io(e.to_string()))?;
-                }
-                if let Some(wb) = workbook.as_mut() {
-                    if let Some(ws) = wb.worksheets_mut().first_mut() {
-                        for (col_idx, h) in headers.iter().enumerate() {
-                            let _ = ws.write_string(0, col_idx as u16, h);
-                        }
-                        xlsx_row = 1;
-                    }
-                }
-            }
-            first_batch = false;
-        }
-
-        if page.rows.is_empty() {
-            break;
-        }
-
-        for row in &page.rows {
-            match request.format {
-                ExportFormat::Csv => {
-                    if let Some(w) = csv_writer.as_mut() {
-                        let rec: Vec<String> = row.iter().map(DbValue::to_display_string).collect();
-                        bytes_written += rec.iter().map(|s| s.len() as u64 + 1).sum::<u64>();
-                        w.write_record(&rec)
-                            .map_err(|e| DbError::Io(e.to_string()))?;
-                    }
-                }
-                ExportFormat::Json => {
-                    if let Some(w) = text_writer.as_mut() {
-                        if rows_processed > 0 {
-                            w.write_all(b",\n")?;
-                            bytes_written += 2;
-                        }
-                        let obj = row_to_json_map(&headers, row);
-                        let line = serde_json::to_string(&obj)?;
-                        w.write_all(b"  ")?;
-                        w.write_all(line.as_bytes())?;
-                        bytes_written += line.len() as u64 + 2;
-                    }
-                }
-                ExportFormat::Ndjson => {
-                    if let Some(w) = text_writer.as_mut() {
-                        let obj = row_to_json_map(&headers, row);
-                        let line = serde_json::to_string(&obj)?;
-                        w.write_all(line.as_bytes())?;
-                        w.write_all(b"\n")?;
-                        bytes_written += line.len() as u64 + 1;
-                    }
-                }
-                ExportFormat::SqlInsert => {
-                    if let Some(w) = text_writer.as_mut() {
-                        let stmt = build_insert_sql(
-                            request.schema.as_deref(),
-                            &table_name,
-                            &headers,
-                            row,
-                            dialect,
-                        );
-                        w.write_all(stmt.as_bytes())?;
-                        w.write_all(b";\n")?;
-                        bytes_written += stmt.len() as u64 + 2;
-                    }
-                }
-                ExportFormat::Xlsx => {
-                    if let Some(wb) = workbook.as_mut() {
-                        if let Some(ws) = wb.worksheets_mut().first_mut() {
-                            for (col_idx, cell) in row.iter().enumerate() {
-                                match cell {
-                                    DbValue::Null => {}
-                                    DbValue::Bool(b) => {
-                                        let _ = ws.write_boolean(xlsx_row, col_idx as u16, *b);
-                                    }
-                                    DbValue::Float64(f) => {
-                                        let _ = ws.write_number(xlsx_row, col_idx as u16, *f);
-                                    }
-                                    other => {
-                                        let s = other.to_display_string();
-                                        bytes_written += s.len() as u64;
-                                        let _ = ws.write_string(xlsx_row, col_idx as u16, &s);
-                                    }
-                                }
-                            }
-                            xlsx_row += 1;
-                        }
-                    }
-                }
-            }
-            rows_processed += 1;
-        }
-
-        if last_emit.elapsed() >= Duration::from_millis(100) {
-            on_progress(IoProgressEvent {
+        Err(err) => {
+            // U-45: Never silently finish as "Completed" on stream/write failure
+            let evt = IoProgressEvent {
                 job_id: request.job_id.clone(),
                 rows_processed,
                 bytes_processed: bytes_written,
                 total_bytes: None,
                 elapsed_ms: start.elapsed().as_millis() as u64,
-                status: IoJobStatus::Running,
-                message: Some(format!("Exported {rows_processed} rows...")),
-                error: None,
-            });
-            last_emit = Instant::now();
+                status: IoJobStatus::Failed,
+                message: None,
+                error: Some(err.to_string()),
+            };
+            on_progress(evt);
+            return Err(err);
         }
-
-        if request.custom_sql.is_some() || !page.has_more {
-            break;
-        }
-        offset += page.rows.len() as u64;
+        Ok(false) => {}
     }
 
     if let Some(mut w) = csv_writer {

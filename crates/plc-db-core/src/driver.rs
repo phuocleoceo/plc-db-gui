@@ -1,7 +1,7 @@
 use crate::{
     connection::{ConnectionConfig, ConnectionTestResult, DatabaseEngine},
     error::{DbError, DbResult},
-    query::{ExplainResult, QueryResult, TableDataRequest},
+    query::{ExplainResult, FetchLimits, QueryResult, TableCountResult, TableDataRequest},
     schema::{
         DatabaseInfo, MongoCollectionInfo, MongoDocumentsPage, MongoQueryRequest, RedisKeyDetail,
         RedisKeyInfo, RedisValuePayload, RoutineDef, SchemaCache, SchemaInfo, TableStructure,
@@ -10,7 +10,7 @@ use crate::{
     value::{CellInspectorPayload, DbValue},
 };
 use async_trait::async_trait;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -77,11 +77,22 @@ pub trait DbSession: Send + Sync {
 
     async fn build_schema_cache(&self, database: Option<&str>) -> DbResult<SchemaCache>;
 
-    /// Executes a single SQL (or engine command) statement and returns one or more result sets.
+    /// Lightweight catalog fingerprint map (`schema.table` -> hash) for incremental schema
+    /// refresh (U-10). Returns `Ok(None)` if the engine does not support fingerprinting.
+    async fn schema_fingerprints(
+        &self,
+        _database: Option<&str>,
+    ) -> DbResult<Option<HashMap<String, String>>> {
+        Ok(None)
+    }
+
+    /// Executes a single SQL (or engine command) statement with streaming row limits (U-01)
+    /// and returns one or more result sets.
     async fn execute_statement(
         &self,
         sql: &str,
         cancel: CancellationToken,
+        limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>>;
 
     /// Executes a sequence of SQL statements atomically inside a single transaction.
@@ -91,6 +102,23 @@ pub trait DbSession: Send + Sync {
         cancel: CancellationToken,
     ) -> DbResult<u64>;
 
+    /// High-throughput bulk row import (U-44). Drivers may override with native
+    /// `COPY FROM STDIN` (Postgres) or multi-row batched inserts.
+    async fn bulk_import_rows(
+        &self,
+        _schema: Option<&str>,
+        _table: &str,
+        _columns: &[String],
+        _rows: &[Vec<DbValue>],
+        _use_transaction: bool,
+        _cancel: CancellationToken,
+    ) -> DbResult<u64> {
+        Err(DbError::Unsupported {
+            engine: self.engine().display_name().into(),
+            operation: "bulk_import_rows".into(),
+        })
+    }
+
     /// Fetches a paginated, filtered, sorted page of rows from a table.
     async fn query_table_page(
         &self,
@@ -99,6 +127,25 @@ pub trait DbSession: Send + Sync {
         order_by_clause: Option<&str>,
         cancel: CancellationToken,
     ) -> DbResult<QueryResult>;
+
+    /// Counts rows for a table using either fast catalog estimates (`exact = false`)
+    /// or a bounded-timeout `COUNT(*)` (`exact = true`) (U-07).
+    async fn count_table_rows(
+        &self,
+        _schema: Option<&str>,
+        _table: &str,
+        _where_clause: Option<&str>,
+        _exact: bool,
+        _timeout_ms: u64,
+        _cancel: CancellationToken,
+    ) -> DbResult<TableCountResult> {
+        Ok(TableCountResult {
+            count: None,
+            estimated: false,
+            timed_out: false,
+            elapsed_ms: 0,
+        })
+    }
 
     /// Fetches the full, non-truncated value of a single cell for Cell Inspector.
     async fn fetch_full_cell(

@@ -46,9 +46,15 @@ pub fn build_specta() -> Builder<tauri::Wry> {
         commands::metadata::redis_scan_key_tree,
         commands::metadata::redis_get_key,
         commands::metadata::mongo_list_collections,
-        // Queries, Streaming Execution, Explain, Cancel, NoSQL Ops
+        // Queries, Streaming Execution, Result Store, Explain, Cancel, NoSQL Ops
         commands::query::execute_script,
+        commands::query::get_result_rows,
+        commands::query::fetch_more_result_rows,
+        commands::query::release_result,
+        commands::query::copy_result_range,
         commands::query::query_table_page,
+        commands::query::count_table_rows,
+        commands::query::validate_filter_expression,
         commands::query::cancel_execution,
         commands::query::explain_query,
         commands::query::format_sql_text,

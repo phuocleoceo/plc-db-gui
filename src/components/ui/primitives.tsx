@@ -116,6 +116,7 @@ export function ModalDialog({
   description,
   children,
   className,
+  onOpenAutoFocus,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -123,15 +124,17 @@ export function ModalDialog({
   description?: string;
   children: React.ReactNode;
   className?: string;
+  onOpenAutoFocus?: (event: Event) => void;
 }) {
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[1px]" />
         <DialogPrimitive.Content
+          onOpenAutoFocus={onOpenAutoFocus}
           className={cn(
             "fixed left-1/2 top-1/2 z-50 w-full max-w-2xl -translate-x-1/2 -translate-y-1/2",
-            "rounded-lg border border-border bg-background shadow-2xl focus:outline-none",
+            "rounded-lg border border-border bg-background shadow-2xl focus-visible:ring-2 focus-visible:ring-primary/50",
             "flex max-h-[88vh] flex-col",
             className,
           )}
@@ -147,7 +150,10 @@ export function ModalDialog({
                 </DialogPrimitive.Description>
               )}
             </div>
-            <DialogPrimitive.Close className="rounded p-1 text-muted hover:bg-surface-muted hover:text-foreground">
+            <DialogPrimitive.Close
+              aria-label="Close dialog"
+              className="rounded p-1 text-muted hover:bg-surface-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/50"
+            >
               <X className="h-4 w-4" />
             </DialogPrimitive.Close>
           </div>

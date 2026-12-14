@@ -21,9 +21,39 @@ pub struct QueryResult {
     pub rows: Vec<Vec<DbValue>>,
     pub rows_affected: Option<u64>,
     pub total_rows: Option<u64>,
+    #[serde(default)]
+    pub total_rows_estimated: bool,
     pub elapsed_ms: u64,
     pub has_more: bool,
     pub message: Option<String>,
+    #[serde(default)]
+    pub result_id: Option<String>,
+}
+
+/// Strategy for row counting in `query_table_page` (U-07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum CountMode {
+    #[default]
+    None,
+    Estimated,
+    Exact,
+}
+
+/// Limits pushed down into drivers for streaming row retrieval (U-01).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchLimits {
+    pub max_rows: Option<u32>,
+}
+
+/// Keyset pagination cursor for fast deep paging on PK/unique-sorted tables (U-11).
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct KeysetCursor {
+    pub columns: Vec<String>,
+    pub values: Vec<DbValue>,
+    pub direction: SortDirection,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -61,6 +91,10 @@ pub struct TableDataRequest {
     pub filters: Vec<ColumnFilter>,
     #[serde(default)]
     pub include_total_count: bool,
+    #[serde(default)]
+    pub count_mode: CountMode,
+    #[serde(default)]
+    pub keyset_cursor: Option<KeysetCursor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
@@ -168,4 +202,15 @@ pub struct DangerWarning {
     pub statement_preview: String,
     pub line: u32,
     pub reason: String,
+    #[serde(default)]
+    pub target_object: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TableCountResult {
+    pub count: Option<u64>,
+    pub estimated: bool,
+    pub timed_out: bool,
+    pub elapsed_ms: u64,
 }

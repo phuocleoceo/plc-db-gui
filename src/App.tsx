@@ -1,14 +1,24 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { CommandPalette } from "./components/CommandPalette/CommandPalette";
 import { AppShell } from "./components/Layout/AppShell";
+import { CloseTabDialog } from "./components/Modals/CloseTabDialog";
 import { DangerConfirmDialog } from "./components/Modals/DangerConfirmDialog";
+import { ToastContainer } from "./components/Modals/ToastContainer";
 import { useConnectionStore } from "./stores/useConnectionStore";
 import { useUiStore } from "./stores/useUiStore";
-import { ConnectionModal } from "./views/ConnectionModal";
-import { ImportExportModal } from "./views/ImportExportModal";
+
+// U-13: Lazy-load heavy modal chunks so cold start stays < 800ms & initial chunk < 400KB gzip
+const ConnectionModal = lazy(() =>
+  import("./views/ConnectionModal").then((m) => ({ default: m.ConnectionModal })),
+);
+const ImportExportModal = lazy(() =>
+  import("./views/ImportExportModal").then((m) => ({ default: m.ImportExportModal })),
+);
 
 export function App() {
   const theme = useUiStore((s) => s.theme);
+  const connectionModalOpen = useUiStore((s) => s.connectionModalOpen);
+  const importExportTarget = useUiStore((s) => s.importExportTarget);
   const loadConnections = useConnectionStore((s) => s.loadConnections);
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false,
@@ -36,9 +46,13 @@ export function App() {
     <>
       <AppShell isDark={isDark} />
       <CommandPalette />
-      <ConnectionModal />
-      <ImportExportModal />
+      <Suspense fallback={null}>
+        {connectionModalOpen && <ConnectionModal />}
+        {importExportTarget && <ImportExportModal />}
+      </Suspense>
       <DangerConfirmDialog />
+      <CloseTabDialog />
+      <ToastContainer />
     </>
   );
 }

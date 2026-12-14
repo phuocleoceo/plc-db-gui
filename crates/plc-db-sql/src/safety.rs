@@ -21,39 +21,49 @@ pub fn check_dangerous_sql(script: &str, dialect: SqlDialect) -> DangerCheckResu
         let preview: String = span.sql.chars().take(120).collect();
 
         if upper.starts_with("DROP ") {
+            let target_object = extract_target_object(&normalized, "DROP");
             warnings.push(DangerWarning {
                 kind: "DROP".into(),
                 statement_preview: preview,
                 line: span.start_line,
                 reason: "DROP permanently removes database objects and their data.".into(),
+                target_object,
             });
         } else if upper.starts_with("TRUNCATE ") {
+            let target_object = extract_target_object(&normalized, "TRUNCATE");
             warnings.push(DangerWarning {
                 kind: "TRUNCATE".into(),
                 statement_preview: preview,
                 line: span.start_line,
                 reason: "TRUNCATE removes all rows from the table.".into(),
+                target_object,
             });
         } else if upper.starts_with("DELETE ") && !has_top_level_where(&upper) {
+            let target_object = extract_target_object(&normalized, "DELETE");
             warnings.push(DangerWarning {
                 kind: "DELETE_WITHOUT_WHERE".into(),
                 statement_preview: preview,
                 line: span.start_line,
                 reason: "DELETE statement has no WHERE clause and will delete every row.".into(),
+                target_object,
             });
         } else if upper.starts_with("UPDATE ") && !has_top_level_where(&upper) {
+            let target_object = extract_target_object(&normalized, "UPDATE");
             warnings.push(DangerWarning {
                 kind: "UPDATE_WITHOUT_WHERE".into(),
                 statement_preview: preview,
                 line: span.start_line,
                 reason: "UPDATE statement has no WHERE clause and will modify every row.".into(),
+                target_object,
             });
         } else if upper.starts_with("ALTER TABLE ") && upper.contains(" DROP ") {
+            let target_object = extract_target_object(&normalized, "ALTER");
             warnings.push(DangerWarning {
                 kind: "ALTER_DROP".into(),
                 statement_preview: preview,
                 line: span.start_line,
                 reason: "ALTER TABLE ... DROP removes columns or constraints.".into(),
+                target_object,
             });
         }
     }
@@ -64,10 +74,103 @@ pub fn check_dangerous_sql(script: &str, dialect: SqlDialect) -> DangerCheckResu
     }
 }
 
+/// Returns `true` if a SQL statement is strictly read-only after stripping leading
+/// comments (`--` and `/* ... */`) and whitespace.
+pub fn is_read_only_sql_statement(sql: &str) -> bool {
+    let stripped = strip_leading_comments(sql);
+    let upper = stripped.to_uppercase();
+    let first_word = upper
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or("");
+    matches!(
+        first_word,
+        "SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "PRAGMA" | "DESCRIBE" | "DESC" | "VALUES" | "TABLE"
+    ) && !contains_write_keyword_in_cte(&upper)
+}
+
+fn contains_write_keyword_in_cte(upper: &str) -> bool {
+    if !upper.starts_with("WITH") {
+        return false;
+    }
+    // Block data-modifying CTEs like `WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x`
+    for kw in [" INSERT ", " UPDATE ", " DELETE ", " MERGE ", " DROP ", " TRUNCATE ", " ALTER "] {
+        if upper.contains(kw) || upper.contains(&format!("({}", kw.trim_start())) {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_leading_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            s = match rest.find('\n') {
+                Some(idx) => &rest[idx + 1..],
+                None => "",
+            };
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("/*") {
+            s = match rest.find("*/") {
+                Some(idx) => &rest[idx + 2..],
+                None => "",
+            };
+            continue;
+        }
+        return s;
+    }
+}
+
+fn extract_target_object(normalized: &str, verb: &str) -> Option<String> {
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    let mut idx = 1usize; // skip verb
+    let skip_words: &[&str] = match verb {
+        "DROP" => &[
+            "TABLE",
+            "VIEW",
+            "MATERIALIZED",
+            "DATABASE",
+            "SCHEMA",
+            "INDEX",
+            "TRIGGER",
+            "FUNCTION",
+            "PROCEDURE",
+            "IF",
+            "EXISTS",
+            "CONCURRENTLY",
+            "TEMPORARY",
+            "TEMP",
+        ],
+        "TRUNCATE" => &["TABLE", "ONLY"],
+        "DELETE" => &["FROM", "ONLY"],
+        "UPDATE" => &["ONLY"],
+        "ALTER" => &["TABLE", "IF", "EXISTS", "ONLY"],
+        _ => &[],
+    };
+    while idx < tokens.len() {
+        let up = tokens[idx].to_uppercase();
+        if skip_words.contains(&up.as_str()) {
+            idx += 1;
+            continue;
+        }
+        let cleaned = tokens[idx]
+            .trim_end_matches(|c: char| matches!(c, ';' | '(' | ','))
+            .replace(['"', '`', '[', ']'], "");
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+        break;
+    }
+    None
+}
+
 fn normalize_sql_for_scan(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
+    let stripped = strip_leading_comments(sql);
+    let mut out = String::with_capacity(stripped.len());
     let mut prev_ws = false;
-    for line in sql.lines() {
+    for line in stripped.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("--") {
             continue;
@@ -102,16 +205,26 @@ mod tests {
     #[test]
     fn detects_dangerous_operations() {
         let res = check_dangerous_sql(
-            "DELETE FROM users; UPDATE orders SET status='x'; DROP TABLE logs;",
+            "DELETE FROM users; UPDATE orders SET status='x'; DROP TABLE IF EXISTS public.logs;",
             SqlDialect::Postgres,
         );
         assert!(res.is_dangerous);
         assert_eq!(res.warnings.len(), 3);
+        assert_eq!(res.warnings[0].target_object.as_deref(), Some("users"));
+        assert_eq!(res.warnings[2].target_object.as_deref(), Some("public.logs"));
 
         let safe = check_dangerous_sql(
             "DELETE FROM users WHERE id = 1; UPDATE orders SET status='x' WHERE id = 2;",
             SqlDialect::Postgres,
         );
         assert!(!safe.is_dangerous);
+    }
+
+    #[test]
+    fn read_only_check_strips_comments_and_blocks_modifying_ctes() {
+        assert!(is_read_only_sql_statement("-- comment\nSELECT * FROM users"));
+        assert!(is_read_only_sql_statement("/* block */ WITH a AS (SELECT 1) SELECT * FROM a"));
+        assert!(!is_read_only_sql_statement("-- comment\nDELETE FROM users WHERE id = 1"));
+        assert!(!is_read_only_sql_statement("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d"));
     }
 }

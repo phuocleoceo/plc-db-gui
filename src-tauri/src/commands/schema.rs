@@ -48,7 +48,11 @@ pub async fn apply_ddl_statements(
         .get_session(&session_id)
         .await
         .map_err(ErrorPayload::from)?;
-    if session.is_read_only() {
+    if state
+        .is_session_read_only(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?
+    {
         return Err(DbError::ReadOnly.into());
     }
     let filtered: Vec<String> = statements
@@ -74,7 +78,11 @@ pub async fn truncate_table(
         .get_session(&session_id)
         .await
         .map_err(ErrorPayload::from)?;
-    if session.is_read_only() {
+    if state
+        .is_session_read_only(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?
+    {
         return Err(DbError::ReadOnly.into());
     }
     let dialect = SqlDialect::from(session.engine());
@@ -98,7 +106,11 @@ pub async fn drop_table(
         .get_session(&session_id)
         .await
         .map_err(ErrorPayload::from)?;
-    if session.is_read_only() {
+    if state
+        .is_session_read_only(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?
+    {
         return Err(DbError::ReadOnly.into());
     }
     let dialect = SqlDialect::from(session.engine());

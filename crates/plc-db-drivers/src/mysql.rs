@@ -1,18 +1,21 @@
 use crate::build_cell_inspector_payload;
 use async_trait::async_trait;
+use futures::StreamExt;
 use mysql_async::prelude::*;
 use mysql_async::{OptsBuilder, Pool, Row, SslOpts, Value};
 use plc_db_core::{
     CachedColumnMeta, CachedTableMeta, CellInspectorPayload, ColumnDef, ColumnMeta,
-    ConnectionConfig, ConnectionTestResult, DatabaseEngine, DatabaseInfo, DbDriver, DbError,
-    DbResult, DbSession, DbValue, ExplainResult, ForeignKeyDef, IndexDef, PrimaryKeyDef,
-    QueryResult, RoutineDef, SchemaCache, SchemaInfo, SslMode, TableDataRequest, TableKind,
-    TableStructure, TableSummary, TriggerDef,
+    ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
+    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
+    PrimaryKeyDef, QueryResult, RoutineDef, SchemaCache, SchemaInfo, SslMode, TableCountResult,
+    TableDataRequest, TableKind, TableStructure, TableSummary, TriggerDef,
 };
-use plc_db_sql::{build_count_sql, build_select_page_sql, SqlDialect};
-use std::collections::BTreeMap;
+use plc_db_sql::{
+    build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
+};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 pub struct MySqlDriver;
@@ -126,15 +129,24 @@ fn mysql_val_to_db_value(val: Value, truncate_large: bool) -> DbValue {
 
 fn map_mysql_err(err: mysql_async::Error) -> DbError {
     let msg = err.to_string();
-    if msg.contains("Query execution was interrupted") {
+    if msg.contains("Query execution was interrupted") || msg.contains("maximum statement execution time exceeded") {
         return DbError::Cancelled;
     }
+    let line = extract_mysql_line(&msg);
     DbError::QueryFailed {
         message: msg,
-        line: None,
+        line,
         col: None,
         detail: None,
     }
+}
+
+fn extract_mysql_line(msg: &str) -> Option<u32> {
+    let marker = "at line ";
+    let idx = msg.rfind(marker)?;
+    let rest = &msg[idx + marker.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
 }
 
 #[async_trait]
@@ -492,17 +504,54 @@ impl DbSession for MySqlSession {
                 });
             }
         }
+        let table_hashes = self.schema_fingerprints(database).await.ok().flatten().unwrap_or_default();
         Ok(SchemaCache {
             database: database.or(self.database.as_deref()).map(ToString::to_string),
             schemas: vec![],
             tables: cached,
+            version: 1,
+            partial: false,
+            error: None,
+            table_hashes,
         })
+    }
+
+    async fn schema_fingerprints(
+        &self,
+        database: Option<&str>,
+    ) -> DbResult<Option<HashMap<String, String>>> {
+        let mut conn = self
+            .pool
+            .get_conn()
+            .await
+            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+        let db_expr = match database.or(self.database.as_deref()) {
+            Some(db) => SqlDialect::MySql.quote_string(db),
+            None => "DATABASE()".into(),
+        };
+        let sql = format!(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, \
+                    MD5(GROUP_CONCAT(CONCAT(COLUMN_NAME, ':', COLUMN_TYPE, ':', IS_NULLABLE, ':', COALESCE(COLUMN_KEY, '')) ORDER BY ORDINAL_POSITION SEPARATOR ',')) \
+             FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = {db_expr} \
+             GROUP BY TABLE_SCHEMA, TABLE_NAME"
+        );
+        let rows: Vec<(String, String, Option<String>)> = conn
+            .query(&sql)
+            .await
+            .map_err(map_mysql_err)?;
+        let mut map = HashMap::with_capacity(rows.len());
+        for (schema, table, hash) in rows {
+            map.insert(format!("{schema}.{table}"), hash.unwrap_or_default());
+        }
+        Ok(Some(map))
     }
 
     async fn execute_statement(
         &self,
         sql: &str,
         cancel: CancellationToken,
+        limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
         let start = Instant::now();
         let mut conn = self
@@ -520,6 +569,7 @@ impl DbSession for MySqlSession {
             }
         });
 
+        let max_rows = limits.max_rows.map(|m| m as usize);
         let mut results = Vec::new();
         let query_res = async {
             let mut result_set = conn.query_iter(sql).await.map_err(map_mysql_err)?;
@@ -548,30 +598,58 @@ impl DbSession for MySqlSession {
                         rows: vec![],
                         rows_affected: Some(affected),
                         total_rows: None,
+                        total_rows_estimated: false,
                         elapsed_ms: start.elapsed().as_millis() as u64,
                         has_more: false,
                         message: Some(format!("{affected} row(s) affected")),
+                        result_id: None,
                     });
                 } else {
-                    let raw_rows: Vec<Row> =
-                        result_set.collect().await.map_err(map_mysql_err)?;
-                    let rows: Vec<Vec<DbValue>> = raw_rows
-                        .into_iter()
-                        .map(|r| {
-                            r.unwrap()
+                    // U-01: Stream rows lazily and stop at `max_rows + 1`
+                    let mut rows: Vec<Vec<DbValue>> =
+                        Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));
+                    let mut has_more = false;
+
+                    if let Some(mut stream) =
+                        result_set.stream::<Row>().await.map_err(map_mysql_err)?
+                    {
+                        while let Some(row_res) = stream.next().await {
+                            let r = row_res.map_err(map_mysql_err)?;
+                            if let Some(limit) = max_rows {
+                                if rows.len() >= limit {
+                                    has_more = true;
+                                    break;
+                                }
+                            }
+                            let vals: Vec<DbValue> = r
+                                .unwrap()
                                 .into_iter()
                                 .map(|v| mysql_val_to_db_value(v, true))
-                                .collect()
-                        })
-                        .collect();
+                                .collect();
+                            rows.push(vals);
+                        }
+                    }
+
+                    if has_more {
+                        let kp = self.pool.clone();
+                        tokio::spawn(async move {
+                            if let Ok(mut killer) = kp.get_conn().await {
+                                let _ = killer.query_drop(format!("KILL QUERY {conn_id}")).await;
+                            }
+                        });
+                        let _ = result_set.drop_result().await;
+                    }
+
                     results.push(QueryResult {
                         columns: cols_meta,
                         rows,
                         rows_affected: None,
                         total_rows: None,
+                        total_rows_estimated: false,
                         elapsed_ms: start.elapsed().as_millis() as u64,
-                        has_more: false,
+                        has_more,
                         message: None,
+                        result_id: None,
                     });
                 }
             }
@@ -581,9 +659,11 @@ impl DbSession for MySqlSession {
                     rows: vec![],
                     rows_affected: Some(result_set.affected_rows()),
                     total_rows: None,
+                    total_rows_estimated: false,
                     elapsed_ms: start.elapsed().as_millis() as u64,
                     has_more: false,
                     message: Some(format!("{} row(s) affected", result_set.affected_rows())),
+                    result_id: None,
                 });
             }
             Ok::<Vec<QueryResult>, DbError>(results)
@@ -592,6 +672,57 @@ impl DbSession for MySqlSession {
 
         watcher.abort();
         query_res
+    }
+
+    async fn bulk_import_rows(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        columns: &[String],
+        rows: &[Vec<DbValue>],
+        use_transaction: bool,
+        _cancel: CancellationToken,
+    ) -> DbResult<u64> {
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
+        if rows.is_empty() || columns.is_empty() {
+            return Ok(0);
+        }
+        let dialect = SqlDialect::MySql;
+        let target = dialect.quote_table(schema, table);
+        let cols: Vec<String> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
+        let prefix = format!("INSERT INTO {target} ({}) VALUES ", cols.join(", "));
+
+        let mut statements = Vec::new();
+        for chunk in rows.chunks(500) {
+            let tuples: Vec<String> = chunk
+                .iter()
+                .map(|r| {
+                    let vals: Vec<String> =
+                        r.iter().map(|v| dialect.format_literal(v)).collect();
+                    format!("({})", vals.join(", "))
+                })
+                .collect();
+            statements.push(format!("{prefix}{}", tuples.join(", ")));
+        }
+
+        if use_transaction {
+            self.execute_transaction(&statements, CancellationToken::new())
+                .await
+        } else {
+            let mut conn = self
+                .pool
+                .get_conn()
+                .await
+                .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+            let mut total = 0u64;
+            for stmt in &statements {
+                conn.query_drop(stmt).await.map_err(map_mysql_err)?;
+                total += conn.affected_rows();
+            }
+            Ok(total)
+        }
     }
 
     async fn execute_transaction(
@@ -631,30 +762,36 @@ impl DbSession for MySqlSession {
         cancel: CancellationToken,
     ) -> DbResult<QueryResult> {
         let fetch_limit = request.limit.saturating_add(1);
-        let sql = build_select_page_sql(
+        let sql = build_select_page_sql_with_keyset(
             request.schema.as_deref(),
             &request.table,
             where_clause,
             &request.sorts,
             fetch_limit,
             request.offset,
+            request.keyset_cursor.as_ref(),
             SqlDialect::MySql,
         );
-        let mut results = self.execute_statement(&sql, cancel).await?;
+        let mut results = self
+            .execute_statement(
+                &sql,
+                cancel.clone(),
+                FetchLimits {
+                    max_rows: Some(request.limit),
+                },
+            )
+            .await?;
         let mut page = results.pop().unwrap_or(QueryResult {
             columns: vec![],
             rows: vec![],
             rows_affected: None,
             total_rows: None,
+            total_rows_estimated: false,
             elapsed_ms: 0,
             has_more: false,
             message: None,
+            result_id: None,
         });
-
-        if page.rows.len() > request.limit as usize {
-            page.rows.truncate(request.limit as usize);
-            page.has_more = true;
-        }
 
         if let Ok(structure) = self
             .get_table_structure(request.schema.as_deref(), &request.table)
@@ -677,21 +814,114 @@ impl DbSession for MySqlSession {
             }
         }
 
-        if request.include_total_count {
-            let count_sql = build_count_sql(
-                request.schema.as_deref(),
-                &request.table,
-                where_clause,
-                SqlDialect::MySql,
-            );
-            if let Ok(mut conn) = self.pool.get_conn().await {
-                if let Ok(Some(total)) = conn.query_first::<u64, _>(&count_sql).await {
-                    page.total_rows = Some(total);
-                }
+        let effective_mode = match request.count_mode {
+            CountMode::None if request.include_total_count => CountMode::Estimated,
+            other => other,
+        };
+        if effective_mode != CountMode::None {
+            if let Ok(cnt) = self
+                .count_table_rows(
+                    request.schema.as_deref(),
+                    &request.table,
+                    where_clause,
+                    effective_mode == CountMode::Exact,
+                    3_000,
+                    cancel,
+                )
+                .await
+            {
+                page.total_rows = cnt.count;
+                page.total_rows_estimated = cnt.estimated;
             }
         }
 
         Ok(page)
+    }
+
+    async fn count_table_rows(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        where_clause: Option<&str>,
+        exact: bool,
+        timeout_ms: u64,
+        _cancel: CancellationToken,
+    ) -> DbResult<TableCountResult> {
+        let start = Instant::now();
+        let has_filter = where_clause.is_some_and(|w| !w.trim().is_empty());
+
+        if !exact && !has_filter {
+            if let Some(est_sql) = build_estimated_count_sql(schema, table, SqlDialect::MySql) {
+                if let Ok(mut conn) = self.pool.get_conn().await {
+                    if let Ok(Some(est)) = conn.query_first::<i64, _>(&est_sql).await {
+                        if est >= 0 {
+                            return Ok(TableCountResult {
+                                count: Some(est as u64),
+                                estimated: true,
+                                timed_out: false,
+                                elapsed_ms: start.elapsed().as_millis() as u64,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let count_sql = build_count_sql(schema, table, where_clause, SqlDialect::MySql);
+        let timeout_clamped = timeout_ms.clamp(200, 30_000);
+        let hinted = count_sql.replacen(
+            "SELECT COUNT(*)",
+            &format!("SELECT /*+ MAX_EXECUTION_TIME({timeout_clamped}) */ COUNT(*)"),
+            1,
+        );
+        let mut conn = self
+            .pool
+            .get_conn()
+            .await
+            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+
+        match tokio::time::timeout(
+            Duration::from_millis(timeout_clamped),
+            conn.query_first::<u64, _>(&hinted),
+        )
+        .await
+        {
+            Ok(Ok(total)) => Ok(TableCountResult {
+                count: total,
+                estimated: false,
+                timed_out: false,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            }),
+            Ok(Err(_)) => {
+                // Fallback for MariaDB / older MySQL without MAX_EXECUTION_TIME hint
+                match tokio::time::timeout(
+                    Duration::from_millis(timeout_clamped),
+                    conn.query_first::<u64, _>(&count_sql),
+                )
+                .await
+                {
+                    Ok(Ok(total)) => Ok(TableCountResult {
+                        count: total,
+                        estimated: false,
+                        timed_out: false,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                    }),
+                    Ok(Err(e)) => Err(map_mysql_err(e)),
+                    Err(_) => Ok(TableCountResult {
+                        count: None,
+                        estimated: false,
+                        timed_out: true,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                    }),
+                }
+            }
+            Err(_) => Ok(TableCountResult {
+                count: None,
+                estimated: false,
+                timed_out: true,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            }),
+        }
     }
 
     async fn fetch_full_cell(
@@ -728,7 +958,11 @@ impl DbSession for MySqlSession {
     async fn explain(&self, sql: &str, cancel: CancellationToken) -> DbResult<ExplainResult> {
         let start = Instant::now();
         let res = self
-            .execute_statement(&format!("EXPLAIN FORMAT=JSON {sql}"), cancel)
+            .execute_statement(
+                &format!("EXPLAIN FORMAT=JSON {sql}"),
+                cancel,
+                FetchLimits::default(),
+            )
             .await?;
         let plan = res
             .first()

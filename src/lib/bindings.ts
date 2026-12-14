@@ -21,6 +21,8 @@ export type SshAuthMethod = "password" | "privateKey" | "agent";
 export type TableKind = "table" | "view" | "materializedView" | "systemTable" | "collection";
 export type SortDirection = "asc" | "desc";
 export type QueryExecutionMode = "all" | "atCursor" | "selection";
+export type CountMode = "none" | "estimated" | "exact";
+export type CopyFormat = "csv" | "tsv" | "json" | "markdown" | "sqlInsert" | "sqlUpdate";
 export type TruncatedKind = "text" | "json" | "bytes";
 export type ExportFormat = "csv" | "json" | "ndjson" | "sqlInsert" | "xlsx";
 export type ImportFormat = "csv" | "json" | "ndjson" | "xlsx";
@@ -135,6 +137,9 @@ export interface ActiveSessionInfo {
   connectionId: string;
   connectionName: string;
   engine: DatabaseEngine;
+  environment: EnvironmentTag;
+  color?: string | null;
+  database?: string | null;
   readOnly: boolean;
   serverVersion?: string | null;
   sshTunnelActive: boolean;
@@ -243,6 +248,10 @@ export interface SchemaCache {
   database?: string | null;
   schemas: string[];
   tables: CachedTableMeta[];
+  version?: number;
+  partial?: boolean;
+  error?: string | null;
+  tableHashes?: Record<string, string>;
 }
 
 export interface CreateTableSpec {
@@ -284,9 +293,45 @@ export interface QueryResult {
   rows: DbValue[][];
   rowsAffected?: number | null;
   totalRows?: number | null;
+  totalRowsEstimated?: boolean;
   elapsedMs: number;
   hasMore: boolean;
   message?: string | null;
+  resultId?: string | null;
+}
+
+export interface CellRange {
+  r1: number;
+  c1: number;
+  r2: number;
+  c2: number;
+}
+
+export interface ResultRowsPage {
+  resultId: string;
+  offset: number;
+  rows: DbValue[][];
+  totalLoaded: number;
+  hasMore: boolean;
+}
+
+export interface TableCountResult {
+  count?: number | null;
+  estimated: boolean;
+  timedOut: boolean;
+  elapsedMs: number;
+}
+
+export interface FilterValidationResult {
+  valid: boolean;
+  error?: string | null;
+  position?: number | null;
+}
+
+export interface KeysetCursor {
+  columns: string[];
+  values: DbValue[];
+  direction: SortDirection;
 }
 
 export interface ColumnSort {
@@ -307,6 +352,8 @@ export interface TableDataRequest {
   sorts: ColumnSort[];
   filters: ColumnFilter[];
   includeTotalCount: boolean;
+  countMode?: CountMode;
+  keysetCursor?: KeysetCursor | null;
 }
 
 export interface ExecuteScriptRequest {
@@ -362,6 +409,7 @@ export interface DangerWarning {
   statementPreview: string;
   line: number;
   reason: string;
+  targetObject?: string | null;
 }
 
 export interface DangerCheckResult {
@@ -449,6 +497,7 @@ export interface ImportRequest {
   mappings: ImportColumnMapping[];
   batchSize: number;
   truncateBeforeImport: boolean;
+  useTransaction?: boolean;
 }
 
 export interface SqlFileRunRequest {
@@ -603,8 +652,43 @@ export const api = {
     channel.onmessage = onEvent;
     return invoke<void>("execute_script", { request, onEvent: channel });
   },
+  getResultRows: (resultId: string, offset: number, limit: number) =>
+    invoke<ResultRowsPage>("get_result_rows", { resultId, offset, limit }),
+  fetchMoreResultRows: (resultId: string, additionalRows: number) =>
+    invoke<ResultRowsPage>("fetch_more_result_rows", { resultId, additionalRows }),
+  releaseResult: (resultId: string) => invoke<boolean>("release_result", { resultId }),
+  copyResultRange: (
+    resultId: string,
+    ranges: CellRange[],
+    format: CopyFormat,
+    tableName?: string | null,
+  ) =>
+    invoke<string>("copy_result_range", {
+      resultId,
+      ranges,
+      format,
+      tableName: tableName ?? null,
+    }),
   queryTablePage: (sessionId: string, executionId: string, request: TableDataRequest) =>
     invoke<QueryResult>("query_table_page", { sessionId, executionId, request }),
+  countTableRows: (
+    sessionId: string,
+    schema: string | null,
+    table: string,
+    filters: ColumnFilter[],
+    exact: boolean,
+    timeoutMs = 3000,
+  ) =>
+    invoke<TableCountResult>("count_table_rows", {
+      sessionId,
+      schema,
+      table,
+      filters,
+      exact,
+      timeoutMs,
+    }),
+  validateFilterExpression: (expression: string) =>
+    invoke<FilterValidationResult>("validate_filter_expression", { expression }),
   cancelExecution: (executionId: string) =>
     invoke<boolean>("cancel_execution", { executionId }),
   explainQuery: (sessionId: string, executionId: string, sql: string) =>

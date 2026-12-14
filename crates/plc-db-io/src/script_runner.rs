@@ -1,5 +1,5 @@
 use crate::progress::{IoJobStatus, IoProgressEvent};
-use plc_db_core::{DbError, DbResult, DbSession};
+use plc_db_core::{DbError, DbResult, DbSession, FetchLimits};
 use plc_db_sql::{split_sql_statements, SqlDialect};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -87,7 +87,10 @@ where
                 if cancel.is_cancelled() {
                     break;
                 }
-                match session.execute_statement(&span.sql, cancel.clone()).await {
+                match session
+                    .execute_statement(&span.sql, cancel.clone(), FetchLimits { max_rows: Some(1) })
+                    .await
+                {
                     Ok(_) => {
                         statements_executed += 1;
                     }

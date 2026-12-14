@@ -2,11 +2,11 @@ use async_trait::async_trait;
 use duckdb::{types::ValueRef, Connection};
 use plc_db_core::{
     CachedColumnMeta, CachedTableMeta, ColumnDef, ColumnMeta, ConnectionConfig,
-    ConnectionTestResult, DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult, DbSession,
-    DbValue, ExplainResult, QueryResult, SchemaCache, SchemaInfo, TableDataRequest, TableKind,
-    TableStructure, TableSummary,
+    ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult,
+    DbSession, DbValue, ExplainResult, FetchLimits, QueryResult, SchemaCache, SchemaInfo,
+    TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary,
 };
-use plc_db_sql::{build_select_page_sql, SqlDialect};
+use plc_db_sql::{build_count_sql, build_select_page_sql_with_keyset, SqlDialect};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -264,16 +264,22 @@ impl DbSession for DuckDbSession {
             database: Some("main".into()),
             schemas: vec!["main".into()],
             tables: cached,
+            version: 1,
+            partial: false,
+            error: None,
+            table_hashes: std::collections::HashMap::new(),
         })
     }
 
     async fn execute_statement(
         &self,
         sql: &str,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
+        limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
         let conn = Arc::clone(&self.conn);
         let sql_owned = sql.to_string();
+        let max_rows = limits.max_rows.map(|m| m as usize);
         tokio::task::spawn_blocking(move || {
             let start = Instant::now();
             let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
@@ -304,13 +310,25 @@ impl DbSession for DuckDbSession {
                     fk_ref_column: None,
                 })
                 .collect();
-            let mut out_rows = Vec::new();
+            let mut out_rows = Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));
+            let mut has_more = false;
+            let mut stepped = 0usize;
             while let Some(row) = rows.next().map_err(|e| DbError::QueryFailed {
                 message: e.to_string(),
                 line: None,
                 col: None,
                 detail: None,
             })? {
+                stepped += 1;
+                if stepped % 256 == 0 && cancel.is_cancelled() {
+                    return Err(DbError::Cancelled);
+                }
+                if let Some(limit) = max_rows {
+                    if out_rows.len() >= limit {
+                        has_more = true;
+                        break;
+                    }
+                }
                 let vals = (0..col_count)
                     .map(|i| {
                         duck_val_to_db_value(row.get_ref(i).unwrap_or(ValueRef::Null))
@@ -324,9 +342,11 @@ impl DbSession for DuckDbSession {
                 rows: out_rows,
                 rows_affected: None,
                 total_rows: None,
+                total_rows_estimated: false,
                 elapsed_ms: start.elapsed().as_millis() as u64,
-                has_more: false,
+                has_more,
                 message: None,
+                result_id: None,
             }])
         })
         .await
@@ -341,15 +361,21 @@ impl DbSession for DuckDbSession {
         if self.read_only {
             return Err(DbError::ReadOnly);
         }
-        self.execute_statement("BEGIN TRANSACTION", cancel.clone())
+        self.execute_statement("BEGIN TRANSACTION", cancel.clone(), FetchLimits::default())
             .await?;
         for stmt in statements {
-            if let Err(err) = self.execute_statement(stmt, cancel.clone()).await {
-                let _ = self.execute_statement("ROLLBACK", cancel.clone()).await;
+            if let Err(err) = self
+                .execute_statement(stmt, cancel.clone(), FetchLimits::default())
+                .await
+            {
+                let _ = self
+                    .execute_statement("ROLLBACK", cancel.clone(), FetchLimits::default())
+                    .await;
                 return Err(err);
             }
         }
-        self.execute_statement("COMMIT", cancel).await?;
+        self.execute_statement("COMMIT", cancel, FetchLimits::default())
+            .await?;
         Ok(statements.len() as u64)
     }
 
@@ -360,24 +386,83 @@ impl DbSession for DuckDbSession {
         _order_by_clause: Option<&str>,
         cancel: CancellationToken,
     ) -> DbResult<QueryResult> {
-        let sql = build_select_page_sql(
+        let fetch_limit = request.limit.saturating_add(1);
+        let sql = build_select_page_sql_with_keyset(
             request.schema.as_deref(),
             &request.table,
             where_clause,
             &request.sorts,
-            request.limit,
+            fetch_limit,
             request.offset,
+            request.keyset_cursor.as_ref(),
             SqlDialect::DuckDb,
         );
-        self.execute_statement(&sql, cancel)
-            .await
-            .map(|mut v| v.pop().unwrap())
+        let mut page = self
+            .execute_statement(
+                &sql,
+                cancel.clone(),
+                FetchLimits {
+                    max_rows: Some(request.limit),
+                },
+            )
+            .await?
+            .pop()
+            .unwrap();
+
+        let effective_mode = match request.count_mode {
+            CountMode::None if request.include_total_count => CountMode::Estimated,
+            other => other,
+        };
+        if effective_mode != CountMode::None {
+            if let Ok(cnt) = self
+                .count_table_rows(
+                    request.schema.as_deref(),
+                    &request.table,
+                    where_clause,
+                    true,
+                    3_000,
+                    cancel,
+                )
+                .await
+            {
+                page.total_rows = cnt.count;
+                page.total_rows_estimated = cnt.estimated;
+            }
+        }
+        Ok(page)
+    }
+
+    async fn count_table_rows(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        where_clause: Option<&str>,
+        _exact: bool,
+        _timeout_ms: u64,
+        cancel: CancellationToken,
+    ) -> DbResult<TableCountResult> {
+        let start = Instant::now();
+        let count_sql = build_count_sql(schema, table, where_clause, SqlDialect::DuckDb);
+        let res = self
+            .execute_statement(&count_sql, cancel, FetchLimits { max_rows: Some(1) })
+            .await?;
+        let count = res
+            .first()
+            .and_then(|r| r.rows.first())
+            .and_then(|row| row.first())
+            .and_then(|v| v.to_display_string().parse::<u64>().ok());
+        Ok(TableCountResult {
+            count,
+            estimated: false,
+            timed_out: false,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
     }
 
     async fn explain(&self, sql: &str, cancel: CancellationToken) -> DbResult<ExplainResult> {
         let start = Instant::now();
         let res = self
-            .execute_statement(&format!("EXPLAIN {sql}"), cancel)
+            .execute_statement(&format!("EXPLAIN {sql}"), cancel, FetchLimits::default())
             .await?;
         let plan = res
             .first()

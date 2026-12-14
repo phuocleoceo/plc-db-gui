@@ -3,7 +3,7 @@ export const isMac =
 
 export const modKeyLabel = isMac ? "⌘" : "Ctrl";
 
-export function isModKey(e: KeyboardEvent | React.KeyboardEvent): boolean {
+export function isModKey(e: { metaKey: boolean; ctrlKey: boolean }): boolean {
   return isMac ? e.metaKey : e.ctrlKey;
 }
 

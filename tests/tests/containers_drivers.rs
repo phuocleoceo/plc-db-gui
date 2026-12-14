@@ -5,7 +5,7 @@
 //! `cargo test -p plc-db-tests -- --ignored --test-threads=1`
 
 use plc_db_core::{
-    DatabaseEngine, DbDriver, DbValue, MongoQueryRequest, RedisValuePayload,
+    DatabaseEngine, DbDriver, DbValue, FetchLimits, MongoQueryRequest, RedisValuePayload,
 };
 use plc_db_drivers::{
     mongo::MongoDriver, mssql::MssqlDriver, mysql::MySqlDriver, postgres::PostgresDriver,
@@ -43,11 +43,29 @@ async fn postgres_driver_integration_and_cancel() {
         .expect("pg seed");
 
     let res = session
-        .execute_statement("SELECT id, note, amount FROM pg_test", cancel.clone())
+        .execute_statement(
+            "SELECT id, note, amount FROM pg_test",
+            cancel.clone(),
+            FetchLimits::default(),
+        )
         .await
         .expect("pg query");
     assert_eq!(res[0].rows[0][0], DbValue::Int64("9007199254740999".into()));
     assert_eq!(res[0].rows[0][1], DbValue::Text("Tiếng Việt 🇻🇳".into()));
+
+    // U-01: Verify streaming row limit does not collect entire result set
+    let limited = session
+        .execute_statement(
+            "SELECT generate_series(1, 100000) AS n",
+            cancel.clone(),
+            FetchLimits {
+                max_rows: Some(500),
+            },
+        )
+        .await
+        .expect("pg streaming limit");
+    assert_eq!(limited[0].rows.len(), 500);
+    assert!(limited[0].has_more);
 
     // Verify server-side query cancellation via `tokio_postgres::CancelToken`
     let slow_cancel = CancellationToken::new();
@@ -57,7 +75,7 @@ async fn postgres_driver_integration_and_cancel() {
         trigger.cancel();
     });
     let cancelled_res = session
-        .execute_statement("SELECT pg_sleep(10)", slow_cancel)
+        .execute_statement("SELECT pg_sleep(10)", slow_cancel, FetchLimits::default())
         .await;
     assert!(cancelled_res.is_err());
 }
@@ -89,7 +107,11 @@ async fn mysql_driver_integration() {
         .expect("mysql seed");
 
     let res = session
-        .execute_statement("SELECT id, title FROM my_items", cancel)
+        .execute_statement(
+            "SELECT id, title FROM my_items",
+            cancel,
+            FetchLimits::default(),
+        )
         .await
         .expect("mysql select");
     assert_eq!(res[0].rows.len(), 1);
@@ -110,7 +132,11 @@ async fn mssql_driver_integration() {
 
     let session = MssqlDriver.connect(&cfg).await.expect("connect mssql");
     let res = session
-        .execute_statement("SELECT 1 AS ok", CancellationToken::new())
+        .execute_statement(
+            "SELECT 1 AS ok",
+            CancellationToken::new(),
+            FetchLimits::default(),
+        )
         .await
         .expect("mssql select");
     assert_eq!(res[0].rows.len(), 1);

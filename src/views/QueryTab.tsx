@@ -1,18 +1,25 @@
 import {
+  AlertTriangle,
   Bookmark,
   Download,
   History,
+  Loader2,
   Play,
+  PlayCircle,
   Save,
+  Search,
   Sparkles,
   Square,
-  Terminal,
   Wand2,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { DataGrid } from "../components/DataGrid/DataGrid";
-import { SqlEditor, type SqlEditorHandle } from "../components/SqlEditor/SqlEditor";
+import {
+  SqlEditor,
+  type SqlEditorHandle,
+  type SqlErrorDiagnostic,
+} from "../components/SqlEditor/SqlEditor";
 import { Badge, Button, Input } from "../components/ui/primitives";
 import {
   api,
@@ -24,6 +31,7 @@ import {
   type SavedScript,
 } from "../lib/bindings";
 import { formatShortcut } from "../lib/shortcuts";
+import { findStatementAtCursor, utf16ToUtf8Offset } from "../lib/sqlSplit";
 import { useConnectionStore } from "../stores/useConnectionStore";
 import { useSchemaStore } from "../stores/useSchemaStore";
 import { useUiStore } from "../stores/useUiStore";
@@ -37,146 +45,433 @@ interface LogMessage {
   elapsedMs?: number;
 }
 
+function opensTransaction(sql: string): boolean {
+  const upper = sql.toUpperCase();
+  const hasBegin = /\b(BEGIN|START\s+TRANSACTION)\b/.test(upper);
+  const hasEnd = /\b(COMMIT|ROLLBACK)\b/.test(upper);
+  return hasBegin && !hasEnd;
+}
+
 export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }) {
   const editorRef = useRef<SqlEditorHandle>(null);
+  const activeResultIdsRef = useRef<string[]>([]);
+
   const session = useConnectionStore((s) => s.activeSessions[tab.sessionId]);
+  const connection = useConnectionStore((s) =>
+    s.connections.find((c) => c.id === tab.connectionId),
+  );
   const schemaCache = useSchemaStore((s) => s.bySession[tab.sessionId]?.cache ?? null);
   const updateTabSql = useWorkspaceStore((s) => s.updateTabSql);
+  const markTabSaved = useWorkspaceStore((s) => s.markTabSaved);
+
   const requestDangerConfirm = useUiStore((s) => s.requestDangerConfirm);
+  const shouldSkipDangerConfirm = useUiStore((s) => s.shouldSkipDangerConfirm);
   const openImportExportModal = useUiStore((s) => s.openImportExportModal);
   const setStatusMessage = useUiStore((s) => s.setStatusMessage);
+  const pushToast = useUiStore((s) => s.pushToast);
 
   const [runningExecId, setRunningExecId] = useState<string | null>(null);
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [resultSets, setResultSets] = useState<QueryResult[]>([]);
+  const [loadingMoreIdx, setLoadingMoreIdx] = useState<number | null>(null);
   const [messages, setMessages] = useState<LogMessage[]>([]);
+  const [sqlErrors, setSqlErrors] = useState<SqlErrorDiagnostic[]>([]);
   const [activeOutputTab, setActiveOutputTab] = useState<string>("messages");
   const [explainPlan, setExplainPlan] = useState<string | null>(null);
+  const [openTxWarning, setOpenTxWarning] = useState<boolean>(false);
 
   const [sideDrawer, setSideDrawer] = useState<"none" | "history" | "scripts">("none");
   const [historyItems, setHistoryItems] = useState<QueryHistoryEntry[]>([]);
+  const [historySearch, setHistorySearch] = useState("");
+  const [historyScopeAll, setHistoryScopeAll] = useState(false);
   const [savedScripts, setSavedScripts] = useState<SavedScript[]>([]);
   const [scriptName, setScriptName] = useState(tab.title);
 
   const sql = tab.sql ?? "";
+  const engine = session?.engine ?? connection?.engine ?? "postgres";
+  const environment = session?.environment ?? connection?.environment ?? "dev";
+  const accentColor = session?.color ?? connection?.color ?? null;
+  const readOnly = session?.readOnly ?? connection?.readOnly ?? false;
+  const connName = session?.connectionName ?? connection?.name ?? "Connection";
+  const dbName = session?.database ?? connection?.database ?? null;
 
-  const execute = async (mode: QueryExecutionMode, confirmDangerous = false) => {
-    const sel = editorRef.current?.getSelectionOrAll() ?? {
-      text: sql,
+  // Release Rust ResultStore buffers whenever this tab unmounts (U-02)
+  const releaseAllResults = useCallback(() => {
+    const ids = activeResultIdsRef.current;
+    activeResultIdsRef.current = [];
+    for (const id of ids) {
+      void api.releaseResult(id).catch(() => undefined);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      releaseAllResults();
+    };
+  }, [releaseAllResults]);
+
+  // Live elapsed timer while query is running (U-23)
+  useEffect(() => {
+    if (!runningExecId) {
+      setElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const id = setInterval(() => {
+      setElapsedSec((Date.now() - startedAt) / 1000);
+    }, 100);
+    return () => clearInterval(id);
+  }, [runningExecId]);
+
+  // Reload history when drawer search or scope changes (U-31)
+  useEffect(() => {
+    if (sideDrawer !== "history") return;
+    const t = setTimeout(() => {
+      void api
+        .listQueryHistory(
+          historySearch.trim() || null,
+          historyScopeAll ? null : tab.connectionId,
+          1000,
+        )
+        .then(setHistoryItems)
+        .catch(() => setHistoryItems([]));
+    }, 140);
+    return () => clearTimeout(t);
+  }, [sideDrawer, historySearch, historyScopeAll, tab.connectionId]);
+
+  const runDirect = useCallback(
+    async (
+      mode: QueryExecutionMode,
+      effectiveSql: string,
+      cursorUtf8Offset: number,
+      confirmDangerous: boolean,
+    ) => {
+      releaseAllResults();
+      const execId = `exec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setRunningExecId(execId);
+      setResultSets([]);
+      setExplainPlan(null);
+      setSqlErrors([]);
+      setOpenTxWarning(false);
+      setMessages([{ kind: "info", text: `Running query (${mode})...` }]);
+
+      let wasCancelled = false;
+      const handleEvent = (evt: QueryExecutionEvent) => {
+        switch (evt.event) {
+          case "statementStarted":
+            setMessages((prev) => [
+              ...prev,
+              {
+                kind: "info",
+                text: `[Line ${evt.data.start_line}] ${evt.data.sql_preview}`,
+                line: evt.data.start_line,
+              },
+            ]);
+            break;
+          case "resultSetReady":
+            if (evt.data.result.resultId) {
+              activeResultIdsRef.current.push(evt.data.result.resultId);
+            }
+            setResultSets((prev) => {
+              const next = [...prev, evt.data.result];
+              if (next.length === 1) setActiveOutputTab("result-0");
+              return next;
+            });
+            setMessages((prev) => [
+              ...prev,
+              {
+                kind: "success",
+                text: `Result set ready: ${(
+                  evt.data.result.totalRows ?? evt.data.result.rows.length
+                ).toLocaleString()} rows${evt.data.result.hasMore ? "+" : ""} (${evt.data.result.elapsedMs}ms)`,
+                elapsedMs: evt.data.result.elapsedMs,
+              },
+            ]);
+            break;
+          case "message":
+            setMessages((prev) => [
+              ...prev,
+              {
+                kind: "success",
+                text: `${evt.data.text} (${evt.data.elapsed_ms}ms)`,
+                elapsedMs: evt.data.elapsed_ms,
+              },
+            ]);
+            break;
+          case "statementError":
+            setActiveOutputTab("messages");
+            setMessages((prev) => [
+              ...prev,
+              {
+                kind: "error",
+                text: evt.data.message,
+                line: evt.data.line,
+                col: evt.data.col,
+              },
+            ]);
+            if (evt.data.line) {
+              setSqlErrors((prev) => [
+                ...prev,
+                {
+                  line: evt.data.line!,
+                  col: evt.data.col,
+                  message: evt.data.message,
+                },
+              ]);
+            }
+            if (!evt.data.message.toLowerCase().includes("cancelled")) {
+              pushToast({
+                kind: "error",
+                title: `Query error${evt.data.line ? ` at line ${evt.data.line}` : ""}`,
+                detail: evt.data.message,
+              });
+            }
+            break;
+          case "finished":
+            wasCancelled = evt.data.cancelled;
+            setStatusMessage(
+              evt.data.cancelled
+                ? "Query cancelled — session remains active"
+                : `Executed ${evt.data.statements_executed} statement(s) in ${evt.data.total_elapsed_ms}ms`,
+            );
+            break;
+        }
+      };
+
+      try {
+        await api.executeScript(
+          {
+            sessionId: tab.sessionId,
+            executionId: execId,
+            sql: effectiveSql,
+            mode,
+            cursorOffset: cursorUtf8Offset,
+            maxRowsPerResult: 5000,
+            confirmDangerous,
+          },
+          handleEvent,
+        );
+        if (wasCancelled && opensTransaction(effectiveSql)) {
+          setOpenTxWarning(true);
+        }
+      } catch (err) {
+        const payload = err as { code?: string; message?: string; detail?: string };
+        if (payload?.code === "DANGEROUS_PROD_QUERY") {
+          let warnings: DangerWarning[] = [];
+          try {
+            warnings = JSON.parse(payload.detail ?? "[]");
+          } catch {
+            warnings = [];
+          }
+          const dropOrTrunc = warnings.find(
+            (w) => w.kind === "DROP" || w.kind === "TRUNCATE",
+          );
+          requestDangerConfirm({
+            title: `Run ${warnings.length} dangerous statement(s) on ${connName}?`,
+            connectionId: tab.connectionId,
+            connectionName: connName,
+            connectionColor: accentColor,
+            databaseName: dbName,
+            environment,
+            readOnly,
+            warnings,
+            requireTypeObject:
+              environment === "prod" && dropOrTrunc
+                ? dropOrTrunc.targetObject ?? "CONFIRM"
+                : null,
+            onConfirm: () =>
+              void runDirect(mode, effectiveSql, cursorUtf8Offset, true),
+          });
+        } else {
+          const msg = payload?.message ?? String(err);
+          setActiveOutputTab("messages");
+          setMessages((prev) => [...prev, { kind: "error", text: msg }]);
+          pushToast({
+            kind: "error",
+            title: "Query execution failed",
+            detail: msg,
+          });
+        }
+      } finally {
+        setRunningExecId(null);
+      }
+    },
+    [
+      releaseAllResults,
+      tab.sessionId,
+      tab.connectionId,
+      connName,
+      accentColor,
+      dbName,
+      environment,
+      readOnly,
+      requestDangerConfirm,
+      setStatusMessage,
+      pushToast,
+    ],
+  );
+
+  // U-03 + U-20: Environment-aware SQL safety guard wired before execution
+  const checkSafetyAndExecute = useCallback(
+    async (
+      mode: QueryExecutionMode,
+      effectiveSql: string,
+      sqlToCheck: string,
+      cursorUtf8Offset: number,
+    ) => {
+      if (readOnly) {
+        // Still allow SELECT/EXPLAIN; Rust enforces Read-Only strictly on writes
+      }
+      if (engine !== "redis" && engine !== "mongoDb") {
+        try {
+          const check = await api.checkSqlSafety(tab.sessionId, sqlToCheck);
+          if (check.isDangerous && check.warnings.length > 0) {
+            const relevantWarnings =
+              environment === "dev"
+                ? check.warnings.filter(
+                    (w) =>
+                      w.kind === "DELETE_WITHOUT_WHERE" ||
+                      w.kind === "UPDATE_WITHOUT_WHERE",
+                  )
+                : check.warnings;
+
+            if (relevantWarnings.length > 0) {
+              const kindsKey = Array.from(
+                new Set(relevantWarnings.map((w) => w.kind)),
+              )
+                .sort()
+                .join(",");
+              const dontAskKey = `${tab.connectionId}:${kindsKey}`;
+
+              if (!shouldSkipDangerConfirm(dontAskKey, environment, readOnly)) {
+                const dropOrTrunc = relevantWarnings.find(
+                  (w) => w.kind === "DROP" || w.kind === "TRUNCATE",
+                );
+                const firstTarget = relevantWarnings[0]?.targetObject;
+                const actionTitle =
+                  relevantWarnings.length === 1 && dropOrTrunc && firstTarget
+                    ? `${dropOrTrunc.kind === "DROP" ? "Drop" : "Truncate"} "${firstTarget}" on ${connName}?`
+                    : `Run ${relevantWarnings.length} dangerous statement${relevantWarnings.length > 1 ? "s" : ""} on ${connName}?`;
+
+                requestDangerConfirm({
+                  title: actionTitle,
+                  connectionId: tab.connectionId,
+                  connectionName: connName,
+                  connectionColor: accentColor,
+                  databaseName: dbName,
+                  environment,
+                  readOnly,
+                  warnings: relevantWarnings,
+                  requireTypeObject:
+                    environment === "prod" && dropOrTrunc
+                      ? dropOrTrunc.targetObject ?? "CONFIRM"
+                      : null,
+                  dontAskKey,
+                  confirmLabel:
+                    environment === "prod" ? "Execute on Production" : "Execute Statement",
+                  onConfirm: () =>
+                    void runDirect(mode, effectiveSql, cursorUtf8Offset, true),
+                });
+                return;
+              }
+            }
+          }
+        } catch {
+          // If safety pre-check fails (e.g. non-SQL engine), Rust server-side guard still enforces safety
+        }
+      }
+
+      await runDirect(mode, effectiveSql, cursorUtf8Offset, false);
+    },
+    [
+      engine,
+      tab.sessionId,
+      tab.connectionId,
+      environment,
+      readOnly,
+      connName,
+      accentColor,
+      dbName,
+      shouldSkipDangerConfirm,
+      requestDangerConfirm,
+      runDirect,
+    ],
+  );
+
+  // U-04: Mod-Enter -> Run selection if present, else statement at cursor (NEVER silently runs full script!)
+  const handleRunCurrent = useCallback(async () => {
+    const info = editorRef.current?.getSelectionInfo() ?? {
+      fullText: sql,
+      selectedText: "",
       hasSelection: false,
+      selectionFrom: 0,
+      selectionTo: 0,
       cursorOffset: 0,
     };
-    const effectiveMode = mode === "all" && sel.hasSelection ? "selection" : mode;
-    const effectiveSql = effectiveMode === "selection" ? sel.text : sql;
 
-    if (!effectiveSql.trim()) return;
-
-    const execId = `exec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setRunningExecId(execId);
-    setResultSets([]);
-    setExplainPlan(null);
-    setMessages([{ kind: "info", text: `Running query (${effectiveMode})...` }]);
-
-    const handleEvent = (evt: QueryExecutionEvent) => {
-      switch (evt.event) {
-        case "statementStarted":
-          setMessages((prev) => [
-            ...prev,
-            {
-              kind: "info",
-              text: `[Line ${evt.data.start_line}] ${evt.data.sql_preview}`,
-              line: evt.data.start_line,
-            },
-          ]);
-          break;
-        case "resultSetReady":
-          setResultSets((prev) => {
-            const next = [...prev, evt.data.result];
-            if (next.length === 1) setActiveOutputTab("result-0");
-            return next;
-          });
-          setMessages((prev) => [
-            ...prev,
-            {
-              kind: "success",
-              text: `Result set ready: ${evt.data.result.rows.length} rows (${evt.data.result.elapsedMs}ms)`,
-              elapsedMs: evt.data.result.elapsedMs,
-            },
-          ]);
-          break;
-        case "message":
-          setMessages((prev) => [
-            ...prev,
-            {
-              kind: "success",
-              text: `${evt.data.text} (${evt.data.elapsed_ms}ms)`,
-              elapsedMs: evt.data.elapsed_ms,
-            },
-          ]);
-          break;
-        case "statementError":
-          setActiveOutputTab("messages");
-          setMessages((prev) => [
-            ...prev,
-            {
-              kind: "error",
-              text: evt.data.message,
-              line: evt.data.line,
-              col: evt.data.col,
-            },
-          ]);
-          break;
-        case "finished":
-          setStatusMessage(
-            evt.data.cancelled
-              ? "Query cancelled"
-              : `Executed ${evt.data.statements_executed} statement(s) in ${evt.data.total_elapsed_ms}ms`,
-          );
-          break;
-      }
-    };
-
-    try {
-      await api.executeScript(
-        {
-          sessionId: tab.sessionId,
-          executionId: execId,
-          sql: effectiveSql,
-          mode: effectiveMode,
-          cursorOffset: sel.cursorOffset,
-          maxRowsPerResult: 5000,
-          confirmDangerous,
-        },
-        handleEvent,
-      );
-    } catch (err) {
-      const payload = err as { code?: string; message?: string; detail?: string };
-      if (payload?.code === "DANGEROUS_PROD_QUERY") {
-        let warnings: DangerWarning[] = [];
-        try {
-          warnings = JSON.parse(payload.detail ?? "[]");
-        } catch {
-          warnings = [];
-        }
-        requestDangerConfirm({
-          title: "Confirm Production Query Execution",
-          warnings,
-          onConfirm: () => void execute(mode, true),
-        });
-      } else {
-        setActiveOutputTab("messages");
-        setMessages((prev) => [
-          ...prev,
-          { kind: "error", text: payload?.message ?? String(err) },
-        ]);
-      }
-    } finally {
-      setRunningExecId(null);
+    if (info.hasSelection && info.selectedText.trim()) {
+      editorRef.current?.flashRange(info.selectionFrom, info.selectionTo);
+      await checkSafetyAndExecute("selection", info.selectedText, info.selectedText, 0);
+      return;
     }
-  };
 
-  const handleCancel = async () => {
+    if (engine === "redis" || engine === "mongoDb") {
+      if (!info.fullText.trim()) return;
+      editorRef.current?.flashRange(0, info.fullText.length);
+      await checkSafetyAndExecute("all", info.fullText, info.fullText, 0);
+      return;
+    }
+
+    const stmt = findStatementAtCursor(info.fullText, info.cursorOffset, engine);
+    if (!stmt) {
+      // U-04: Never silently run the entire script when cursor is not on a statement
+      const hint = `No statement at cursor. Place cursor inside a SQL statement or press Shift+${formatShortcut("Enter")} to run all.`;
+      setStatusMessage(hint);
+      pushToast({ kind: "info", title: "No SQL statement at cursor", detail: hint });
+      return;
+    }
+
+    editorRef.current?.flashRange(stmt.from, stmt.to);
+    const utf8Offset = utf16ToUtf8Offset(info.fullText, info.cursorOffset);
+    await checkSafetyAndExecute("atCursor", info.fullText, stmt.sql, utf8Offset);
+  }, [sql, engine, checkSafetyAndExecute, setStatusMessage, pushToast]);
+
+  // U-04: Shift-Mod-Enter -> Run entire script
+  const handleRunAll = useCallback(async () => {
+    const fullText = editorRef.current?.getSelectionInfo().fullText ?? sql;
+    if (!fullText.trim()) return;
+    editorRef.current?.flashRange(0, fullText.length);
+    await checkSafetyAndExecute("all", fullText, fullText, 0);
+  }, [sql, checkSafetyAndExecute]);
+
+  const handleCancel = useCallback(async () => {
     if (!runningExecId) return;
     await api.cancelExecution(runningExecId);
+  }, [runningExecId]);
+
+  const handleLoadMore = async (idx: number) => {
+    const rs = resultSets[idx];
+    if (!rs?.resultId || loadingMoreIdx !== null) return;
+    setLoadingMoreIdx(idx);
+    try {
+      const page = await api.fetchMoreResultRows(rs.resultId, 5000);
+      setResultSets((prev) =>
+        prev.map((item, i) =>
+          i === idx
+            ? {
+                ...item,
+                totalRows: page.totalLoaded,
+                hasMore: page.hasMore,
+              }
+            : item,
+        ),
+      );
+      setStatusMessage(`Loaded ${page.totalLoaded.toLocaleString()} rows in Result ${idx + 1}`);
+    } catch (err) {
+      pushToast({ kind: "error", title: "Failed to load more rows", detail: String(err) });
+    } finally {
+      setLoadingMoreIdx(null);
+    }
   };
 
   const handleFormat = async () => {
@@ -185,8 +480,10 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
   };
 
   const handleExplain = async () => {
-    const sel = editorRef.current?.getSelectionOrAll();
-    const targetSql = sel?.hasSelection ? sel.text : sql;
+    const info = editorRef.current?.getSelectionInfo();
+    const targetSql = info?.hasSelection
+      ? info.selectedText
+      : findStatementAtCursor(info?.fullText ?? sql, info?.cursorOffset ?? 0, engine)?.sql ?? sql;
     if (!targetSql.trim()) return;
     const execId = `explain-${Date.now()}`;
     setRunningExecId(execId);
@@ -198,6 +495,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
     } catch (err) {
       setActiveOutputTab("messages");
       setMessages((prev) => [...prev, { kind: "error", text: String(err) }]);
+      pushToast({ kind: "error", title: "EXPLAIN failed", detail: String(err) });
     } finally {
       setRunningExecId(null);
     }
@@ -214,7 +512,9 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
       createdAt: now,
       updatedAt: now,
     });
+    markTabSaved(tab.id);
     setStatusMessage(`Saved script "${scriptName}"`);
+    pushToast({ kind: "success", title: `Saved script "${scriptName}"` });
   };
 
   const toggleDrawer = async (kind: "history" | "scripts") => {
@@ -223,15 +523,21 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
       return;
     }
     setSideDrawer(kind);
-    if (kind === "history") {
-      setHistoryItems(await api.listQueryHistory(null, tab.connectionId, 100).catch(() => []));
-    } else {
+    if (kind === "scripts") {
       setSavedScripts(await api.listSavedScripts().catch(() => []));
     }
   };
 
   return (
-    <div className="flex h-full flex-col bg-background">
+    <div
+      className="flex h-full flex-col bg-background"
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && runningExecId) {
+          e.preventDefault();
+          void handleCancel();
+        }
+      }}
+    >
       {/* Query Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-2.5 py-1.5 text-xs">
         <div className="flex items-center gap-1.5">
@@ -240,26 +546,32 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
               <Button
                 variant="primary"
                 size="xs"
-                onClick={() => void execute("all")}
-                title={`Run All / Selection (${formatShortcut("Enter")})`}
+                onClick={() => void handleRunCurrent()}
+                title={`Run Selection or Statement at Cursor (${formatShortcut("Enter")})`}
               >
                 <Play className="h-3.5 w-3.5" />
-                Run
+                Run Current
               </Button>
               <Button
                 variant="outline"
                 size="xs"
-                onClick={() => void execute("atCursor")}
-                title={`Run Statement at Cursor (Shift+${formatShortcut("Enter")})`}
+                onClick={() => void handleRunAll()}
+                title={`Run Entire Script (Shift+${formatShortcut("Enter")})`}
               >
-                <Terminal className="h-3.5 w-3.5" />
-                At Cursor
+                <PlayCircle className="h-3.5 w-3.5" />
+                Run All
               </Button>
             </>
           ) : (
-            <Button variant="danger" size="xs" onClick={handleCancel}>
-              <Square className="h-3.5 w-3.5" />
-              Cancel Query
+            <Button
+              variant="danger"
+              size="xs"
+              onClick={() => void handleCancel()}
+              title="Cancel running query (Esc)"
+            >
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <Square className="h-3 w-3" />
+              Cancel ({elapsedSec.toFixed(1)}s)
             </Button>
           )}
 
@@ -283,7 +595,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
             }
           >
             <Download className="h-3.5 w-3.5" />
-            Export Query
+            Export
           </Button>
         </div>
 
@@ -291,6 +603,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
           <Input
             value={scriptName}
             onChange={(e) => setScriptName(e.target.value)}
+            aria-label="Script name"
             className="h-6 w-32 text-[11px]"
             placeholder="Script name"
           />
@@ -317,6 +630,41 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
         </div>
       </div>
 
+      {/* U-23: Open transaction warning banner after cancel */}
+      {openTxWarning && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 border-b border-warning/40 bg-warning/10 px-3 py-1.5 text-xs text-foreground"
+        >
+          <span className="flex items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 text-warning" />
+            Transaction may still be open on this session — Commit or Rollback?
+          </span>
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => {
+                setOpenTxWarning(false);
+                void runDirect("all", "COMMIT;", 0, true);
+              }}
+            >
+              COMMIT
+            </Button>
+            <Button
+              variant="danger"
+              size="xs"
+              onClick={() => {
+                setOpenTxWarning(false);
+                void runDirect("all", "ROLLBACK;", 0, true);
+              }}
+            >
+              ROLLBACK
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* Main Split: Editor + Results (+ optional History/Scripts drawer) */}
       <div className="min-h-0 flex-1">
         <PanelGroup direction="horizontal">
@@ -327,11 +675,14 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                   editorRef={editorRef}
                   value={sql}
                   onChange={(next) => updateTabSql(tab.id, next)}
-                  engine={session?.engine ?? "postgres"}
+                  engine={engine}
                   schemaCache={schemaCache}
                   isDark={isDark}
-                  onRunAll={() => void execute("all")}
-                  onRunAtCursor={() => void execute("atCursor")}
+                  accentColor={accentColor}
+                  errors={sqlErrors}
+                  onRunCurrent={() => void handleRunCurrent()}
+                  onRunAll={() => void handleRunAll()}
+                  onCancel={runningExecId ? () => void handleCancel() : undefined}
                   onSave={() => void handleSaveScript()}
                 />
               </Panel>
@@ -341,47 +692,84 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
               <Panel defaultSize={55} minSize={20}>
                 <div className="flex h-full flex-col bg-background">
                   {/* Result Tabs */}
-                  <div className="flex items-center gap-1 border-b border-border bg-surface px-2 py-1 text-xs">
-                    {resultSets.map((rs, idx) => (
+                  <div
+                    role="tablist"
+                    aria-label="Query results"
+                    className="flex items-center justify-between gap-1 border-b border-border bg-surface px-2 py-1 text-xs"
+                  >
+                    <div className="flex items-center gap-1 overflow-x-auto">
+                      {resultSets.map((rs, idx) => {
+                        const rowTotal = rs.totalRows ?? rs.rows.length;
+                        return (
+                          <button
+                            key={idx}
+                            role="tab"
+                            aria-selected={activeOutputTab === `result-${idx}`}
+                            type="button"
+                            onClick={() => setActiveOutputTab(`result-${idx}`)}
+                            className={`rounded px-2.5 py-1 font-medium focus-visible:ring-2 focus-visible:ring-primary/50 ${
+                              activeOutputTab === `result-${idx}`
+                                ? "bg-primary text-primary-foreground"
+                                : "text-muted hover:bg-surface-muted"
+                            }`}
+                          >
+                            Result {idx + 1} ({rowTotal.toLocaleString()}
+                            {rs.hasMore ? "+" : ""})
+                          </button>
+                        );
+                      })}
+
+                      {explainPlan !== null && (
+                        <button
+                          role="tab"
+                          aria-selected={activeOutputTab === "explain"}
+                          type="button"
+                          onClick={() => setActiveOutputTab("explain")}
+                          className={`rounded px-2.5 py-1 font-medium focus-visible:ring-2 focus-visible:ring-primary/50 ${
+                            activeOutputTab === "explain"
+                              ? "bg-primary text-primary-foreground"
+                              : "text-muted hover:bg-surface-muted"
+                          }`}
+                        >
+                          Explain Plan
+                        </button>
+                      )}
+
                       <button
-                        key={idx}
+                        role="tab"
+                        aria-selected={activeOutputTab === "messages"}
                         type="button"
-                        onClick={() => setActiveOutputTab(`result-${idx}`)}
-                        className={`rounded px-2.5 py-1 font-medium ${
-                          activeOutputTab === `result-${idx}`
+                        onClick={() => setActiveOutputTab("messages")}
+                        className={`rounded px-2.5 py-1 font-medium focus-visible:ring-2 focus-visible:ring-primary/50 ${
+                          activeOutputTab === "messages"
                             ? "bg-primary text-primary-foreground"
                             : "text-muted hover:bg-surface-muted"
                         }`}
                       >
-                        Result {idx + 1} ({rs.rows.length})
+                        Messages ({messages.length})
                       </button>
-                    ))}
+                    </div>
 
-                    {explainPlan !== null && (
-                      <button
-                        type="button"
-                        onClick={() => setActiveOutputTab("explain")}
-                        className={`rounded px-2.5 py-1 font-medium ${
-                          activeOutputTab === "explain"
-                            ? "bg-primary text-primary-foreground"
-                            : "text-muted hover:bg-surface-muted"
-                        }`}
-                      >
-                        Explain Plan
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => setActiveOutputTab("messages")}
-                      className={`rounded px-2.5 py-1 font-medium ${
-                        activeOutputTab === "messages"
-                          ? "bg-primary text-primary-foreground"
-                          : "text-muted hover:bg-surface-muted"
-                      }`}
-                    >
-                      Messages ({messages.length})
-                    </button>
+                    {/* U-02: Load more rows from Rust ResultStore when hasMore is true */}
+                    {activeOutputTab.startsWith("result-") &&
+                      (() => {
+                        const idx = Number(activeOutputTab.replace("result-", ""));
+                        const rs = resultSets[idx];
+                        if (!rs?.hasMore || !rs.resultId) return null;
+                        return (
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            disabled={loadingMoreIdx === idx}
+                            onClick={() => void handleLoadMore(idx)}
+                          >
+                            {loadingMoreIdx === idx && (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            )}
+                            Load +5,000 more
+                          </Button>
+                        );
+                      })()}
                   </div>
 
                   {/* Output Content */}
@@ -389,16 +777,21 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                     {activeOutputTab === "messages" ? (
                       <div className="space-y-1 p-2.5 font-mono text-xs">
                         {messages.length === 0 ? (
-                          <div className="text-muted">Run a query to see output messages.</div>
+                          <div className="text-muted">
+                            Press {formatShortcut("Enter")} to run statement at cursor, or Shift+
+                            {formatShortcut("Enter")} to run all.
+                          </div>
                         ) : (
                           messages.map((m, idx) => (
-                            <div
+                            <button
                               key={idx}
+                              type="button"
+                              disabled={!m.line}
                               onClick={() => {
                                 if (m.line) editorRef.current?.goToLine(m.line, m.col ?? 1);
                               }}
-                              className={`rounded px-2 py-1 ${
-                                m.line ? "cursor-pointer hover:bg-surface-muted" : ""
+                              className={`block w-full rounded px-2 py-1 text-left ${
+                                m.line ? "cursor-pointer hover:bg-surface-muted" : "cursor-default"
                               } ${
                                 m.kind === "error"
                                   ? "bg-danger/10 text-danger"
@@ -413,7 +806,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                                 </span>
                               )}
                               {m.text}
-                            </div>
+                            </button>
                           ))
                         )}
                       </div>
@@ -425,7 +818,14 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                       (() => {
                         const idx = Number(activeOutputTab.replace("result-", ""));
                         const rs = resultSets[idx];
-                        return rs ? <DataGrid columns={rs.columns} rows={rs.rows} /> : null;
+                        return rs ? (
+                          <DataGrid
+                            columns={rs.columns}
+                            rows={rs.rows}
+                            resultId={rs.resultId}
+                            totalRowCount={rs.totalRows ?? rs.rows.length}
+                          />
+                        ) : null;
                       })()
                     )}
                   </div>
@@ -439,42 +839,86 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
               <PanelResizeHandle className="w-1 bg-border hover:bg-primary/60" />
               <Panel defaultSize={28} minSize={20} maxSize={45}>
                 <div className="flex h-full flex-col border-l border-border bg-surface text-xs">
-                  <div className="border-b border-border px-3 py-2 font-semibold">
-                    {sideDrawer === "history" ? "Query History" : "Saved Scripts"}
+                  <div className="flex items-center justify-between border-b border-border px-3 py-2 font-semibold">
+                    <span>
+                      {sideDrawer === "history"
+                        ? `Query History (${historyItems.length})`
+                        : `Saved Scripts (${savedScripts.length})`}
+                    </span>
+                    {sideDrawer === "history" && (
+                      <button
+                        type="button"
+                        onClick={() => setHistoryScopeAll((v) => !v)}
+                        className="rounded border border-border px-1.5 py-0.5 text-[10px] font-normal text-muted hover:bg-surface-muted hover:text-foreground"
+                      >
+                        {historyScopeAll ? "All connections" : "This connection"}
+                      </button>
+                    )}
                   </div>
+
+                  {sideDrawer === "history" && (
+                    <div className="border-b border-border p-2">
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-muted" />
+                        <Input
+                          value={historySearch}
+                          onChange={(e) => setHistorySearch(e.target.value)}
+                          placeholder="Search history..."
+                          aria-label="Search query history"
+                          className="h-6 pl-7 text-[11px]"
+                        />
+                      </div>
+                    </div>
+                  )}
+
                   <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
                     {sideDrawer === "history"
                       ? historyItems.map((item) => (
-                          <div
+                          <button
                             key={item.id}
+                            type="button"
                             onClick={() => updateTabSql(tab.id, item.sql)}
-                            className="cursor-pointer rounded border border-border bg-background p-2 hover:border-primary"
+                            className="block w-full cursor-pointer rounded border border-border bg-background p-2 text-left hover:border-primary focus-visible:ring-2 focus-visible:ring-primary/50"
                           >
-                            <div className="flex items-center justify-between text-[10px] text-muted">
-                              <Badge variant={item.success ? "success" : "danger"}>
-                                {item.durationMs}ms
-                              </Badge>
+                            <div className="flex items-center justify-between gap-1 text-[10px] text-muted">
+                              <div className="flex items-center gap-1">
+                                <Badge variant={item.success ? "success" : "danger"}>
+                                  {item.durationMs}ms
+                                </Badge>
+                                {item.rowsAffected != null && (
+                                  <span>{item.rowsAffected.toLocaleString()} rows</span>
+                                )}
+                                {item.database && (
+                                  <span className="truncate font-mono">{item.database}</span>
+                                )}
+                              </div>
                               <span>{new Date(item.executedAt).toLocaleTimeString()}</span>
                             </div>
                             <pre className="mt-1 line-clamp-3 font-mono text-[11px] text-foreground">
                               {item.sql}
                             </pre>
-                          </div>
+                            {item.errorMessage && (
+                              <div className="mt-1 truncate text-[10px] text-danger">
+                                {item.errorMessage}
+                              </div>
+                            )}
+                          </button>
                         ))
                       : savedScripts.map((s) => (
-                          <div
+                          <button
                             key={s.id}
+                            type="button"
                             onClick={() => {
                               updateTabSql(tab.id, s.sql);
                               setScriptName(s.name);
                             }}
-                            className="cursor-pointer rounded border border-border bg-background p-2 hover:border-primary"
+                            className="block w-full cursor-pointer rounded border border-border bg-background p-2 text-left hover:border-primary focus-visible:ring-2 focus-visible:ring-primary/50"
                           >
                             <div className="font-medium text-foreground">{s.name}</div>
                             <pre className="mt-1 line-clamp-2 font-mono text-[11px] text-muted">
                               {s.sql}
                             </pre>
-                          </div>
+                          </button>
                         ))}
                   </div>
                 </div>

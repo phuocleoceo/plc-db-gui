@@ -307,6 +307,21 @@ impl LocalStore {
             ],
         )
         .map_err(|e| DbError::Storage(e.to_string()))?;
+
+        // U-31: Retain up to 1,000 history entries per connection
+        let _ = conn.execute(
+            r#"
+            DELETE FROM query_history
+            WHERE connection_id = ?1
+              AND id NOT IN (
+                SELECT id FROM query_history
+                WHERE connection_id = ?1
+                ORDER BY executed_at DESC
+                LIMIT 1000
+              )
+            "#,
+            params![entry.connection_id],
+        );
         Ok(())
     }
 

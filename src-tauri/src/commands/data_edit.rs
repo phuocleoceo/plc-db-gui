@@ -33,7 +33,11 @@ pub async fn commit_changeset(
         .get_session(&session_id)
         .await
         .map_err(ErrorPayload::from)?;
-    if session.is_read_only() {
+    if state
+        .is_session_read_only(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?
+    {
         return Err(DbError::ReadOnly.into());
     }
     let dialect = SqlDialect::from(session.engine());

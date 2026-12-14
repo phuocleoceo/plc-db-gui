@@ -1,11 +1,12 @@
 use crate::dialect::SqlDialect;
 use plc_db_core::{
     ChangesetPreview, ColumnDef, ColumnSort, CreateTableSpec, DbError, DbResult, DbValue,
-    SortDirection, TableAlterOp, TableAlterSpec, TableChangeSet,
+    KeysetCursor, SortDirection, TableAlterOp, TableAlterSpec, TableChangeSet,
 };
 use std::collections::BTreeMap;
 
-/// Builds a paginated `SELECT` query with optional `WHERE` and `ORDER BY` clauses.
+/// Builds a paginated `SELECT` query with optional `WHERE`, keyset cursor (U-11),
+/// and `ORDER BY` clauses.
 pub fn build_select_page_sql(
     schema: Option<&str>,
     table: &str,
@@ -15,12 +16,40 @@ pub fn build_select_page_sql(
     offset: u64,
     dialect: SqlDialect,
 ) -> String {
+    build_select_page_sql_with_keyset(schema, table, where_clause, sorts, limit, offset, None, dialect)
+}
+
+/// Builds a paginated `SELECT` query using keyset pagination (`WHERE (pk) > (:last) LIMIT n`)
+/// when a `KeysetCursor` is provided, falling back to `OFFSET` otherwise (U-11).
+#[allow(clippy::too_many_arguments)]
+pub fn build_select_page_sql_with_keyset(
+    schema: Option<&str>,
+    table: &str,
+    where_clause: Option<&str>,
+    sorts: &[ColumnSort],
+    limit: u32,
+    offset: u64,
+    keyset: Option<&KeysetCursor>,
+    dialect: SqlDialect,
+) -> String {
     let target = dialect.quote_table(schema, table);
     let mut sql = format!("SELECT * FROM {target}");
 
+    let mut predicates: Vec<String> = Vec::new();
     if let Some(w) = where_clause.filter(|s| !s.trim().is_empty()) {
+        predicates.push(format!("({w})"));
+    }
+
+    let use_keyset = keyset
+        .filter(|k| !k.columns.is_empty() && k.columns.len() == k.values.len())
+        .and_then(|k| build_keyset_predicate(k, dialect));
+    if let Some(ks_pred) = &use_keyset {
+        predicates.push(format!("({ks_pred})"));
+    }
+
+    if !predicates.is_empty() {
         sql.push_str(" WHERE ");
-        sql.push_str(w);
+        sql.push_str(&predicates.join(" AND "));
     }
 
     let order_by = build_order_by_clause(sorts, dialect);
@@ -29,21 +58,84 @@ pub fn build_select_page_sql(
         sql.push_str(order);
     }
 
+    let effective_offset = if use_keyset.is_some() { 0 } else { offset };
+
     match dialect {
         SqlDialect::Mssql => {
             if order_by.is_none() {
                 sql.push_str(" ORDER BY (SELECT NULL)");
             }
             sql.push_str(&format!(
-                " OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+                " OFFSET {effective_offset} ROWS FETCH NEXT {limit} ROWS ONLY"
             ));
         }
         _ => {
-            sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
+            if effective_offset == 0 {
+                sql.push_str(&format!(" LIMIT {limit}"));
+            } else {
+                sql.push_str(&format!(" LIMIT {limit} OFFSET {effective_offset}"));
+            }
         }
     }
 
     sql
+}
+
+fn build_keyset_predicate(cursor: &KeysetCursor, dialect: SqlDialect) -> Option<String> {
+    if cursor.columns.is_empty() || cursor.columns.len() != cursor.values.len() {
+        return None;
+    }
+    let op = match cursor.direction {
+        SortDirection::Asc => ">",
+        SortDirection::Desc => "<",
+    };
+
+    // Single-column fast path
+    if cursor.columns.len() == 1 {
+        let col = dialect.quote_ident(&cursor.columns[0]);
+        let val = &cursor.values[0];
+        if val.is_null() {
+            return None;
+        }
+        return Some(format!("{col} {op} {}", dialect.format_literal(val)));
+    }
+
+    // Tuple comparison supported natively in Postgres, MySQL, SQLite, DuckDB
+    if !matches!(dialect, SqlDialect::Mssql) {
+        if cursor.values.iter().any(DbValue::is_null) {
+            return None;
+        }
+        let cols: Vec<String> = cursor.columns.iter().map(|c| dialect.quote_ident(c)).collect();
+        let vals: Vec<String> = cursor
+            .values
+            .iter()
+            .map(|v| dialect.format_literal(v))
+            .collect();
+        return Some(format!("({}) {op} ({})", cols.join(", "), vals.join(", ")));
+    }
+
+    // MSSQL lexicographical expansion: (c1 > v1) OR (c1 = v1 AND c2 > v2) ...
+    if cursor.values.iter().any(DbValue::is_null) {
+        return None;
+    }
+    let mut branches = Vec::with_capacity(cursor.columns.len());
+    for i in 0..cursor.columns.len() {
+        let mut conj = Vec::with_capacity(i + 1);
+        for j in 0..i {
+            conj.push(format!(
+                "{} = {}",
+                dialect.quote_ident(&cursor.columns[j]),
+                dialect.format_literal(&cursor.values[j])
+            ));
+        }
+        conj.push(format!(
+            "{} {op} {}",
+            dialect.quote_ident(&cursor.columns[i]),
+            dialect.format_literal(&cursor.values[i])
+        ));
+        branches.push(format!("({})", conj.join(" AND ")));
+    }
+    Some(branches.join(" OR "))
 }
 
 pub fn build_count_sql(
@@ -56,6 +148,53 @@ pub fn build_count_sql(
     match where_clause.filter(|s| !s.trim().is_empty()) {
         Some(w) => format!("SELECT COUNT(*) FROM {target} WHERE {w}"),
         None => format!("SELECT COUNT(*) FROM {target}"),
+    }
+}
+
+/// Builds a fast catalog-based estimated row count query (U-07).
+/// Returns `None` for engines that do not maintain catalog row estimates.
+pub fn build_estimated_count_sql(
+    schema: Option<&str>,
+    table: &str,
+    dialect: SqlDialect,
+) -> Option<String> {
+    let tbl_lit = dialect.quote_string(table);
+    match dialect {
+        SqlDialect::Postgres => {
+            let sch_lit = dialect.quote_string(schema.unwrap_or("public"));
+            Some(format!(
+                "SELECT CASE WHEN c.reltuples < 0 THEN -1::bigint ELSE c.reltuples::bigint END \
+                 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = {sch_lit} AND c.relname = {tbl_lit} LIMIT 1"
+            ))
+        }
+        SqlDialect::MySql => {
+            if let Some(s) = schema.filter(|s| !s.is_empty()) {
+                let sch_lit = dialect.quote_string(s);
+                Some(format!(
+                    "SELECT COALESCE(TABLE_ROWS, -1) FROM information_schema.TABLES \
+                     WHERE TABLE_SCHEMA = {sch_lit} AND TABLE_NAME = {tbl_lit} LIMIT 1"
+                ))
+            } else {
+                Some(format!(
+                    "SELECT COALESCE(TABLE_ROWS, -1) FROM information_schema.TABLES \
+                     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {tbl_lit} LIMIT 1"
+                ))
+            }
+        }
+        SqlDialect::Mssql => {
+            let full = match schema.filter(|s| !s.is_empty()) {
+                Some(s) => format!("{s}.{table}"),
+                None => format!("dbo.{table}"),
+            };
+            let full_lit = dialect.quote_string(&full);
+            Some(format!(
+                "SELECT CAST(SUM(row_count) AS BIGINT) FROM sys.dm_db_partition_stats \
+                 WHERE object_id = OBJECT_ID({full_lit}) AND index_id IN (0, 1)"
+            ))
+        }
+        _ => None,
     }
 }
 

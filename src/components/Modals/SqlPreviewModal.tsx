@@ -1,6 +1,7 @@
-import { Check, Copy, Play } from "lucide-react";
+import { Check, Copy, Database, Play } from "lucide-react";
 import { useState } from "react";
-import { Button, ModalDialog } from "../ui/primitives";
+import type { EnvironmentTag } from "../../lib/bindings";
+import { Badge, Button, ModalDialog } from "../ui/primitives";
 
 interface SqlPreviewModalProps {
   open: boolean;
@@ -9,6 +10,10 @@ interface SqlPreviewModalProps {
   sql: string;
   warnings?: string[];
   confirmLabel?: string;
+  variant?: "primary" | "danger";
+  connectionName?: string;
+  connectionColor?: string | null;
+  environment?: EnvironmentTag;
   onConfirm?: () => Promise<void> | void;
   loading?: boolean;
 }
@@ -19,7 +24,11 @@ export function SqlPreviewModal({
   title,
   sql,
   warnings = [],
-  confirmLabel = "Apply in Transaction",
+  confirmLabel = "Save Changes (Transaction)",
+  variant = "primary",
+  connectionName,
+  connectionColor,
+  environment,
   onConfirm,
   loading = false,
 }: SqlPreviewModalProps) {
@@ -36,8 +45,33 @@ export function SqlPreviewModal({
       open={open}
       onOpenChange={onOpenChange}
       title={title}
-      description="Review the generated SQL statements before executing."
+      description="Review the generated SQL statements before applying."
     >
+      {connectionName && (
+        <div
+          className="mb-3 flex items-center justify-between rounded border border-border bg-surface px-3 py-1.5 text-xs"
+          style={connectionColor ? { borderLeft: `4px solid ${connectionColor}` } : undefined}
+        >
+          <span className="flex items-center gap-1.5 font-medium text-foreground">
+            <Database className="h-3.5 w-3.5 text-muted" />
+            {connectionName}
+          </span>
+          {environment && (
+            <Badge
+              variant={
+                environment === "prod"
+                  ? "prod"
+                  : environment === "staging"
+                    ? "staging"
+                    : "dev"
+              }
+            >
+              {environment}
+            </Badge>
+          )}
+        </div>
+      )}
+
       {warnings.length > 0 && (
         <div className="mb-3 rounded border border-warning/40 bg-warning/10 p-2.5 text-xs text-warning">
           {warnings.map((w, idx) => (
@@ -58,10 +92,10 @@ export function SqlPreviewModal({
 
         <div className="flex items-center gap-2">
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            Close
+            Cancel
           </Button>
           {onConfirm && (
-            <Button variant="primary" disabled={loading || !sql.trim()} onClick={onConfirm}>
+            <Button variant={variant} disabled={loading || !sql.trim()} onClick={onConfirm}>
               <Play className="h-3.5 w-3.5" />
               {loading ? "Executing..." : confirmLabel}
             </Button>

@@ -1,4 +1,5 @@
 import {
+  Calculator,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -7,7 +8,7 @@ import {
   RefreshCw,
   Wrench,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import {
   CellInspector,
@@ -17,16 +18,17 @@ import { ChangesetBar } from "../components/DataGrid/ChangesetBar";
 import { DataGrid } from "../components/DataGrid/DataGrid";
 import { FilterBar } from "../components/DataGrid/FilterBar";
 import { SqlPreviewModal } from "../components/Modals/SqlPreviewModal";
-import { Button } from "../components/ui/primitives";
+import { Badge, Button } from "../components/ui/primitives";
 import {
   api,
   type ChangesetPreview,
   type ColumnFilter,
   type ColumnSort,
   type DbValue,
+  type KeysetCursor,
   type QueryResult,
 } from "../lib/bindings";
-import { formatDbValue } from "../lib/format";
+import { formatDbValue, formatRowCount } from "../lib/format";
 import { useChangesetStore } from "../stores/useChangesetStore";
 import { useConnectionStore } from "../stores/useConnectionStore";
 import { useUiStore } from "../stores/useUiStore";
@@ -34,18 +36,28 @@ import { useWorkspaceStore, type WorkspaceTab } from "../stores/useWorkspaceStor
 
 export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
   const session = useConnectionStore((s) => s.activeSessions[tab.sessionId]);
+  const connection = useConnectionStore((s) =>
+    s.connections.find((c) => c.id === tab.connectionId),
+  );
   const openTableTab = useWorkspaceStore((s) => s.openTableTab);
   const openStructureTab = useWorkspaceStore((s) => s.openStructureTab);
+  const setTabDirty = useWorkspaceStore((s) => s.setTabDirty);
+  const pinTab = useWorkspaceStore((s) => s.pinTab);
+
   const openImportExportModal = useUiStore((s) => s.openImportExportModal);
   const setStatusMessage = useUiStore((s) => s.setStatusMessage);
+  const pushToast = useUiStore((s) => s.pushToast);
+  const requestDangerConfirm = useUiStore((s) => s.requestDangerConfirm);
 
   const initTabChangeset = useChangesetStore((s) => s.initTab);
   const bucket = useChangesetStore((s) => s.byTab[tab.id]);
   const recordCellEdit = useChangesetStore((s) => s.recordCellEdit);
   const toggleDeleteRow = useChangesetStore((s) => s.toggleDeleteRow);
+  const revertRow = useChangesetStore((s) => s.revertRow);
   const addInsertedRow = useChangesetStore((s) => s.addInsertedRow);
   const updateInsertedRowCell = useChangesetStore((s) => s.updateInsertedRowCell);
   const removeInsertedRow = useChangesetStore((s) => s.removeInsertedRow);
+  const undoLast = useChangesetStore((s) => s.undoLast);
   const discardTab = useChangesetStore((s) => s.discardTab);
   const toTableChangeSet = useChangesetStore((s) => s.toTableChangeSet);
 
@@ -53,6 +65,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
   const [pageIndex, setPageIndex] = useState(0);
   const [sorts, setSorts] = useState<ColumnSort[]>([]);
   const [filters, setFilters] = useState<ColumnFilter[]>(tab.initialFilters ?? []);
+  const [appliedFilters, setAppliedFilters] = useState<ColumnFilter[]>(tab.initialFilters ?? []);
   const [result, setResult] = useState<QueryResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -60,49 +73,208 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
   const [previewModal, setPreviewModal] = useState<ChangesetPreview | null>(null);
   const [committing, setCommitting] = useState(false);
 
-  const tableName = tab.table ?? "";
-  const readOnly = session?.readOnly ?? false;
+  // U-07: Cached row count per filter set (never runs COUNT(*) on every page flip)
+  const [rowCount, setRowCount] = useState<number | null>(null);
+  const [rowCountEstimated, setRowCountEstimated] = useState<boolean>(true);
+  const [countingExact, setCountingExact] = useState<boolean>(false);
+  const lastCountKeyRef = useRef<string>("");
 
-  const fetchData = useCallback(async () => {
-    if (!tableName) return;
-    setLoading(true);
-    setError(null);
-    const execId = `table-${tab.id}-${Date.now()}`;
-    try {
-      const res = await api.queryTablePage(tab.sessionId, execId, {
-        schema: tab.schema ?? null,
-        table: tableName,
-        limit: pageSize,
-        offset: pageIndex * pageSize,
-        sorts,
-        filters,
-        includeTotalCount: true,
-      });
-      setResult(res);
-      const pkCols = res.columns.filter((c) => c.isPrimaryKey).map((c) => c.name);
-      initTabChangeset(tab.id, tab.schema ?? null, tableName, pkCols);
-      setStatusMessage(
-        `${tableName}: ${res.rows.length} rows (${res.elapsedMs}ms)`,
-      );
-    } catch (err) {
-      setError(typeof err === "object" && err && "message" in err ? String(err.message) : String(err));
-    } finally {
-      setLoading(false);
+  // U-11: Keyset cursor stack for O(log N) forward/backward paging when sorted by Primary Key
+  const keysetCursorsRef = useRef<Map<number, KeysetCursor>>(new Map());
+  const [usedKeyset, setUsedKeyset] = useState(false);
+
+  const tableName = tab.table ?? "";
+  const readOnly = session?.readOnly ?? connection?.readOnly ?? false;
+  const environment = session?.environment ?? connection?.environment ?? "dev";
+  const accentColor = session?.color ?? connection?.color ?? null;
+  const connName = session?.connectionName ?? connection?.name ?? "Connection";
+
+  const pkCols = useMemo(() => bucket?.primaryKeyColumns ?? [], [bucket?.primaryKeyColumns]);
+  const counts = {
+    inserts: bucket?.inserts.length ?? 0,
+    updates: Object.keys(bucket?.updatesByPk ?? {}).length,
+    deletes: Object.keys(bucket?.deletesByPk ?? {}).length,
+  };
+  const totalPendingChanges = counts.inserts + counts.updates + counts.deletes;
+
+  // U-21: Sync tab dirty dot whenever pending changeset changes
+  useEffect(() => {
+    setTabDirty(tab.id, totalPendingChanges > 0);
+    if (totalPendingChanges > 0 && tab.isPreview) {
+      pinTab(tab.id);
     }
-  }, [tab.id, tab.sessionId, tab.schema, tableName, pageSize, pageIndex, sorts, filters, initTabChangeset, setStatusMessage]);
+  }, [tab.id, tab.isPreview, totalPendingChanges, setTabDirty, pinTab]);
+
+  // Check if current sort order is keyset-eligible (sorted strictly by PK in uniform direction, U-11)
+  const keysetEligible = useMemo(() => {
+    if (pkCols.length === 0 || sorts.length !== pkCols.length) return false;
+    const dir = sorts[0].direction;
+    return sorts.every((s, idx) => s.column === pkCols[idx] && s.direction === dir);
+  }, [pkCols, sorts]);
+
+  const filterKey = useMemo(() => JSON.stringify(appliedFilters), [appliedFilters]);
+
+  const fetchData = useCallback(
+    async (forceRecount = false) => {
+      if (!tableName) return;
+      setLoading(true);
+      setError(null);
+      const execId = `table-${tab.id}-${Date.now()}`;
+      const countKey = `${tab.sessionId}:${tab.schema ?? ""}:${tableName}:${filterKey}`;
+      const needsCount = forceRecount || lastCountKeyRef.current !== countKey;
+
+      const cursor = keysetEligible ? keysetCursorsRef.current.get(pageIndex) ?? null : null;
+      setUsedKeyset(Boolean(cursor));
+
+      try {
+        const res = await api.queryTablePage(tab.sessionId, execId, {
+          schema: tab.schema ?? null,
+          table: tableName,
+          limit: pageSize,
+          offset: pageIndex * pageSize,
+          sorts,
+          filters: appliedFilters,
+          // U-07: Only fetch fast catalog estimate on initial load or filter change; never COUNT(*) on page flip
+          includeTotalCount: false,
+          countMode: needsCount ? "estimated" : "none",
+          keysetCursor: cursor,
+        });
+        setResult(res);
+
+        const detectedPkCols = res.columns.filter((c) => c.isPrimaryKey).map((c) => c.name);
+        initTabChangeset(tab.id, tab.schema ?? null, tableName, detectedPkCols);
+
+        if (needsCount) {
+          lastCountKeyRef.current = countKey;
+          setRowCount(res.totalRows ?? null);
+          setRowCountEstimated(Boolean(res.totalRowsEstimated));
+        }
+
+        // Save keyset cursor for the next page (pageIndex + 1) when sorted by PK (U-11)
+        if (
+          res.hasMore &&
+          res.rows.length > 0 &&
+          detectedPkCols.length > 0 &&
+          sorts.length === detectedPkCols.length &&
+          sorts.every((s, i) => s.column === detectedPkCols[i] && s.direction === sorts[0].direction)
+        ) {
+          const lastRow = res.rows[res.rows.length - 1];
+          const pkVals = detectedPkCols.map((pkName) => {
+            const ci = res.columns.findIndex((c) => c.name === pkName);
+            return ci >= 0 ? lastRow[ci] : ({ type: "null" } as DbValue);
+          });
+          if (pkVals.every((v) => v.type !== "null")) {
+            keysetCursorsRef.current.set(pageIndex + 1, {
+              columns: detectedPkCols,
+              values: pkVals,
+              direction: sorts[0].direction,
+            });
+          }
+        }
+
+        setStatusMessage(
+          `${tableName}: ${res.rows.length} rows (${res.elapsedMs}ms${cursor ? " · keyset" : ""})`,
+        );
+      } catch (err) {
+        const msg =
+          typeof err === "object" && err && "message" in err ? String(err.message) : String(err);
+        setError(msg);
+        pushToast({ kind: "error", title: `Failed to load ${tableName}`, detail: msg });
+      } finally {
+        setLoading(false);
+      }
+    },
+    [
+      tab.id,
+      tab.sessionId,
+      tab.schema,
+      tableName,
+      filterKey,
+      keysetEligible,
+      pageIndex,
+      pageSize,
+      sorts,
+      appliedFilters,
+      initTabChangeset,
+      setStatusMessage,
+      pushToast,
+    ],
+  );
 
   useEffect(() => {
     void fetchData();
   }, [fetchData]);
 
+  // U-21: Guard navigation/filter/refresh when unsaved changeset edits exist
+  const guardUnsavedChanges = (actionLabel: string, proceed: () => void) => {
+    if (totalPendingChanges === 0) {
+      proceed();
+      return;
+    }
+    requestDangerConfirm({
+      title: `Discard ${totalPendingChanges} unsaved change(s)?`,
+      description: `You have pending changes on "${tableName}". ${actionLabel} will keep or discard them depending on your choice.`,
+      connectionId: tab.connectionId,
+      connectionName: connName,
+      connectionColor: accentColor,
+      environment,
+      confirmLabel: "Discard & Continue",
+      warnings: [
+        {
+          kind: "UNSAVED_CHANGES",
+          line: 0,
+          reason: `${counts.inserts} insert(s), ${counts.updates} update(s), ${counts.deletes} delete(s) have not been committed.`,
+          statementPreview: `Table: ${tableName}`,
+        },
+      ],
+      onConfirm: () => {
+        discardTab(tab.id);
+        proceed();
+      },
+    });
+  };
+
+  // U-07: On-demand bounded exact count running in background on meta_session
+  const handleExactCount = async () => {
+    setCountingExact(true);
+    try {
+      const res = await api.countTableRows(
+        tab.sessionId,
+        tab.schema ?? null,
+        tableName,
+        appliedFilters,
+        true,
+        3000,
+      );
+      if (res.timedOut) {
+        pushToast({
+          kind: "warning",
+          title: `Exact count timed out (>3s) on ${tableName}`,
+          detail: "Showing estimated catalog count instead to avoid full-table scan overhead.",
+        });
+      } else if (res.count != null) {
+        setRowCount(res.count);
+        setRowCountEstimated(res.estimated);
+        setStatusMessage(`Exact count for ${tableName}: ${res.count.toLocaleString()} rows (${res.elapsedMs}ms)`);
+      }
+    } catch (err) {
+      pushToast({ kind: "error", title: "Exact count failed", detail: String(err) });
+    } finally {
+      setCountingExact(false);
+    }
+  };
+
   const handleToggleSort = (column: string, multi: boolean) => {
-    setPageIndex(0);
-    setSorts((prev) => {
-      const existing = prev.find((s) => s.column === column);
-      const others = multi ? prev.filter((s) => s.column !== column) : [];
-      if (!existing) return [...others, { column, direction: "asc" }];
-      if (existing.direction === "asc") return [...others, { column, direction: "desc" }];
-      return others;
+    guardUnsavedChanges("Changing sort order", () => {
+      keysetCursorsRef.current.clear();
+      setPageIndex(0);
+      setSorts((prev) => {
+        const existing = prev.find((s) => s.column === column);
+        const others = multi ? prev.filter((s) => s.column !== column) : [];
+        if (!existing) return [...others, { column, direction: "asc" }];
+        if (existing.direction === "asc") return [...others, { column, direction: "desc" }];
+        return others;
+      });
     });
   };
 
@@ -127,11 +299,19 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
       discardTab(tab.id);
       setPreviewModal(null);
       setStatusMessage(
-        `Committed ${res.statementsExecuted} statement(s), ${res.totalRowsAffected} row(s) affected (${res.elapsedMs}ms)`,
+        `Saved ${res.statementsExecuted} statement(s), ${res.totalRowsAffected} row(s) affected (${res.elapsedMs}ms)`,
       );
-      await fetchData();
+      pushToast({
+        kind: "success",
+        title: `Saved changes to ${tableName}`,
+        detail: `${res.statementsExecuted} statement(s), ${res.totalRowsAffected} row(s) affected`,
+      });
+      await fetchData(true);
     } catch (err) {
-      setError(typeof err === "object" && err && "message" in err ? String(err.message) : String(err));
+      const msg =
+        typeof err === "object" && err && "message" in err ? String(err.message) : String(err);
+      setError(msg);
+      pushToast({ kind: "error", title: `Failed to save changes to ${tableName}`, detail: msg });
     } finally {
       setCommitting(false);
     }
@@ -144,22 +324,21 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
       schema: tab.schema ?? null,
       table: refTable,
       initialFilters: [{ column: refColumn, expression: `=${formatDbValue(val)}` }],
+      preview: false,
     });
-  };
-
-  const pkCols = bucket?.primaryKeyColumns ?? [];
-  const counts = {
-    inserts: bucket?.inserts.length ?? 0,
-    updates: Object.keys(bucket?.updatesByPk ?? {}).length,
-    deletes: Object.keys(bucket?.deletesByPk ?? {}).length,
   };
 
   return (
     <div className="flex h-full flex-col bg-background">
       {/* Toolbar */}
-      <div className="flex items-center justify-between border-b border-border bg-surface px-2.5 py-1.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-2.5 py-1.5 text-xs">
         <div className="flex items-center gap-1.5">
-          <Button variant="default" size="xs" onClick={() => void fetchData()} disabled={loading}>
+          <Button
+            variant="default"
+            size="xs"
+            onClick={() => guardUnsavedChanges("Refreshing table data", () => void fetchData(true))}
+            disabled={loading}
+          >
             {loading ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
@@ -215,16 +394,49 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
           </Button>
         </div>
 
-        {/* Pagination */}
+        {/* Pagination + Estimated / On-demand Exact Row Count (U-07 & U-11) */}
         <div className="flex items-center gap-2 text-muted">
-          <span>
-            {result?.totalRows != null ? `${result.totalRows.toLocaleString()} rows` : ""}
-          </span>
+          {usedKeyset && <Badge variant="dev">Keyset</Badge>}
+          {rowCount != null ? (
+            <span
+              className="font-mono text-[11px] text-foreground"
+              title={
+                rowCountEstimated
+                  ? `Estimated ~${rowCount.toLocaleString()} rows from database catalog`
+                  : `Exact count: ${rowCount.toLocaleString()} rows`
+              }
+            >
+              {formatRowCount(rowCount, rowCountEstimated)}
+            </span>
+          ) : (
+            <span className="text-[11px] text-muted">Count unknown</span>
+          )}
+          {(rowCountEstimated || rowCount == null) && (
+            <Button
+              variant="ghost"
+              size="xs"
+              disabled={countingExact}
+              onClick={() => void handleExactCount()}
+              title="Run bounded COUNT(*) (3s timeout)"
+            >
+              {countingExact ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Calculator className="h-3 w-3" />
+              )}
+              Count exact
+            </Button>
+          )}
           <select
+            aria-label="Rows per page"
             value={pageSize}
             onChange={(e) => {
-              setPageSize(Number(e.target.value));
-              setPageIndex(0);
+              const nextSize = Number(e.target.value);
+              guardUnsavedChanges("Changing page size", () => {
+                keysetCursorsRef.current.clear();
+                setPageSize(nextSize);
+                setPageIndex(0);
+              });
             }}
             className="h-6 rounded border border-border bg-background px-1.5 text-[11px] text-foreground"
           >
@@ -237,8 +449,13 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
           <Button
             variant="outline"
             size="xs"
+            aria-label="Previous page"
             disabled={pageIndex === 0 || loading}
-            onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
+            onClick={() =>
+              guardUnsavedChanges("Switching page", () =>
+                setPageIndex((p) => Math.max(0, p - 1)),
+              )
+            }
           >
             <ChevronLeft className="h-3.5 w-3.5" />
           </Button>
@@ -246,29 +463,35 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
           <Button
             variant="outline"
             size="xs"
+            aria-label="Next page"
             disabled={!result?.hasMore || loading}
-            onClick={() => setPageIndex((p) => p + 1)}
+            onClick={() =>
+              guardUnsavedChanges("Switching page", () => setPageIndex((p) => p + 1))
+            }
           >
             <ChevronRight className="h-3.5 w-3.5" />
           </Button>
         </div>
       </div>
 
-      {/* Excel-like Column Filter Bar */}
+      {/* Excel-like Column Filter Bar with inline validation (U-24) */}
       {result && result.columns.length > 0 && (
         <FilterBar
           columns={result.columns}
           filters={filters}
           onChange={setFilters}
           onApply={() => {
-            setPageIndex(0);
-            void fetchData();
+            guardUnsavedChanges("Applying filters", () => {
+              keysetCursorsRef.current.clear();
+              setPageIndex(0);
+              setAppliedFilters(filters);
+            });
           }}
         />
       )}
 
       {error && (
-        <div className="border-b border-danger/30 bg-danger/10 px-3 py-1.5 text-xs text-danger">
+        <div role="alert" className="border-b border-danger/30 bg-danger/10 px-3 py-1.5 text-xs text-danger">
           {error}
         </div>
       )}
@@ -293,7 +516,16 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
                 updateInsertedRowCell(tab.id, rowId, col, val)
               }
               onToggleDeleteRow={(pk) => toggleDeleteRow(tab.id, pk)}
+              onRevertRow={(pk) => revertRow(tab.id, pk)}
               onRemoveInsertedRow={(rowId) => removeInsertedRow(tab.id, rowId)}
+              onUndo={() => {
+                if (undoLast(tab.id)) {
+                  setStatusMessage("Undid last grid edit");
+                }
+              }}
+              onSave={() => {
+                if (totalPendingChanges > 0) void handleCommitChangeset();
+              }}
               onInspectCell={setInspected}
               onForeignKeyJump={handleForeignKeyJump}
             />
@@ -323,7 +555,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
         </PanelGroup>
       </div>
 
-      {/* Changeset Bar */}
+      {/* Changeset Bar (U-21) */}
       <ChangesetBar
         inserts={counts.inserts}
         updates={counts.updates}
@@ -336,13 +568,17 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
         onDiscard={() => discardTab(tab.id)}
       />
 
-      {/* Preview Changeset SQL Modal */}
+      {/* Preview Changeset SQL Modal (U-20: clearly labeled Save Changes) */}
       <SqlPreviewModal
         open={Boolean(previewModal)}
         onOpenChange={(open) => {
           if (!open) setPreviewModal(null);
         }}
-        title={`Changeset SQL Preview — ${tableName}`}
+        title={`Save Changes — ${tableName}`}
+        confirmLabel="Save Changes (Transaction)"
+        connectionName={connName}
+        connectionColor={accentColor}
+        environment={environment}
         sql={previewModal?.fullScript ?? ""}
         warnings={previewModal?.warnings ?? []}
         loading={committing}

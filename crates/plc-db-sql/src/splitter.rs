@@ -323,6 +323,9 @@ fn is_comment_only(s: &str) -> bool {
 }
 
 /// Finds the SQL statement enclosing the given byte offset (for "Run at Cursor").
+///
+/// Never silently falls back to another unrelated statement when the cursor sits
+/// in empty space outside any statement (U-04).
 pub fn statement_at_cursor(
     script: &str,
     cursor_offset: u32,
@@ -333,7 +336,7 @@ pub fn statement_at_cursor(
         return None;
     }
 
-    // Direct match where cursor is inside or immediately after the statement
+    // Direct match where cursor is inside or immediately after the statement / semicolon
     if let Some(span) = spans
         .iter()
         .find(|s| cursor_offset >= s.start_offset && cursor_offset <= s.end_offset + 1)
@@ -341,13 +344,17 @@ pub fn statement_at_cursor(
         return Some(span.clone());
     }
 
-    // Fallback: closest preceding statement, or first statement
-    spans
-        .iter()
-        .rev()
-        .find(|s| s.start_offset <= cursor_offset)
-        .or_else(|| spans.first())
-        .cloned()
+    // Allow cursor on trailing whitespace of the same line immediately after a statement
+    let bytes = script.as_bytes();
+    let offset = (cursor_offset as usize).min(bytes.len());
+    if let Some(span) = spans.iter().rev().find(|s| (s.end_offset as usize) <= offset) {
+        let gap = &script[span.end_offset as usize..offset];
+        if gap.chars().all(|c| c == ' ' || c == '\t' || c == ';') {
+            return Some(span.clone());
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]

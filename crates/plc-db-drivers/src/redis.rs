@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use plc_db_core::{
     ColumnMeta, ConnectionConfig, ConnectionTestResult, DatabaseEngine, DatabaseInfo, DbDriver,
-    DbError, DbResult, DbSession, DbValue, ExplainResult, QueryResult, RedisKeyDetail,
+    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, QueryResult, RedisKeyDetail,
     RedisKeyInfo, RedisKeyTreeNode, RedisKeyType, RedisValuePayload, SchemaCache, SchemaInfo,
     SslMode, TableDataRequest, TableKind, TableStructure, TableSummary,
 };
@@ -265,6 +265,7 @@ impl DbSession for RedisSession {
         &self,
         command_line: &str,
         cancel: CancellationToken,
+        _limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
         let start = Instant::now();
         let tokens = parse_redis_command_line(command_line);
@@ -299,9 +300,11 @@ impl DbSession for RedisSession {
             rows: vec![vec![DbValue::Text(formatted)]],
             rows_affected: None,
             total_rows: Some(1),
+            total_rows_estimated: false,
             elapsed_ms: start.elapsed().as_millis() as u64,
             has_more: false,
             message: None,
+            result_id: None,
         }])
     }
 
@@ -314,7 +317,8 @@ impl DbSession for RedisSession {
             return Err(DbError::ReadOnly);
         }
         for stmt in statements {
-            self.execute_statement(stmt, cancel.clone()).await?;
+            self.execute_statement(stmt, cancel.clone(), FetchLimits::default())
+                .await?;
         }
         Ok(statements.len() as u64)
     }
@@ -326,9 +330,13 @@ impl DbSession for RedisSession {
         _order_by_clause: Option<&str>,
         cancel: CancellationToken,
     ) -> DbResult<QueryResult> {
-        self.execute_statement(&format!("GET \"{}\"", request.table), cancel)
-            .await
-            .map(|mut v| v.pop().unwrap())
+        self.execute_statement(
+            &format!("GET \"{}\"", request.table),
+            cancel,
+            FetchLimits::default(),
+        )
+        .await
+        .map(|mut v| v.pop().unwrap())
     }
 
     async fn explain(&self, _sql: &str, _cancel: CancellationToken) -> DbResult<ExplainResult> {

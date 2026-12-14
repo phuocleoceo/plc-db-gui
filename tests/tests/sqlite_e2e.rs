@@ -1,6 +1,6 @@
 use plc_db_core::{
-    ColumnFilter, ColumnSort, DatabaseEngine, DbDriver, DbValue, RowDelete, RowInsert, RowUpdate,
-    SortDirection, TableChangeSet, TableDataRequest,
+    ColumnFilter, ColumnSort, CountMode, DatabaseEngine, DbDriver, DbValue, FetchLimits, RowDelete,
+    RowInsert, RowUpdate, SortDirection, TableChangeSet, TableDataRequest,
 };
 use plc_db_drivers::sqlite::SqliteDriver;
 use plc_db_io::{
@@ -65,6 +65,8 @@ async fn sqlite_ddl_dml_unicode_bigint_binary_and_changeset() {
                 }],
                 filters,
                 include_total_count: true,
+                count_mode: CountMode::Exact,
+                keyset_cursor: None,
             },
             where_sql.as_deref(),
             None,
@@ -116,7 +118,11 @@ async fn sqlite_ddl_dml_unicode_bigint_binary_and_changeset() {
         .expect("commit changeset");
 
     let verify = session
-        .execute_statement("SELECT id, name FROM users ORDER BY id", cancel)
+        .execute_statement(
+            "SELECT id, name FROM users ORDER BY id",
+            cancel,
+            FetchLimits::default(),
+        )
         .await
         .expect("verify");
     assert_eq!(verify[0].rows.len(), 2);
@@ -196,6 +202,7 @@ async fn streaming_export_import_and_sql_file_runner() {
         .execute_statement(
             "CREATE TABLE items_copy (id INTEGER, label TEXT, price REAL)",
             CancellationToken::new(),
+            FetchLimits::default(),
         )
         .await
         .unwrap();
@@ -224,6 +231,7 @@ async fn streaming_export_import_and_sql_file_runner() {
                 .collect(),
             batch_size: 2,
             truncate_before_import: false,
+            use_transaction: true,
         },
         CancellationToken::new(),
         |_| {},

@@ -61,7 +61,22 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       const next = [...state.connections];
       if (idx >= 0) next[idx] = saved;
       else next.push(saved);
-      return { connections: next };
+
+      // U-28: Live-sync environment, color, readOnly, and name into any open session
+      const nextSessions = { ...state.activeSessions };
+      for (const [sid, sess] of Object.entries(nextSessions)) {
+        if (sess.connectionId === saved.id) {
+          nextSessions[sid] = {
+            ...sess,
+            connectionName: saved.name,
+            environment: saved.environment,
+            color: saved.color,
+            readOnly: saved.readOnly,
+          };
+        }
+      }
+
+      return { connections: next, activeSessions: nextSessions };
     });
     return saved;
   },
