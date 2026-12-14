@@ -1,0 +1,518 @@
+use directories::ProjectDirs;
+use plc_db_core::{
+    ConnectionConfig, ConnectionFolder, DbError, DbResult, QueryHistoryEntry, SavedScript,
+};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Auto-saved unsaved SQL tab draft persisted across app restarts.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTabDraft {
+    pub tab_id: String,
+    pub connection_id: Option<String>,
+    pub title: String,
+    pub sql: String,
+    pub updated_at: String,
+}
+
+/// Local SQLite store for connection metadata, folders, query history,
+/// saved scripts, and auto-saved workspace drafts.
+pub struct LocalStore {
+    conn: Mutex<Connection>,
+    data_dir: PathBuf,
+}
+
+impl LocalStore {
+    /// Opens the local store in the OS-standard application data directory.
+    pub fn open_default() -> DbResult<Self> {
+        let dirs = ProjectDirs::from("dev", "plcdbgui", "plc-db-gui")
+            .ok_or_else(|| DbError::Storage("Could not determine OS config directory".into()))?;
+        let data_dir = dirs.data_local_dir().to_path_buf();
+        Self::open_in_dir(data_dir)
+    }
+
+    pub fn open_in_dir(data_dir: PathBuf) -> DbResult<Self> {
+        fs::create_dir_all(&data_dir)?;
+        let db_path = data_dir.join("plc_db_gui_store.sqlite");
+        let conn = Connection::open(&db_path)
+            .map_err(|e| DbError::Storage(format!("Failed to open local store: {e}")))?;
+
+        let store = Self {
+            conn: Mutex::new(conn),
+            data_dir,
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn fallback_vault_path(&self) -> PathBuf {
+        self.data_dir.join("credentials.vault.json")
+    }
+
+    fn migrate(&self) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS connection_folders (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                parent_id TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS connections (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                folder_id TEXT,
+                engine TEXT NOT NULL,
+                config_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS query_history (
+                id TEXT PRIMARY KEY,
+                connection_id TEXT NOT NULL,
+                connection_name TEXT NOT NULL,
+                database_name TEXT,
+                sql TEXT NOT NULL,
+                executed_at TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                rows_affected INTEGER,
+                success INTEGER NOT NULL,
+                error_message TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_executed_at ON query_history (executed_at DESC);
+
+            CREATE TABLE IF NOT EXISTS saved_scripts (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                folder TEXT,
+                connection_id TEXT,
+                sql TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS workspace_drafts (
+                tab_id TEXT PRIMARY KEY,
+                connection_id TEXT,
+                title TEXT NOT NULL,
+                sql TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            "#,
+        )
+        .map_err(|e| DbError::Storage(format!("Local store migration failed: {e}")))?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Connection Folders
+    // -----------------------------------------------------------------------
+
+    pub fn list_folders(&self) -> DbResult<Vec<ConnectionFolder>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, parent_id, sort_order FROM connection_folders ORDER BY sort_order ASC, name ASC",
+            )
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ConnectionFolder {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    parent_id: row.get(2)?,
+                    sort_order: row.get(3)?,
+                })
+            })
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| DbError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_folder(&self, folder: &ConnectionFolder) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute(
+            r#"
+            INSERT INTO connection_folders (id, name, parent_id, sort_order)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                parent_id = excluded.parent_id,
+                sort_order = excluded.sort_order
+            "#,
+            params![folder.id, folder.name, folder.parent_id, folder.sort_order],
+        )
+        .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_folder(&self, id: &str) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute(
+            "UPDATE connections SET folder_id = NULL WHERE folder_id = ?1",
+            params![id],
+        )
+        .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM connection_folders WHERE id = ?1", params![id])
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Connections (always stored sanitized — secrets live in HybridVault)
+    // -----------------------------------------------------------------------
+
+    pub fn list_connections(&self) -> DbResult<Vec<ConnectionConfig>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT config_json FROM connections ORDER BY name ASC")
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for json in rows {
+            let raw = json.map_err(|e| DbError::Storage(e.to_string()))?;
+            let cfg: ConnectionConfig = serde_json::from_str(&raw)?;
+            out.push(cfg);
+        }
+        Ok(out)
+    }
+
+    pub fn get_connection(&self, id: &str) -> DbResult<Option<ConnectionConfig>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT config_json FROM connections WHERE id = ?1")
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![id])
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        if let Some(row) = rows.next().map_err(|e| DbError::Storage(e.to_string()))? {
+            let raw: String = row.get(0).map_err(|e| DbError::Storage(e.to_string()))?;
+            Ok(Some(serde_json::from_str(&raw)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn upsert_connection(&self, config: &ConnectionConfig) -> DbResult<()> {
+        let sanitized = config.sanitized();
+        let json = serde_json::to_string(&sanitized)?;
+        let engine_str = serde_json::to_string(&sanitized.engine)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute(
+            r#"
+            INSERT INTO connections (id, name, folder_id, engine, config_json, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                folder_id = excluded.folder_id,
+                engine = excluded.engine,
+                config_json = excluded.config_json,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                sanitized.id,
+                sanitized.name,
+                sanitized.folder_id,
+                engine_str,
+                json,
+                sanitized.created_at,
+                sanitized.updated_at,
+            ],
+        )
+        .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_connection(&self, id: &str) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM connections WHERE id = ?1", params![id])
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Query History
+    // -----------------------------------------------------------------------
+
+    pub fn record_history(&self, entry: &QueryHistoryEntry) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute(
+            r#"
+            INSERT INTO query_history
+                (id, connection_id, connection_name, database_name, sql, executed_at, duration_ms, rows_affected, success, error_message)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "#,
+            params![
+                entry.id,
+                entry.connection_id,
+                entry.connection_name,
+                entry.database,
+                entry.sql,
+                entry.executed_at,
+                entry.duration_ms as i64,
+                entry.rows_affected.map(|v| v as i64),
+                if entry.success { 1 } else { 0 },
+                entry.error_message,
+            ],
+        )
+        .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_history(
+        &self,
+        search: Option<&str>,
+        connection_id: Option<&str>,
+        limit: u32,
+    ) -> DbResult<Vec<QueryHistoryEntry>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let pattern = search.map(|s| format!("%{s}%"));
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT id, connection_id, connection_name, database_name, sql, executed_at,
+                       duration_ms, rows_affected, success, error_message
+                FROM query_history
+                WHERE (?1 IS NULL OR sql LIKE ?1)
+                  AND (?2 IS NULL OR connection_id = ?2)
+                ORDER BY executed_at DESC
+                LIMIT ?3
+                "#,
+            )
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+
+        let rows = stmt
+            .query_map(params![pattern, connection_id, limit as i64], |row| {
+                Ok(QueryHistoryEntry {
+                    id: row.get(0)?,
+                    connection_id: row.get(1)?,
+                    connection_name: row.get(2)?,
+                    database: row.get(3)?,
+                    sql: row.get(4)?,
+                    executed_at: row.get(5)?,
+                    duration_ms: row.get::<_, i64>(6)? as u64,
+                    rows_affected: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+                    success: row.get::<_, i64>(8)? != 0,
+                    error_message: row.get(9)?,
+                })
+            })
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| DbError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_history(&self) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM query_history", [])
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Saved Scripts
+    // -----------------------------------------------------------------------
+
+    pub fn list_saved_scripts(&self) -> DbResult<Vec<SavedScript>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, folder, connection_id, sql, created_at, updated_at FROM saved_scripts ORDER BY updated_at DESC",
+            )
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(SavedScript {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    folder: row.get(2)?,
+                    connection_id: row.get(3)?,
+                    sql: row.get(4)?,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            })
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| DbError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_saved_script(&self, script: &SavedScript) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute(
+            r#"
+            INSERT INTO saved_scripts (id, name, folder, connection_id, sql, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                folder = excluded.folder,
+                connection_id = excluded.connection_id,
+                sql = excluded.sql,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                script.id,
+                script.name,
+                script.folder,
+                script.connection_id,
+                script.sql,
+                script.created_at,
+                script.updated_at,
+            ],
+        )
+        .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_saved_script(&self, id: &str) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM saved_scripts WHERE id = ?1", params![id])
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Auto-Saved Workspace Drafts
+    // -----------------------------------------------------------------------
+
+    pub fn list_drafts(&self) -> DbResult<Vec<WorkspaceTabDraft>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT tab_id, connection_id, title, sql, updated_at FROM workspace_drafts ORDER BY updated_at DESC",
+            )
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(WorkspaceTabDraft {
+                    tab_id: row.get(0)?,
+                    connection_id: row.get(1)?,
+                    title: row.get(2)?,
+                    sql: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            })
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| DbError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_draft(&self, draft: &WorkspaceTabDraft) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute(
+            r#"
+            INSERT INTO workspace_drafts (tab_id, connection_id, title, sql, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(tab_id) DO UPDATE SET
+                connection_id = excluded.connection_id,
+                title = excluded.title,
+                sql = excluded.sql,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                draft.tab_id,
+                draft.connection_id,
+                draft.title,
+                draft.sql,
+                draft.updated_at,
+            ],
+        )
+        .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_draft(&self, tab_id: &str) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM workspace_drafts WHERE tab_id = ?1", params![tab_id])
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+}

@@ -1,0 +1,109 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/plc-db-core",
+    "crates/plc-db-sql",
+    "crates/plc-db-ssh",
+    "crates/plc-db-storage",
+    "crates/plc-db-drivers",
+    "crates/plc-db-io",
+    "src-tauri",
+    "tests",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["plc-db-gui contributors"]
+repository = "https://github.com/plc-db-gui/plc-db-gui"
+
+[workspace.dependencies]
+# Internal crates
+plc-db-core = { path = "crates/plc-db-core" }
+plc-db-sql = { path = "crates/plc-db-sql" }
+plc-db-ssh = { path = "crates/plc-db-ssh" }
+plc-db-storage = { path = "crates/plc-db-storage" }
+plc-db-drivers = { path = "crates/plc-db-drivers" }
+plc-db-io = { path = "crates/plc-db-io" }
+
+# Async runtime & utilities
+tokio = { version = "1.42", features = ["full"] }
+tokio-util = { version = "0.7", features = ["compat", "rt"] }
+futures = "0.3"
+async-trait = "0.1"
+
+# Serialization & Type safety
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+specta = { version = "2.0.0-rc.20", features = ["derive", "chrono", "uuid", "serde_json"] }
+specta-typescript = "0.0.7"
+tauri-specta = { version = "2.0.0-rc.20", features = ["derive", "typescript"] }
+
+# Error & Logging
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tracing-appender = "0.2"
+
+# Common types
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+base64 = "0.22"
+hex = "0.4"
+url = "2.5"
+rust_decimal = { version = "1.36", features = ["serde-with-str"] }
+
+# SQL parsing, formatting & Excel-like filters
+sqlparser = "0.53"
+sqlformat = "0.3"
+winnow = "0.6"
+
+# Database drivers
+rusqlite = { version = "0.32", features = ["bundled", "chrono", "serde_json", "uuid", "blob"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tokio-postgres-rustls = "0.13"
+postgres-types = { version = "0.2", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+mysql_async = { version = "0.34", default-features = false, features = ["default-rustls", "chrono", "time"] }
+tiberius = { version = "0.12", default-features = false, features = ["rustls", "chrono", "numeric", "tds73", "tokio-runtime"] }
+redis = { version = "0.27", features = ["tokio-comp", "tokio-rustls-comp", "connection-manager"] }
+mongodb = { version = "3.1", default-features = false, features = ["rustls-tls", "compat-3-0-0"] }
+bson = { version = "2.13", features = ["chrono-0_4", "uuid-1"] }
+duckdb = { version = "1.1", features = ["bundled"] }
+
+# TLS & SSH (100% pure Rust)
+rustls = { version = "0.23", features = ["ring"] }
+rustls-native-certs = "0.8"
+russh = "0.47"
+russh-keys = "0.47"
+
+# Local storage & security
+directories = "5.0"
+keyring = "3.6"
+aes-gcm = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+
+# Import / Export
+csv = "1.3"
+rust_xlsxwriter = "0.80"
+calamine = "0.26"
+
+# Tauri v2
+tauri = { version = "2.1", features = [] }
+tauri-build = { version = "2.0", features = [] }
+tauri-plugin-dialog = "2.0"
+tauri-plugin-window-state = "2.0"
+tauri-plugin-clipboard-manager = "2.0"
+
+# Testing
+testcontainers = "0.23"
+testcontainers-modules = { version = "0.11", features = ["postgres", "mysql", "mssql_server", "redis", "mongo"] }
+tempfile = "3.14"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true

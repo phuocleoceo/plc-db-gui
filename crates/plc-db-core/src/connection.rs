@@ -1,0 +1,343 @@
+use crate::error::{DbError, DbResult};
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use url::Url;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum DatabaseEngine {
+    Postgres,
+    MySql,
+    Sqlite,
+    Mssql,
+    Redis,
+    MongoDb,
+    DuckDb,
+    ClickHouse,
+}
+
+impl DatabaseEngine {
+    pub fn default_port(self) -> Option<u16> {
+        match self {
+            Self::Postgres => Some(5432),
+            Self::MySql => Some(3306),
+            Self::Sqlite | Self::DuckDb => None,
+            Self::Mssql => Some(1433),
+            Self::Redis => Some(6379),
+            Self::MongoDb => Some(27017),
+            Self::ClickHouse => Some(8123),
+        }
+    }
+
+    pub fn is_sql(self) -> bool {
+        matches!(
+            self,
+            Self::Postgres
+                | Self::MySql
+                | Self::Sqlite
+                | Self::Mssql
+                | Self::DuckDb
+                | Self::ClickHouse
+        )
+    }
+
+    pub fn is_file_based(self) -> bool {
+        matches!(self, Self::Sqlite | Self::DuckDb)
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Postgres => "PostgreSQL",
+            Self::MySql => "MySQL / MariaDB",
+            Self::Sqlite => "SQLite",
+            Self::Mssql => "SQL Server (MSSQL)",
+            Self::Redis => "Redis",
+            Self::MongoDb => "MongoDB",
+            Self::DuckDb => "DuckDB",
+            Self::ClickHouse => "ClickHouse",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum EnvironmentTag {
+    #[default]
+    Dev,
+    Staging,
+    Prod,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SslMode {
+    #[default]
+    Disable,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SslConfig {
+    pub mode: SslMode,
+    pub ca_cert_path: Option<String>,
+    pub client_cert_path: Option<String>,
+    pub client_key_path: Option<String>,
+    pub accept_invalid_certs: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SshAuthMethod {
+    #[default]
+    Password,
+    PrivateKey,
+    Agent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SshTunnelConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_method: SshAuthMethod,
+    pub private_key_path: Option<String>,
+    /// Secret stored in OS Keychain; not persisted in local SQLite DB.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Secret stored in OS Keychain; not persisted in local SQLite DB.
+    #[serde(default)]
+    pub passphrase: Option<String>,
+}
+
+impl Default for SshTunnelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: 22,
+            username: String::new(),
+            auth_method: SshAuthMethod::Password,
+            private_key_path: None,
+            password: None,
+            passphrase: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionFolder {
+    pub id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+    pub sort_order: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionConfig {
+    pub id: String,
+    pub name: String,
+    pub folder_id: Option<String>,
+    pub engine: DatabaseEngine,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    /// Populated transiently when connecting or saving; never persisted plaintext in SQLite.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Indicates whether a password is stored in the OS Keychain / vault.
+    #[serde(default)]
+    pub has_password: bool,
+    pub database: Option<String>,
+    /// Used for SQLite / DuckDB file path (or `:memory:`).
+    pub file_path: Option<String>,
+    /// Optional raw connection URI override (e.g. MongoDB SRV string).
+    pub connection_uri: Option<String>,
+    #[serde(default)]
+    pub ssl: SslConfig,
+    #[serde(default)]
+    pub ssh_tunnel: Option<SshTunnelConfig>,
+    #[serde(default)]
+    pub environment: EnvironmentTag,
+    /// Optional hex color accent (e.g. `#ef4444` for Prod).
+    pub color: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    /// Redis logical DB index (0..15).
+    pub redis_db: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl ConnectionConfig {
+    /// Returns a sanitized clone with all plaintext secrets stripped for UI / disk storage.
+    pub fn sanitized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.has_password = copy.has_password || copy.password.as_ref().is_some_and(|p| !p.is_empty());
+        copy.password = None;
+        if let Some(ssh) = copy.ssh_tunnel.as_mut() {
+            ssh.password = None;
+            ssh.passphrase = None;
+        }
+        copy
+    }
+
+    pub fn effective_host(&self) -> &str {
+        self.host.as_deref().unwrap_or("127.0.0.1")
+    }
+
+    pub fn effective_port(&self) -> u16 {
+        self.port
+            .or_else(|| self.engine.default_port())
+            .unwrap_or(0)
+    }
+}
+
+/// Result returned when testing a connection.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTestResult {
+    pub success: bool,
+    pub server_version: Option<String>,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+/// Parsed connection details from a URI string (`postgres://`, `mysql://`, etc.).
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedConnectionUri {
+    pub engine: DatabaseEngine,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub database: Option<String>,
+    pub file_path: Option<String>,
+    pub ssl_mode: SslMode,
+    pub redis_db: Option<i64>,
+}
+
+/// Parses standard database connection strings into structured connection fields.
+pub fn parse_connection_uri(raw: &str) -> DbResult<ParsedConnectionUri> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::InvalidConfig("Connection URI is empty".into()));
+    }
+
+    // Handle sqlite:///path/to/file.db or sqlite::memory:
+    if let Some(rest) = trimmed
+        .strip_prefix("sqlite://")
+        .or_else(|| trimmed.strip_prefix("sqlite:"))
+    {
+        return Ok(ParsedConnectionUri {
+            engine: DatabaseEngine::Sqlite,
+            host: None,
+            port: None,
+            username: None,
+            password: None,
+            database: None,
+            file_path: Some(rest.to_string()),
+            ssl_mode: SslMode::Disable,
+            redis_db: None,
+        });
+    }
+
+    if let Some(rest) = trimmed
+        .strip_prefix("duckdb://")
+        .or_else(|| trimmed.strip_prefix("duckdb:"))
+    {
+        return Ok(ParsedConnectionUri {
+            engine: DatabaseEngine::DuckDb,
+            host: None,
+            port: None,
+            username: None,
+            password: None,
+            database: None,
+            file_path: Some(rest.to_string()),
+            ssl_mode: SslMode::Disable,
+            redis_db: None,
+        });
+    }
+
+    let url = Url::parse(trimmed)
+        .map_err(|e| DbError::InvalidConfig(format!("Invalid connection URI: {e}")))?;
+
+    let engine = match url.scheme().to_lowercase().as_str() {
+        "postgres" | "postgresql" => DatabaseEngine::Postgres,
+        "mysql" | "mariadb" => DatabaseEngine::MySql,
+        "mssql" | "sqlserver" => DatabaseEngine::Mssql,
+        "redis" | "rediss" => DatabaseEngine::Redis,
+        "mongodb" | "mongodb+srv" => DatabaseEngine::MongoDb,
+        "clickhouse" => DatabaseEngine::ClickHouse,
+        other => {
+            return Err(DbError::InvalidConfig(format!(
+                "Unsupported URI scheme: {other}"
+            )))
+        }
+    };
+
+    let host = url.host_str().map(ToString::to_string);
+    let port = url.port().or_else(|| engine.default_port());
+    let username = if url.username().is_empty() {
+        None
+    } else {
+        Some(url.username().to_string())
+    };
+    let password = url.password().map(ToString::to_string);
+    let path_db = url.path().trim_start_matches('/');
+    let database = if path_db.is_empty() {
+        None
+    } else {
+        Some(path_db.to_string())
+    };
+
+    let redis_db = if engine == DatabaseEngine::Redis {
+        database.as_deref().and_then(|s| s.parse::<i64>().ok())
+    } else {
+        None
+    };
+
+    let mut ssl_mode = if url.scheme().eq_ignore_ascii_case("rediss")
+        || url.scheme().eq_ignore_ascii_case("mongodb+srv")
+    {
+        SslMode::Require
+    } else {
+        SslMode::Disable
+    };
+
+    for (k, v) in url.query_pairs() {
+        if k.eq_ignore_ascii_case("sslmode") || k.eq_ignore_ascii_case("ssl-mode") {
+            ssl_mode = match v.to_lowercase().as_str() {
+                "prefer" => SslMode::Prefer,
+                "require" | "required" => SslMode::Require,
+                "verify-ca" => SslMode::VerifyCa,
+                "verify-full" | "verify_identity" => SslMode::VerifyFull,
+                _ => SslMode::Disable,
+            };
+        } else if (k.eq_ignore_ascii_case("ssl") || k.eq_ignore_ascii_case("tls"))
+            && (v == "true" || v == "1")
+        {
+            ssl_mode = SslMode::Require;
+        }
+    }
+
+    Ok(ParsedConnectionUri {
+        engine,
+        host,
+        port,
+        username,
+        password,
+        database,
+        file_path: None,
+        ssl_mode,
+        redis_db,
+    })
+}

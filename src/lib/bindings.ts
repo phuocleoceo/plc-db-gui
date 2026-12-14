@@ -1,0 +1,727 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+
+// ============================================================================
+// Strongly-typed IPC models mirroring Rust `plc-db-core` / `plc-db-io` /
+// `plc-db-storage` structs (compatible with `tauri-specta` auto-generation).
+// ============================================================================
+
+export type DatabaseEngine =
+  | "postgres"
+  | "mySql"
+  | "sqlite"
+  | "mssql"
+  | "redis"
+  | "mongoDb"
+  | "duckDb"
+  | "clickHouse";
+
+export type EnvironmentTag = "dev" | "staging" | "prod";
+export type SslMode = "disable" | "prefer" | "require" | "verifyCa" | "verifyFull";
+export type SshAuthMethod = "password" | "privateKey" | "agent";
+export type TableKind = "table" | "view" | "materializedView" | "systemTable" | "collection";
+export type SortDirection = "asc" | "desc";
+export type QueryExecutionMode = "all" | "atCursor" | "selection";
+export type TruncatedKind = "text" | "json" | "bytes";
+export type ExportFormat = "csv" | "json" | "ndjson" | "sqlInsert" | "xlsx";
+export type ImportFormat = "csv" | "json" | "ndjson" | "xlsx";
+export type IoJobStatus = "running" | "completed" | "cancelled" | "failed";
+export type RedisKeyType = "string" | "hash" | "list" | "set" | "zSet" | "stream" | "unknown";
+
+export interface ErrorPayload {
+  code: string;
+  message: string;
+  line?: number | null;
+  col?: number | null;
+  detail?: string | null;
+}
+
+export type DbValue =
+  | { type: "null" }
+  | { type: "bool"; value: boolean }
+  | { type: "int64"; value: string }
+  | { type: "float64"; value: number }
+  | { type: "decimal"; value: string }
+  | { type: "text"; value: string }
+  | { type: "bytes"; value: { base64: string; byte_len: number } }
+  | { type: "date"; value: string }
+  | { type: "time"; value: string }
+  | { type: "timestamp"; value: string }
+  | { type: "json"; value: string }
+  | { type: "uuid"; value: string }
+  | { type: "array"; value: DbValue[] }
+  | {
+      type: "truncated";
+      value: { kind: TruncatedKind; preview: string; total_bytes: number };
+    };
+
+export interface CellInspectorPayload {
+  columnName: string;
+  value: DbValue;
+  byteLen: number;
+  hexDump?: string | null;
+  prettyJson?: string | null;
+}
+
+export interface SslConfig {
+  mode: SslMode;
+  caCertPath?: string | null;
+  clientCertPath?: string | null;
+  clientKeyPath?: string | null;
+  acceptInvalidCerts: boolean;
+}
+
+export interface SshTunnelConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: SshAuthMethod;
+  privateKeyPath?: string | null;
+  password?: string | null;
+  passphrase?: string | null;
+}
+
+export interface ConnectionFolder {
+  id: string;
+  name: string;
+  parentId?: string | null;
+  sortOrder: number;
+}
+
+export interface ConnectionConfig {
+  id: string;
+  name: string;
+  folderId?: string | null;
+  engine: DatabaseEngine;
+  host?: string | null;
+  port?: number | null;
+  username?: string | null;
+  password?: string | null;
+  hasPassword: boolean;
+  database?: string | null;
+  filePath?: string | null;
+  connectionUri?: string | null;
+  ssl: SslConfig;
+  sshTunnel?: SshTunnelConfig | null;
+  environment: EnvironmentTag;
+  color?: string | null;
+  readOnly: boolean;
+  redisDb?: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ParsedConnectionUri {
+  engine: DatabaseEngine;
+  host?: string | null;
+  port?: number | null;
+  username?: string | null;
+  password?: string | null;
+  database?: string | null;
+  filePath?: string | null;
+  sslMode: SslMode;
+  redisDb?: number | null;
+}
+
+export interface ConnectionTestResult {
+  success: boolean;
+  serverVersion?: string | null;
+  latencyMs: number;
+  message: string;
+}
+
+export interface ActiveSessionInfo {
+  sessionId: string;
+  connectionId: string;
+  connectionName: string;
+  engine: DatabaseEngine;
+  readOnly: boolean;
+  serverVersion?: string | null;
+  sshTunnelActive: boolean;
+}
+
+export interface DatabaseInfo {
+  name: string;
+  sizeBytes?: number | null;
+  isDefault: boolean;
+}
+
+export interface SchemaInfo {
+  name: string;
+  database?: string | null;
+}
+
+export interface TableSummary {
+  schema?: string | null;
+  name: string;
+  kind: TableKind;
+  rowCountEstimate?: number | null;
+  comment?: string | null;
+}
+
+export interface ColumnDef {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  defaultValue?: string | null;
+  isPrimaryKey: boolean;
+  isAutoIncrement: boolean;
+  comment?: string | null;
+  ordinalPosition: number;
+}
+
+export interface PrimaryKeyDef {
+  name?: string | null;
+  columns: string[];
+}
+
+export interface ForeignKeyDef {
+  name: string;
+  columns: string[];
+  refSchema?: string | null;
+  refTable: string;
+  refColumns: string[];
+  onUpdate?: string | null;
+  onDelete?: string | null;
+}
+
+export interface IndexDef {
+  name: string;
+  columns: string[];
+  isUnique: boolean;
+  isPrimary: boolean;
+  indexType?: string | null;
+}
+
+export interface UniqueConstraintDef {
+  name: string;
+  columns: string[];
+}
+
+export interface TriggerDef {
+  name: string;
+  tableName: string;
+  timing: string;
+  event: string;
+  definition?: string | null;
+}
+
+export interface RoutineDef {
+  schema?: string | null;
+  name: string;
+  kind: string;
+  returnType?: string | null;
+}
+
+export interface TableStructure {
+  schema?: string | null;
+  name: string;
+  kind: TableKind;
+  columns: ColumnDef[];
+  primaryKey?: PrimaryKeyDef | null;
+  foreignKeys: ForeignKeyDef[];
+  indexes: IndexDef[];
+  uniqueConstraints: UniqueConstraintDef[];
+  triggers: TriggerDef[];
+  comment?: string | null;
+}
+
+export interface CachedColumnMeta {
+  name: string;
+  dataType: string;
+  isPrimaryKey: boolean;
+}
+
+export interface CachedTableMeta {
+  schema?: string | null;
+  name: string;
+  kind: TableKind;
+  columns: CachedColumnMeta[];
+}
+
+export interface SchemaCache {
+  database?: string | null;
+  schemas: string[];
+  tables: CachedTableMeta[];
+}
+
+export interface CreateTableSpec {
+  schema?: string | null;
+  name: string;
+  columns: ColumnDef[];
+  foreignKeys: ForeignKeyDef[];
+  indexes: IndexDef[];
+}
+
+export type TableAlterOp =
+  | { op: "renameTable"; new_name: string }
+  | { op: "addColumn"; column: ColumnDef }
+  | { op: "dropColumn"; name: string }
+  | { op: "renameColumn"; old_name: string; new_name: string }
+  | { op: "alterColumn"; column: ColumnDef }
+  | { op: "addIndex"; index: IndexDef }
+  | { op: "dropIndex"; name: string }
+  | { op: "addForeignKey"; fk: ForeignKeyDef }
+  | { op: "dropForeignKey"; name: string };
+
+export interface TableAlterSpec {
+  schema?: string | null;
+  table: string;
+  operations: TableAlterOp[];
+}
+
+export interface ColumnMeta {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  isPrimaryKey: boolean;
+  fkRefTable?: string | null;
+  fkRefColumn?: string | null;
+}
+
+export interface QueryResult {
+  columns: ColumnMeta[];
+  rows: DbValue[][];
+  rowsAffected?: number | null;
+  totalRows?: number | null;
+  elapsedMs: number;
+  hasMore: boolean;
+  message?: string | null;
+}
+
+export interface ColumnSort {
+  column: string;
+  direction: SortDirection;
+}
+
+export interface ColumnFilter {
+  column: string;
+  expression: string;
+}
+
+export interface TableDataRequest {
+  schema?: string | null;
+  table: string;
+  limit: number;
+  offset: number;
+  sorts: ColumnSort[];
+  filters: ColumnFilter[];
+  includeTotalCount: boolean;
+}
+
+export interface ExecuteScriptRequest {
+  sessionId: string;
+  executionId: string;
+  sql: string;
+  mode: QueryExecutionMode;
+  cursorOffset?: number | null;
+  maxRowsPerResult?: number | null;
+  confirmDangerous: boolean;
+}
+
+export type QueryExecutionEvent =
+  | {
+      event: "statementStarted";
+      data: { statement_index: number; sql_preview: string; start_line: number };
+    }
+  | {
+      event: "resultSetReady";
+      data: { statement_index: number; result_set_index: number; result: QueryResult };
+    }
+  | {
+      event: "message";
+      data: {
+        statement_index: number;
+        text: string;
+        elapsed_ms: number;
+        rows_affected?: number | null;
+      };
+    }
+  | {
+      event: "statementError";
+      data: {
+        statement_index: number;
+        message: string;
+        line?: number | null;
+        col?: number | null;
+      };
+    }
+  | {
+      event: "finished";
+      data: { total_elapsed_ms: number; statements_executed: number; cancelled: boolean };
+    };
+
+export interface ExplainResult {
+  format: string;
+  plan: string;
+  elapsedMs: number;
+}
+
+export interface DangerWarning {
+  kind: string;
+  statementPreview: string;
+  line: number;
+  reason: string;
+}
+
+export interface DangerCheckResult {
+  isDangerous: boolean;
+  warnings: DangerWarning[];
+}
+
+export interface RowInsert {
+  clientRowId: string;
+  values: Record<string, DbValue>;
+}
+
+export interface RowUpdate {
+  primaryKey: Record<string, DbValue>;
+  changes: Record<string, DbValue>;
+}
+
+export interface RowDelete {
+  primaryKey: Record<string, DbValue>;
+}
+
+export interface TableChangeSet {
+  schema?: string | null;
+  table: string;
+  primaryKeyColumns: string[];
+  inserts: RowInsert[];
+  updates: RowUpdate[];
+  deletes: RowDelete[];
+}
+
+export interface ChangesetPreview {
+  statements: string[];
+  fullScript: string;
+  warnings: string[];
+}
+
+export interface ChangesetCommitResult {
+  statementsExecuted: number;
+  totalRowsAffected: number;
+  elapsedMs: number;
+}
+
+export interface IoProgressEvent {
+  jobId: string;
+  rowsProcessed: number;
+  bytesProcessed: number;
+  totalBytes?: number | null;
+  elapsedMs: number;
+  status: IoJobStatus;
+  message?: string | null;
+  error?: string | null;
+}
+
+export interface ExportRequest {
+  jobId: string;
+  sessionId: string;
+  format: ExportFormat;
+  outputPath: string;
+  schema?: string | null;
+  table?: string | null;
+  customSql?: string | null;
+  batchSize: number;
+  includeHeaders: boolean;
+}
+
+export interface ImportColumnMapping {
+  sourceColumn: string;
+  targetColumn: string;
+  skip: boolean;
+}
+
+export interface ImportPreview {
+  sourceColumns: string[];
+  sampleRows: string[][];
+  totalFileBytes: number;
+}
+
+export interface ImportRequest {
+  jobId: string;
+  sessionId: string;
+  filePath: string;
+  format: ImportFormat;
+  schema?: string | null;
+  targetTable: string;
+  mappings: ImportColumnMapping[];
+  batchSize: number;
+  truncateBeforeImport: boolean;
+}
+
+export interface SqlFileRunRequest {
+  jobId: string;
+  sessionId: string;
+  filePath: string;
+  stopOnError: boolean;
+}
+
+export interface QueryHistoryEntry {
+  id: string;
+  connectionId: string;
+  connectionName: string;
+  database?: string | null;
+  sql: string;
+  executedAt: string;
+  durationMs: number;
+  rowsAffected?: number | null;
+  success: boolean;
+  errorMessage?: string | null;
+}
+
+export interface SavedScript {
+  id: string;
+  name: string;
+  folder?: string | null;
+  connectionId?: string | null;
+  sql: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkspaceTabDraft {
+  tabId: string;
+  connectionId?: string | null;
+  title: string;
+  sql: string;
+  updatedAt: string;
+}
+
+export interface RedisKeyInfo {
+  key: string;
+  keyType: RedisKeyType;
+  ttl: number;
+  size?: number | null;
+}
+
+export interface RedisKeyTreeNode {
+  segment: string;
+  fullPath: string;
+  isLeaf: boolean;
+  keyCount: number;
+  children: RedisKeyTreeNode[];
+}
+
+export type RedisValuePayload =
+  | { kind: "string"; data: string }
+  | { kind: "hash"; data: [string, string][] }
+  | { kind: "list"; data: string[] }
+  | { kind: "set"; data: string[] }
+  | { kind: "zSet"; data: [string, number][] };
+
+export interface RedisKeyDetail {
+  info: RedisKeyInfo;
+  value: RedisValuePayload;
+}
+
+export interface MongoCollectionInfo {
+  database: string;
+  name: string;
+  documentCount?: number | null;
+  sizeBytes?: number | null;
+}
+
+export interface MongoQueryRequest {
+  database: string;
+  collection: string;
+  filterJson?: string | null;
+  sortJson?: string | null;
+  limit: number;
+  skip: number;
+}
+
+export interface MongoDocumentsPage {
+  documents: string[];
+  totalCount?: number | null;
+  elapsedMs: number;
+}
+
+// ============================================================================
+// Typed IPC Commands wrapper
+// ============================================================================
+
+export const api = {
+  // Connections & Folders
+  listConnections: () => invoke<ConnectionConfig[]>("list_connections"),
+  saveConnection: (config: ConnectionConfig) =>
+    invoke<ConnectionConfig>("save_connection", { config }),
+  deleteConnection: (connectionId: string) =>
+    invoke<void>("delete_connection", { connectionId }),
+  listFolders: () => invoke<ConnectionFolder[]>("list_folders"),
+  saveFolder: (folder: ConnectionFolder) => invoke<ConnectionFolder>("save_folder", { folder }),
+  deleteFolder: (folderId: string) => invoke<void>("delete_folder", { folderId }),
+  parseUri: (uri: string) => invoke<ParsedConnectionUri>("parse_uri", { uri }),
+  testConnection: (config: ConnectionConfig) =>
+    invoke<ConnectionTestResult>("test_connection", { config }),
+  connectSession: (connectionId: string) =>
+    invoke<ActiveSessionInfo>("connect_session", { connectionId }),
+  disconnectSession: (sessionId: string) =>
+    invoke<void>("disconnect_session", { sessionId }),
+  listActiveSessions: () => invoke<ActiveSessionInfo[]>("list_active_sessions"),
+
+  // Metadata
+  listDatabases: (sessionId: string) => invoke<DatabaseInfo[]>("list_databases", { sessionId }),
+  listSchemas: (sessionId: string, database?: string | null) =>
+    invoke<SchemaInfo[]>("list_schemas", { sessionId, database: database ?? null }),
+  listTables: (sessionId: string, database?: string | null, schema?: string | null) =>
+    invoke<TableSummary[]>("list_tables", {
+      sessionId,
+      database: database ?? null,
+      schema: schema ?? null,
+    }),
+  listTriggers: (sessionId: string, database?: string | null, schema?: string | null) =>
+    invoke<TriggerDef[]>("list_triggers", {
+      sessionId,
+      database: database ?? null,
+      schema: schema ?? null,
+    }),
+  listRoutines: (sessionId: string, database?: string | null, schema?: string | null) =>
+    invoke<RoutineDef[]>("list_routines", {
+      sessionId,
+      database: database ?? null,
+      schema: schema ?? null,
+    }),
+  getTableStructure: (sessionId: string, schema: string | null, table: string) =>
+    invoke<TableStructure>("get_table_structure", { sessionId, schema, table }),
+  getDdl: (sessionId: string, objectType: string, schema: string | null, name: string) =>
+    invoke<string>("get_ddl", { sessionId, objectType, schema, name }),
+  getSchemaCache: (sessionId: string, database?: string | null, forceRefresh = false) =>
+    invoke<SchemaCache>("get_schema_cache", {
+      sessionId,
+      database: database ?? null,
+      forceRefresh,
+    }),
+
+  // Queries & Execution
+  executeScript: (
+    request: ExecuteScriptRequest,
+    onEvent: (event: QueryExecutionEvent) => void,
+  ) => {
+    const channel = new Channel<QueryExecutionEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>("execute_script", { request, onEvent: channel });
+  },
+  queryTablePage: (sessionId: string, executionId: string, request: TableDataRequest) =>
+    invoke<QueryResult>("query_table_page", { sessionId, executionId, request }),
+  cancelExecution: (executionId: string) =>
+    invoke<boolean>("cancel_execution", { executionId }),
+  explainQuery: (sessionId: string, executionId: string, sql: string) =>
+    invoke<ExplainResult>("explain_query", { sessionId, executionId, sql }),
+  formatSqlText: (sql: string) => invoke<string>("format_sql_text", { sql }),
+  checkSqlSafety: (sessionId: string, sql: string) =>
+    invoke<DangerCheckResult>("check_sql_safety", { sessionId, sql }),
+  fetchFullCell: (
+    sessionId: string,
+    schema: string | null,
+    table: string,
+    column: string,
+    primaryKey: Record<string, DbValue>,
+  ) =>
+    invoke<CellInspectorPayload>("fetch_full_cell", {
+      sessionId,
+      schema,
+      table,
+      column,
+      primaryKey,
+    }),
+
+  // Changeset Data Editing
+  previewChangeset: (sessionId: string, changeset: TableChangeSet) =>
+    invoke<ChangesetPreview>("preview_changeset", { sessionId, changeset }),
+  commitChangeset: (sessionId: string, changeset: TableChangeSet) =>
+    invoke<ChangesetCommitResult>("commit_changeset", { sessionId, changeset }),
+
+  // Schema / DDL
+  previewCreateTable: (sessionId: string, spec: CreateTableSpec) =>
+    invoke<string[]>("preview_create_table", { sessionId, spec }),
+  previewAlterTable: (sessionId: string, spec: TableAlterSpec) =>
+    invoke<string[]>("preview_alter_table", { sessionId, spec }),
+  applyDdlStatements: (sessionId: string, statements: string[]) =>
+    invoke<number>("apply_ddl_statements", { sessionId, statements }),
+  truncateTable: (sessionId: string, schema: string | null, table: string) =>
+    invoke<void>("truncate_table", { sessionId, schema, table }),
+  dropTable: (sessionId: string, schema: string | null, table: string) =>
+    invoke<void>("drop_table", { sessionId, schema, table }),
+
+  // Streaming I/O
+  exportData: (request: ExportRequest, onProgress: (evt: IoProgressEvent) => void) => {
+    const channel = new Channel<IoProgressEvent>();
+    channel.onmessage = onProgress;
+    return invoke<IoProgressEvent>("export_data", { request, onProgress: channel });
+  },
+  previewImport: (filePath: string, format: ImportFormat, maxRows = 20) =>
+    invoke<ImportPreview>("preview_import", { filePath, format, maxRows }),
+  importData: (request: ImportRequest, onProgress: (evt: IoProgressEvent) => void) => {
+    const channel = new Channel<IoProgressEvent>();
+    channel.onmessage = onProgress;
+    return invoke<IoProgressEvent>("import_data", { request, onProgress: channel });
+  },
+  runSqlFile: (request: SqlFileRunRequest, onProgress: (evt: IoProgressEvent) => void) => {
+    const channel = new Channel<IoProgressEvent>();
+    channel.onmessage = onProgress;
+    return invoke<IoProgressEvent>("run_sql_file", { request, onProgress: channel });
+  },
+
+  // Redis & MongoDB
+  redisScanKeyTree: (sessionId: string, pattern = "*", count = 500) =>
+    invoke<RedisKeyTreeNode[]>("redis_scan_key_tree", { sessionId, pattern, count }),
+  redisGetKey: (sessionId: string, key: string) =>
+    invoke<RedisKeyDetail>("redis_get_key", { sessionId, key }),
+  redisSetKey: (
+    sessionId: string,
+    key: string,
+    value: RedisValuePayload,
+    ttlSeconds?: number | null,
+  ) => invoke<void>("redis_set_key", { sessionId, key, value, ttlSeconds: ttlSeconds ?? null }),
+  redisDeleteKey: (sessionId: string, key: string) =>
+    invoke<number>("redis_delete_key", { sessionId, key }),
+  mongoListCollections: (sessionId: string, database: string) =>
+    invoke<MongoCollectionInfo[]>("mongo_list_collections", { sessionId, database }),
+  mongoFindDocuments: (sessionId: string, request: MongoQueryRequest) =>
+    invoke<MongoDocumentsPage>("mongo_find_documents", { sessionId, request }),
+  mongoInsertDocument: (
+    sessionId: string,
+    database: string,
+    collection: string,
+    documentJson: string,
+  ) =>
+    invoke<string>("mongo_insert_document", { sessionId, database, collection, documentJson }),
+  mongoReplaceDocument: (
+    sessionId: string,
+    database: string,
+    collection: string,
+    idJson: string,
+    documentJson: string,
+  ) =>
+    invoke<number>("mongo_replace_document", {
+      sessionId,
+      database,
+      collection,
+      idJson,
+      documentJson,
+    }),
+  mongoDeleteDocument: (
+    sessionId: string,
+    database: string,
+    collection: string,
+    idJson: string,
+  ) => invoke<number>("mongo_delete_document", { sessionId, database, collection, idJson }),
+
+  // History, Scripts & Drafts
+  listQueryHistory: (search?: string | null, connectionId?: string | null, limit = 200) =>
+    invoke<QueryHistoryEntry[]>("list_query_history", {
+      search: search ?? null,
+      connectionId: connectionId ?? null,
+      limit,
+    }),
+  clearQueryHistory: () => invoke<void>("clear_query_history"),
+  listSavedScripts: () => invoke<SavedScript[]>("list_saved_scripts"),
+  saveScript: (script: SavedScript) => invoke<SavedScript>("save_script", { script }),
+  deleteSavedScript: (scriptId: string) => invoke<void>("delete_saved_script", { scriptId }),
+  listWorkspaceDrafts: () => invoke<WorkspaceTabDraft[]>("list_workspace_drafts"),
+  saveWorkspaceDraft: (draft: WorkspaceTabDraft) =>
+    invoke<void>("save_workspace_draft", { draft }),
+  deleteWorkspaceDraft: (tabId: string) => invoke<void>("delete_workspace_draft", { tabId }),
+};

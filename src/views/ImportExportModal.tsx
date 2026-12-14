@@ -1,0 +1,368 @@
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { FolderOpen, Play, Square } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Button, Input, ModalDialog, Switch } from "../components/ui/primitives";
+import {
+  api,
+  type ExportFormat,
+  type ImportColumnMapping,
+  type ImportFormat,
+  type ImportPreview,
+  type IoProgressEvent,
+} from "../lib/bindings";
+import { formatBytes } from "../lib/format";
+import { useUiStore } from "../stores/useUiStore";
+
+export function ImportExportModal() {
+  const target = useUiStore((s) => s.importExportTarget);
+  const close = useUiStore((s) => s.closeImportExportModal);
+
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("csv");
+  const [importFormat, setImportFormat] = useState<ImportFormat>("csv");
+  const [filePath, setFilePath] = useState("");
+  const [includeHeaders, setIncludeHeaders] = useState(true);
+  const [truncateBeforeImport, setTruncateBeforeImport] = useState(false);
+  const [stopOnError, setStopOnError] = useState(true);
+  const [preview, setPreview] = useState<ImportPreview | null>(null);
+  const [mappings, setMappings] = useState<ImportColumnMapping[]>([]);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [progress, setProgress] = useState<IoProgressEvent | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (target) {
+      setFilePath("");
+      setPreview(null);
+      setMappings([]);
+      setProgress(null);
+      setError(null);
+      setActiveJobId(null);
+    }
+  }, [target]);
+
+  if (!target) return null;
+
+  const handleChooseFile = async () => {
+    if (target.mode === "export") {
+      const ext = exportFormat === "sqlInsert" ? "sql" : exportFormat;
+      const chosen = await saveDialog({
+        defaultPath: `${target.table ?? "query_export"}.${ext}`,
+      });
+      if (chosen) setFilePath(chosen);
+    } else if (target.mode === "import") {
+      const chosen = await openDialog({
+        multiple: false,
+        filters: [{ name: "Data Files", extensions: ["csv", "json", "ndjson", "jsonl", "xlsx"] }],
+      });
+      if (typeof chosen === "string") {
+        setFilePath(chosen);
+        const lower = chosen.toLowerCase();
+        const detected: ImportFormat = lower.endsWith(".xlsx")
+          ? "xlsx"
+          : lower.endsWith(".ndjson") || lower.endsWith(".jsonl")
+            ? "ndjson"
+            : lower.endsWith(".json")
+              ? "json"
+              : "csv";
+        setImportFormat(detected);
+        try {
+          const p = await api.previewImport(chosen, detected, 20);
+          setPreview(p);
+          setMappings(
+            p.sourceColumns.map((col) => ({
+              sourceColumn: col,
+              targetColumn: col,
+              skip: false,
+            })),
+          );
+        } catch (err) {
+          setError(String(err));
+        }
+      }
+    } else {
+      const chosen = await openDialog({
+        multiple: false,
+        filters: [{ name: "SQL Scripts", extensions: ["sql"] }],
+      });
+      if (typeof chosen === "string") setFilePath(chosen);
+    }
+  };
+
+  const handleStart = async () => {
+    if (!filePath.trim()) {
+      setError("Please select a file path first.");
+      return;
+    }
+    const jobId = `io-${Date.now()}`;
+    setActiveJobId(jobId);
+    setError(null);
+    try {
+      if (target.mode === "export") {
+        await api.exportData(
+          {
+            jobId,
+            sessionId: target.sessionId,
+            format: exportFormat,
+            outputPath: filePath,
+            schema: target.schema ?? null,
+            table: target.table ?? null,
+            customSql: target.customSql ?? null,
+            batchSize: 1000,
+            includeHeaders,
+          },
+          setProgress,
+        );
+      } else if (target.mode === "import") {
+        await api.importData(
+          {
+            jobId,
+            sessionId: target.sessionId,
+            filePath,
+            format: importFormat,
+            schema: target.schema ?? null,
+            targetTable: target.table ?? "",
+            mappings,
+            batchSize: 500,
+            truncateBeforeImport,
+          },
+          setProgress,
+        );
+      } else {
+        await api.runSqlFile(
+          {
+            jobId,
+            sessionId: target.sessionId,
+            filePath,
+            stopOnError,
+          },
+          setProgress,
+        );
+      }
+    } catch (err) {
+      setError(typeof err === "object" && err && "message" in err ? String(err.message) : String(err));
+    } finally {
+      setActiveJobId(null);
+    }
+  };
+
+  const handleCancel = async () => {
+    if (activeJobId) {
+      await api.cancelExecution(activeJobId);
+    }
+  };
+
+  const pct =
+    progress?.totalBytes && progress.totalBytes > 0
+      ? Math.min(100, Math.round((progress.bytesProcessed / progress.totalBytes) * 100))
+      : null;
+
+  const title =
+    target.mode === "export"
+      ? `Streaming Export — ${target.table ?? "Query Result"}`
+      : target.mode === "import"
+        ? `Streaming Import — ${target.table ?? ""}`
+        : "Run Large SQL File (Streaming)";
+
+  return (
+    <ModalDialog
+      open={true}
+      onOpenChange={(open) => {
+        if (!open && !activeJobId) close();
+      }}
+      title={title}
+      description="Processed natively in Rust with constant memory usage."
+    >
+      <div className="space-y-3 text-xs">
+        {target.mode === "export" && (
+          <div className="grid grid-cols-2 gap-3">
+            <label className="space-y-1">
+              <span className="font-medium text-muted">Export Format</span>
+              <select
+                value={exportFormat}
+                onChange={(e) => setExportFormat(e.target.value as ExportFormat)}
+                className="h-7 w-full rounded border border-border bg-background px-2 text-xs"
+              >
+                <option value="csv">CSV (.csv)</option>
+                <option value="json">JSON Array (.json)</option>
+                <option value="ndjson">Newline-Delimited JSON (.ndjson)</option>
+                <option value="sqlInsert">SQL INSERT Statements (.sql)</option>
+                <option value="xlsx">Excel Workbook (.xlsx)</option>
+              </select>
+            </label>
+            <div className="flex items-center gap-2 pt-4">
+              <Switch checked={includeHeaders} onCheckedChange={setIncludeHeaders} />
+              <span>Include Header Row</span>
+            </div>
+          </div>
+        )}
+
+        {/* File Picker */}
+        <label className="block space-y-1">
+          <span className="font-medium text-muted">
+            {target.mode === "export" ? "Output File Path" : "Source File Path"}
+          </span>
+          <div className="flex gap-1.5">
+            <Input
+              value={filePath}
+              onChange={(e) => setFilePath(e.target.value)}
+              placeholder="/path/to/file..."
+              className="font-mono"
+            />
+            <Button variant="outline" onClick={handleChooseFile}>
+              <FolderOpen className="h-3.5 w-3.5" /> Browse
+            </Button>
+          </div>
+        </label>
+
+        {target.mode === "import" && preview && (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold">
+                Column Mapping ({formatBytes(preview.totalFileBytes)})
+              </span>
+              <div className="flex items-center gap-2">
+                <Switch
+                  checked={truncateBeforeImport}
+                  onCheckedChange={setTruncateBeforeImport}
+                />
+                <span className="text-muted">Truncate table first</span>
+              </div>
+            </div>
+
+            <div className="max-h-40 overflow-y-auto rounded border border-border">
+              <table className="w-full text-left text-[11px]">
+                <thead className="bg-surface text-muted">
+                  <tr>
+                    <th className="px-2 py-1">Source Column</th>
+                    <th className="px-2 py-1">Target Column</th>
+                    <th className="px-2 py-1">Skip</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {mappings.map((m, idx) => (
+                    <tr key={m.sourceColumn} className="border-t border-border/60">
+                      <td className="px-2 py-1 font-mono">{m.sourceColumn}</td>
+                      <td className="px-2 py-1">
+                        <Input
+                          value={m.targetColumn}
+                          onChange={(e) =>
+                            setMappings((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, targetColumn: e.target.value } : item,
+                              ),
+                            )
+                          }
+                          className="h-6 font-mono text-[11px]"
+                        />
+                      </td>
+                      <td className="px-2 py-1">
+                        <Switch
+                          checked={m.skip}
+                          onCheckedChange={(skip) =>
+                            setMappings((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, skip } : item)),
+                            )
+                          }
+                        />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div>
+              <div className="mb-1 text-[11px] font-semibold text-muted">
+                Preview (first {preview.sampleRows.length} rows)
+              </div>
+              <div className="max-h-36 overflow-auto rounded border border-border">
+                <table className="w-full font-mono text-[11px]">
+                  <thead className="bg-surface">
+                    <tr>
+                      {preview.sourceColumns.map((c) => (
+                        <th key={c} className="border-b border-border px-2 py-1 text-left">
+                          {c}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {preview.sampleRows.slice(0, 10).map((row, rIdx) => (
+                      <tr key={rIdx} className="border-b border-border/50">
+                        {row.map((cell, cIdx) => (
+                          <td key={cIdx} className="max-w-36 truncate px-2 py-1">
+                            {cell}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {target.mode === "sqlFile" && (
+          <div className="flex items-center justify-between rounded border border-border bg-surface px-3 py-2">
+            <div>
+              <div className="font-medium">Stop on First Error</div>
+              <div className="text-[11px] text-muted">
+                Disable to continue executing remaining statements if an error occurs.
+              </div>
+            </div>
+            <Switch checked={stopOnError} onCheckedChange={setStopOnError} />
+          </div>
+        )}
+
+        {/* Progress Bar */}
+        {progress && (
+          <div className="rounded border border-border bg-surface p-3 space-y-1.5">
+            <div className="flex items-center justify-between font-medium">
+              <span>{progress.message ?? progress.status}</span>
+              <span className="font-mono text-muted">
+                {progress.rowsProcessed.toLocaleString()} items • {formatBytes(progress.bytesProcessed)} •{" "}
+                {progress.elapsedMs}ms
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-border">
+              <div
+                className={`h-full transition-all ${
+                  progress.status === "failed"
+                    ? "bg-danger"
+                    : progress.status === "completed"
+                      ? "bg-success"
+                      : "bg-primary"
+                }`}
+                style={{ width: `${pct ?? (progress.status === "completed" ? 100 : 45)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {error && (
+          <div className="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-danger">
+            {error}
+          </div>
+        )}
+
+        <div className="flex justify-end gap-2 border-t border-border pt-3">
+          {activeJobId ? (
+            <Button variant="danger" onClick={handleCancel}>
+              <Square className="h-3.5 w-3.5" /> Cancel Job
+            </Button>
+          ) : (
+            <>
+              <Button variant="ghost" onClick={close}>
+                Close
+              </Button>
+              <Button variant="primary" onClick={handleStart}>
+                <Play className="h-3.5 w-3.5" /> Start Streaming
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+    </ModalDialog>
+  );
+}

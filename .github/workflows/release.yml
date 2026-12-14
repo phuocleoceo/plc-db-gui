@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-build:
+    name: Build Tauri Bundle (${{ matrix.platform }} / ${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Linux system libs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            cmake \
+            pkg-config \
+            libsecret-1-dev
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build and upload Tauri bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "plc-db-gui v__VERSION__"
+          releaseBody: |
+            Standalone cross-platform database GUI release built with Rust + Tauri v2.
+
+            ### Installation Notes (Unsigned Preview Builds)
+
+            **macOS (Apple Silicon `aarch64.dmg` / Intel `x64.dmg`)**
+            Because preview builds are not yet signed with an Apple Developer ID, macOS Gatekeeper may show `"plc-db-gui" is damaged and can't be opened`. Remove the quarantine flag in Terminal:
+            ```bash
+            # If you dragged plc-db-gui.app to Applications:
+            xattr -cr "/Applications/plc-db-gui.app"
+
+            # Or clear quarantine directly on the downloaded file in Downloads before opening:
+            xattr -cr ~/Downloads/plc-db-gui_*.dmg
+            ```
+
+            **Windows (`x64-setup.exe` / `x64_en-US.msi`)**
+            If Windows Defender SmartScreen displays a warning, click **More info → Run anyway**.
+
+            **Linux (`amd64.deb` / `x86_64.rpm`)**
+            Install directly via package manager:
+            ```bash
+            # Ubuntu / Debian
+            sudo apt install ~/Downloads/plc-db-gui_*_amd64.deb
+
+            # Fedora / RHEL
+            sudo dnf install ~/Downloads/plc-db-gui-*.x86_64.rpm
+            ```
+          releaseDraft: true
+          prerelease: false
+          args: --target ${{ matrix.target }}

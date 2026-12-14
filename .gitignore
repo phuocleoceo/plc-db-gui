@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+target/
+dist/
+src-tauri/target/
+
+# Lockfiles / local caches
+.DS_Store
+*.log
+*.sqlite
+*.db
+.env
+.env.local
+
+# IDE
+.vscode/
+.idea/

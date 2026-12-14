@@ -1,0 +1,281 @@
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseInfo {
+    pub name: String,
+    pub size_bytes: Option<u64>,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaInfo {
+    pub name: String,
+    pub database: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum TableKind {
+    Table,
+    View,
+    MaterializedView,
+    SystemTable,
+    Collection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TableSummary {
+    pub schema: Option<String>,
+    pub name: String,
+    pub kind: TableKind,
+    pub row_count_estimate: Option<u64>,
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnDef {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub default_value: Option<String>,
+    pub is_primary_key: bool,
+    pub is_auto_increment: bool,
+    pub comment: Option<String>,
+    pub ordinal_position: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PrimaryKeyDef {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ForeignKeyDef {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub ref_schema: Option<String>,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+    pub on_update: Option<String>,
+    pub on_delete: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexDef {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub is_unique: bool,
+    pub is_primary: bool,
+    pub index_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct UniqueConstraintDef {
+    pub name: String,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerDef {
+    pub name: String,
+    pub table_name: String,
+    pub timing: String,
+    pub event: String,
+    pub definition: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineDef {
+    pub schema: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub return_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TableStructure {
+    pub schema: Option<String>,
+    pub name: String,
+    pub kind: TableKind,
+    pub columns: Vec<ColumnDef>,
+    pub primary_key: Option<PrimaryKeyDef>,
+    pub foreign_keys: Vec<ForeignKeyDef>,
+    pub indexes: Vec<IndexDef>,
+    pub unique_constraints: Vec<UniqueConstraintDef>,
+    pub triggers: Vec<TriggerDef>,
+    pub comment: Option<String>,
+}
+
+/// Lightweight schema metadata shipped to frontend CodeMirror 6 autocomplete.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaCache {
+    pub database: Option<String>,
+    pub schemas: Vec<String>,
+    pub tables: Vec<CachedTableMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedTableMeta {
+    pub schema: Option<String>,
+    pub name: String,
+    pub kind: TableKind,
+    pub columns: Vec<CachedColumnMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedColumnMeta {
+    pub name: String,
+    pub data_type: String,
+    pub is_primary_key: bool,
+}
+
+/// Specification for `CREATE TABLE` preview & execution.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTableSpec {
+    pub schema: Option<String>,
+    pub name: String,
+    pub columns: Vec<ColumnDef>,
+    pub foreign_keys: Vec<ForeignKeyDef>,
+    pub indexes: Vec<IndexDef>,
+}
+
+/// Specification for `ALTER TABLE` preview & execution.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TableAlterSpec {
+    pub schema: Option<String>,
+    pub table: String,
+    pub operations: Vec<TableAlterOp>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum TableAlterOp {
+    RenameTable {
+        new_name: String,
+    },
+    AddColumn {
+        column: ColumnDef,
+    },
+    DropColumn {
+        name: String,
+    },
+    RenameColumn {
+        old_name: String,
+        new_name: String,
+    },
+    AlterColumn {
+        column: ColumnDef,
+    },
+    AddIndex {
+        index: IndexDef,
+    },
+    DropIndex {
+        name: String,
+    },
+    AddForeignKey {
+        fk: ForeignKeyDef,
+    },
+    DropForeignKey {
+        name: String,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Redis & MongoDB specialized schema models (Phase 4)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum RedisKeyType {
+    String,
+    Hash,
+    List,
+    Set,
+    ZSet,
+    Stream,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisKeyInfo {
+    pub key: String,
+    pub key_type: RedisKeyType,
+    /// TTL in seconds: -1 means no expiration, -2 means key does not exist.
+    pub ttl: i64,
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisKeyTreeNode {
+    pub segment: String,
+    pub full_path: String,
+    pub is_leaf: bool,
+    pub key_count: u32,
+    pub children: Vec<RedisKeyTreeNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", content = "data", rename_all = "camelCase")]
+pub enum RedisValuePayload {
+    String(String),
+    Hash(Vec<(String, String)>),
+    List(Vec<String>),
+    Set(Vec<String>),
+    ZSet(Vec<(String, f64)>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisKeyDetail {
+    pub info: RedisKeyInfo,
+    pub value: RedisValuePayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoCollectionInfo {
+    pub database: String,
+    pub name: String,
+    pub document_count: Option<u64>,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoQueryRequest {
+    pub database: String,
+    pub collection: String,
+    /// Raw JSON filter document, e.g. `{"status": "active"}`.
+    pub filter_json: Option<String>,
+    pub sort_json: Option<String>,
+    pub limit: u64,
+    pub skip: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoDocumentsPage {
+    pub documents: Vec<String>,
+    pub total_count: Option<u64>,
+    pub elapsed_ms: u64,
+}

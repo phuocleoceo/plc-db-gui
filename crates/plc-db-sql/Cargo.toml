@@ -1,0 +1,15 @@
+[package]
+name = "plc-db-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+hex.workspace = true
+plc-db-core.workspace = true
+serde.workspace = true
+specta.workspace = true
+sqlformat.workspace = true
+sqlparser.workspace = true
+winnow.workspace = true

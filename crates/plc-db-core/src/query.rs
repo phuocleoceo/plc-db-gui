@@ -1,0 +1,171 @@
+use crate::value::DbValue;
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnMeta {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub is_primary_key: bool,
+    /// Optional foreign key reference so the DataGrid can render FK jump icons.
+    pub fk_ref_table: Option<String>,
+    pub fk_ref_column: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryResult {
+    pub columns: Vec<ColumnMeta>,
+    pub rows: Vec<Vec<DbValue>>,
+    pub rows_affected: Option<u64>,
+    pub total_rows: Option<u64>,
+    pub elapsed_ms: u64,
+    pub has_more: bool,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum SortDirection {
+    Asc,
+    Desc,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnSort {
+    pub column: String,
+    pub direction: SortDirection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnFilter {
+    pub column: String,
+    /// Excel-like filter expression, e.g. `=10`, `>100`, `~abc`, `NULL`, `IN (1,2,3)`.
+    pub expression: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TableDataRequest {
+    pub schema: Option<String>,
+    pub table: String,
+    pub limit: u32,
+    pub offset: u64,
+    #[serde(default)]
+    pub sorts: Vec<ColumnSort>,
+    #[serde(default)]
+    pub filters: Vec<ColumnFilter>,
+    #[serde(default)]
+    pub include_total_count: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum QueryExecutionMode {
+    #[default]
+    All,
+    AtCursor,
+    Selection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteScriptRequest {
+    pub session_id: String,
+    pub execution_id: String,
+    pub sql: String,
+    pub mode: QueryExecutionMode,
+    pub cursor_offset: Option<u32>,
+    pub max_rows_per_result: Option<u32>,
+    #[serde(default)]
+    pub confirm_dangerous: bool,
+}
+
+/// Streaming events pushed from Rust to UI over `tauri::ipc::Channel<QueryExecutionEvent>`.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(tag = "event", content = "data", rename_all = "camelCase")]
+pub enum QueryExecutionEvent {
+    StatementStarted {
+        statement_index: u32,
+        sql_preview: String,
+        start_line: u32,
+    },
+    ResultSetReady {
+        statement_index: u32,
+        result_set_index: u32,
+        result: QueryResult,
+    },
+    Message {
+        statement_index: u32,
+        text: String,
+        elapsed_ms: u64,
+        rows_affected: Option<u64>,
+    },
+    StatementError {
+        statement_index: u32,
+        message: String,
+        line: Option<u32>,
+        col: Option<u32>,
+    },
+    Finished {
+        total_elapsed_ms: u64,
+        statements_executed: u32,
+        cancelled: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainResult {
+    pub format: String,
+    pub plan: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryHistoryEntry {
+    pub id: String,
+    pub connection_id: String,
+    pub connection_name: String,
+    pub database: Option<String>,
+    pub sql: String,
+    pub executed_at: String,
+    pub duration_ms: u64,
+    pub rows_affected: Option<u64>,
+    pub success: bool,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedScript {
+    pub id: String,
+    pub name: String,
+    pub folder: Option<String>,
+    pub connection_id: Option<String>,
+    pub sql: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Result of checking a SQL script for dangerous operations (Prod safety guard).
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DangerCheckResult {
+    pub is_dangerous: bool,
+    pub warnings: Vec<DangerWarning>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DangerWarning {
+    pub kind: String,
+    pub statement_preview: String,
+    pub line: u32,
+    pub reason: String,
+}
