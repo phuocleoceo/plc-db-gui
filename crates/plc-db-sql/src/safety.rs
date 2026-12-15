@@ -172,7 +172,7 @@ fn extract_target_object(normalized: &str, verb: &str) -> Option<String> {
             continue;
         }
         let cleaned = tokens[idx]
-            .trim_end_matches(|c: char| matches!(c, ';' | '(' | ','))
+            .trim_end_matches([';', '(', ','])
             .replace(['"', '`', '[', ']'], "");
         if !cleaned.is_empty() {
             return Some(cleaned);

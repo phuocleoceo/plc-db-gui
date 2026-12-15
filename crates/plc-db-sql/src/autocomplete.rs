@@ -186,7 +186,7 @@ fn extract_table_aliases(sql: &str) -> HashMap<String, String> {
     while i + 1 < tokens.len() {
         let kw = tokens[i].to_uppercase();
         if matches!(kw.as_str(), "FROM" | "JOIN" | "UPDATE") {
-            let table_raw = tokens[i + 1].trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'));
+            let table_raw = tokens[i + 1].trim_matches(['"', '`', '[', ']']);
             let table_name = table_raw.rsplit('.').next().unwrap_or(table_raw);
             if i + 2 < tokens.len() {
                 let next = tokens[i + 2];
