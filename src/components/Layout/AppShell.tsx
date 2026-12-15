@@ -288,7 +288,7 @@ export function AppShell({ isDark }: { isDark: boolean }) {
         <div className="flex items-center gap-2.5">
           <div className="flex items-center gap-1.5 font-bold tracking-tight text-foreground">
             <Database className="h-4 w-4 text-primary" />
-            <span>plc-db-gui</span>
+            <span>DB Gui</span>
           </div>
 
           {activeSession && (
@@ -526,7 +526,7 @@ export function AppShell({ isDark }: { isDark: boolean }) {
                     <div className="space-y-1.5">
                       <Database className="mx-auto h-10 w-10 text-primary/70" />
                       <h2 className="text-base font-semibold text-foreground">
-                        Welcome to plc-db-gui
+                        Welcome to DB Gui
                       </h2>
                       <p className="text-xs text-muted">
                         Fast, native multi-engine database client built with Rust + Tauri v2.
