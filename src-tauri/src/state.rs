@@ -62,7 +62,10 @@ impl AppState {
 
     /// Hydrates stored secrets (DB password, SSH password/passphrase) from OS Keychain / vault.
     pub fn hydrate_secrets(&self, mut config: ConnectionConfig) -> ConnectionConfig {
-        if config.password.is_none() {
+        if config.id.trim().is_empty() {
+            return config;
+        }
+        if config.password.as_deref().is_none_or(str::is_empty) {
             if let Ok(Some(pwd)) = self
                 .vault
                 .get_secret(&HybridVault::db_password_key(&config.id))
@@ -71,7 +74,7 @@ impl AppState {
             }
         }
         if let Some(ssh) = config.ssh_tunnel.as_mut() {
-            if ssh.password.is_none() {
+            if ssh.password.as_deref().is_none_or(str::is_empty) {
                 if let Ok(Some(pwd)) = self
                     .vault
                     .get_secret(&HybridVault::ssh_password_key(&config.id))
@@ -79,7 +82,7 @@ impl AppState {
                     ssh.password = Some(pwd);
                 }
             }
-            if ssh.passphrase.is_none() {
+            if ssh.passphrase.as_deref().is_none_or(str::is_empty) {
                 if let Ok(Some(pass)) = self
                     .vault
                     .get_secret(&HybridVault::ssh_passphrase_key(&config.id))

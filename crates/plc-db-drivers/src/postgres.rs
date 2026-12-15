@@ -14,6 +14,7 @@ use plc_db_sql::{
 };
 use postgres_types::Type as PgType;
 use std::collections::{BTreeMap, HashMap};
+use std::error::Error as StdError;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio_postgres::error::ErrorPosition;
@@ -41,26 +42,36 @@ impl DbDriver for PostgresDriver {
 
     async fn connect(&self, config: &ConnectionConfig) -> DbResult<Arc<dyn DbSession>> {
         let mut pg_cfg = tokio_postgres::Config::new();
-        pg_cfg.host(config.effective_host());
+        let host = config.effective_host().trim();
+        pg_cfg.host(if host.is_empty() { "127.0.0.1" } else { host });
         pg_cfg.port(config.effective_port());
-        if let Some(user) = &config.username {
+        if let Some(user) = config.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             pg_cfg.user(user);
         }
-        if let Some(pwd) = &config.password {
+        if let Some(pwd) = config.password.as_deref().filter(|s| !s.is_empty()) {
             pg_cfg.password(pwd);
         }
-        if let Some(db) = &config.database {
+        if let Some(db) = config.database.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             pg_cfg.dbname(db);
         }
+
+        let pg_ssl_mode = match config.ssl.mode {
+            SslMode::Disable => tokio_postgres::config::SslMode::Disable,
+            SslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
+            SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
+                tokio_postgres::config::SslMode::Require
+            }
+        };
+        pg_cfg.ssl_mode(pg_ssl_mode);
 
         let use_tls = !matches!(config.ssl.mode, SslMode::Disable);
         let client = if use_tls {
             let tls_cfg = build_rustls_config(&config.ssl)?;
             let tls = MakeRustlsConnect::new(tls_cfg);
-            let (client, connection) = pg_cfg
-                .connect(tls)
-                .await
-                .map_err(|e| DbError::ConnectionFailed(format!("PostgreSQL TLS connect: {e}")))?;
+            let (client, connection) = pg_cfg.connect(tls).await.map_err(|e| {
+                let detail = format_pg_error(&e);
+                DbError::ConnectionFailed(format!("PostgreSQL TLS connect: {detail}"))
+            })?;
             tokio::spawn(async move {
                 if let Err(err) = connection.await {
                     warn!("PostgreSQL connection terminated: {err}");
@@ -68,10 +79,10 @@ impl DbDriver for PostgresDriver {
             });
             client
         } else {
-            let (client, connection) = pg_cfg
-                .connect(NoTls)
-                .await
-                .map_err(|e| DbError::ConnectionFailed(format!("PostgreSQL connect: {e}")))?;
+            let (client, connection) = pg_cfg.connect(NoTls).await.map_err(|e| {
+                let detail = format_pg_error(&e);
+                DbError::ConnectionFailed(format!("PostgreSQL connect: {detail}"))
+            })?;
             tokio::spawn(async move {
                 if let Err(err) = connection.await {
                     warn!("PostgreSQL connection terminated: {err}");
@@ -101,6 +112,25 @@ impl DbDriver for PostgresDriver {
             message: "Successfully connected to PostgreSQL".into(),
         })
     }
+}
+
+fn format_pg_error(err: &tokio_postgres::Error) -> String {
+    if let Some(db_err) = err.as_db_error() {
+        return match db_err.detail() {
+            Some(detail) if !detail.is_empty() => format!("{} ({detail})", db_err.message()),
+            _ => db_err.message().to_string(),
+        };
+    }
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(src) = current {
+        let text = src.to_string();
+        if !text.is_empty() && parts.last().map(String::as_str) != Some(text.as_str()) {
+            parts.push(text);
+        }
+        current = src.source();
+    }
+    parts.join(": ")
 }
 
 fn pg_error_to_db_error(err: tokio_postgres::Error) -> DbError {

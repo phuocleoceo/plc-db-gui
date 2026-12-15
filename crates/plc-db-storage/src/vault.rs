@@ -207,7 +207,27 @@ impl HybridVault {
 impl SecretVault for HybridVault {
     fn set_secret(&self, key: &str, secret: &str) -> DbResult<()> {
         match self.keyring.set_secret(key, secret) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // Verify read-back so a denied/mock keyring never drops secrets silently
+                match self.keyring.get_secret(key) {
+                    Ok(Some(stored)) if stored == secret => {
+                        let _ = self.fallback.delete_secret(key);
+                        Ok(())
+                    }
+                    Ok(_) => {
+                        warn!(
+                            "OS Keychain did not persist secret for '{key}'; storing in AES-GCM local vault"
+                        );
+                        self.fallback.set_secret(key, secret)
+                    }
+                    Err(err) => {
+                        warn!(
+                            "OS Keychain read-back failed ({err}); storing secret in AES-GCM local vault"
+                        );
+                        self.fallback.set_secret(key, secret)
+                    }
+                }
+            }
             Err(err) => {
                 warn!("OS Keychain unavailable ({err}); storing secret in AES-GCM local vault");
                 self.fallback.set_secret(key, secret)
@@ -217,8 +237,8 @@ impl SecretVault for HybridVault {
 
     fn get_secret(&self, key: &str) -> DbResult<Option<String>> {
         match self.keyring.get_secret(key) {
-            Ok(Some(v)) => Ok(Some(v)),
-            Ok(None) => self.fallback.get_secret(key),
+            Ok(Some(v)) if !v.is_empty() => Ok(Some(v)),
+            Ok(_) => self.fallback.get_secret(key),
             Err(err) => {
                 warn!("OS Keychain read failed ({err}); reading AES-GCM local vault");
                 self.fallback.get_secret(key)
@@ -230,5 +250,33 @@ impl SecretVault for HybridVault {
         let _ = self.keyring.delete_secret(key);
         let _ = self.fallback.delete_secret(key);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn encrypted_file_vault_round_trips_secret() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("plc-db-vault-test-{nonce}"));
+        let vault_path = dir.join("credentials.vault.json");
+        let vault = EncryptedFileVault::new(vault_path, "test-seed".into());
+
+        vault.set_secret("conn:1:db_password", "s3cr3t!@#").unwrap();
+        assert_eq!(
+            vault.get_secret("conn:1:db_password").unwrap().as_deref(),
+            Some("s3cr3t!@#")
+        );
+
+        vault.delete_secret("conn:1:db_password").unwrap();
+        assert_eq!(vault.get_secret("conn:1:db_password").unwrap(), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
