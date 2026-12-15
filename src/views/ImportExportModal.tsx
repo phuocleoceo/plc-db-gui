@@ -1,7 +1,7 @@
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Play, Square } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Button, Input, ModalDialog, Switch } from "../components/ui/primitives";
+import { Button, Input, ModalDialog, Select, Switch } from "../components/ui/primitives";
 import {
   api,
   type ExportFormat,
@@ -175,20 +175,21 @@ export function ImportExportModal() {
       <div className="space-y-3 text-xs">
         {target.mode === "export" && (
           <div className="grid grid-cols-2 gap-3">
-            <label className="space-y-1">
-              <span className="font-medium text-muted">Export Format</span>
-              <select
+            <div className="space-y-1">
+              <span className="block font-medium text-muted">Export Format</span>
+              <Select
+                aria-label="Export Format"
                 value={exportFormat}
-                onChange={(e) => setExportFormat(e.target.value as ExportFormat)}
-                className="h-7 w-full rounded border border-border bg-background px-2 text-xs"
-              >
-                <option value="csv">CSV (.csv)</option>
-                <option value="json">JSON Array (.json)</option>
-                <option value="ndjson">Newline-Delimited JSON (.ndjson)</option>
-                <option value="sqlInsert">SQL INSERT Statements (.sql)</option>
-                <option value="xlsx">Excel Workbook (.xlsx)</option>
-              </select>
-            </label>
+                onValueChange={(val) => setExportFormat(val as ExportFormat)}
+                options={[
+                  { value: "csv", label: "CSV (.csv)" },
+                  { value: "json", label: "JSON Array (.json)" },
+                  { value: "ndjson", label: "Newline-Delimited JSON (.ndjson)" },
+                  { value: "sqlInsert", label: "SQL INSERT Statements (.sql)" },
+                  { value: "xlsx", label: "Excel Workbook (.xlsx)" },
+                ]}
+              />
+            </div>
             <div className="flex items-center gap-2 pt-4">
               <Switch checked={includeHeaders} onCheckedChange={setIncludeHeaders} />
               <span>Include Header Row</span>
@@ -231,7 +232,7 @@ export function ImportExportModal() {
 
             <div className="max-h-40 overflow-y-auto rounded border border-border">
               <table className="w-full text-left text-[11px]">
-                <thead className="bg-surface text-muted">
+                <thead className="bg-surface-muted/70 text-muted">
                   <tr>
                     <th className="px-2 py-1">Source Column</th>
                     <th className="px-2 py-1">Target Column</th>
@@ -277,7 +278,7 @@ export function ImportExportModal() {
               </div>
               <div className="max-h-36 overflow-auto rounded border border-border">
                 <table className="w-full font-mono text-[11px]">
-                  <thead className="bg-surface">
+                  <thead className="bg-surface-muted/70">
                     <tr>
                       {preview.sourceColumns.map((c) => (
                         <th key={c} className="border-b border-border px-2 py-1 text-left">
@@ -304,7 +305,7 @@ export function ImportExportModal() {
         )}
 
         {target.mode === "sqlFile" && (
-          <div className="flex items-center justify-between rounded border border-border bg-surface px-3 py-2">
+          <div className="flex items-center justify-between rounded border border-border bg-background/60 px-3 py-2">
             <div>
               <div className="font-medium">Stop on First Error</div>
               <div className="text-[11px] text-muted">
@@ -317,7 +318,7 @@ export function ImportExportModal() {
 
         {/* Progress Bar */}
         {progress && (
-          <div className="rounded border border-border bg-surface p-3 space-y-1.5">
+          <div className="rounded border border-border bg-background/60 p-3 space-y-1.5">
             <div className="flex items-center justify-between font-medium">
               <span>{progress.message ?? progress.status}</span>
               <span className="font-mono text-muted">

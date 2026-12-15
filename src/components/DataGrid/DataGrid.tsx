@@ -915,7 +915,7 @@ export function DataGrid({
       </ContextMenu.Trigger>
 
       <ContextMenu.Portal>
-        <ContextMenu.Content className="z-50 min-w-52 rounded-md border border-border bg-background p-1 text-xs shadow-lg">
+        <ContextMenu.Content className="z-50 min-w-52 rounded-md border border-border bg-surface p-1 text-xs shadow-lg">
           <ContextMenu.Item
             onSelect={() => void copySelection(defaultCopyFormat)}
             className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"

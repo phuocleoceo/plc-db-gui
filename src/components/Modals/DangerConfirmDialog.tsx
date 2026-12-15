@@ -68,7 +68,7 @@ export function DangerConfirmDialog() {
         {/* Target Connection & Environment Banner (U-20) */}
         {(dangerConfirm.connectionName || dangerConfirm.databaseName) && (
           <div
-            className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-surface px-3 py-2 text-xs"
+            className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-background/60 px-3 py-2 text-xs"
             style={
               dangerConfirm.connectionColor
                 ? { borderLeft: `4px solid ${dangerConfirm.connectionColor}` }
@@ -110,7 +110,7 @@ export function DangerConfirmDialog() {
 
         {/* Prod type-to-confirm object name (U-03 + U-20) */}
         {requiredTarget && (
-          <div className="space-y-1.5 rounded border border-danger/30 bg-surface p-3 text-xs">
+          <div className="space-y-1.5 rounded border border-danger/30 bg-background/60 p-3 text-xs">
             <label htmlFor="danger-confirm-object" className="block text-foreground">
               This is a <strong className="text-danger">Production</strong> connection. Type{" "}
               <code className="rounded bg-danger/10 px-1.5 py-0.5 font-mono font-semibold text-danger">

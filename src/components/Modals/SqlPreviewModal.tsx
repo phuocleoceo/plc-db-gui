@@ -49,7 +49,7 @@ export function SqlPreviewModal({
     >
       {connectionName && (
         <div
-          className="mb-3 flex items-center justify-between rounded border border-border bg-surface px-3 py-1.5 text-xs"
+          className="mb-3 flex items-center justify-between rounded border border-border bg-background/60 px-3 py-1.5 text-xs"
           style={connectionColor ? { borderLeft: `4px solid ${connectionColor}` } : undefined}
         >
           <span className="flex items-center gap-1.5 font-medium text-foreground">
@@ -80,7 +80,7 @@ export function SqlPreviewModal({
         </div>
       )}
 
-      <pre className="max-h-96 overflow-auto rounded border border-border bg-surface p-3 font-mono text-xs leading-relaxed text-foreground">
+      <pre className="max-h-96 overflow-auto rounded border border-border bg-input p-3 font-mono text-xs leading-relaxed text-foreground">
         {sql || "-- No SQL statements generated"}
       </pre>
 

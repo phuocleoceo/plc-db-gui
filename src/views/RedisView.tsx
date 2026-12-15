@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
-import { Badge, Button, Input } from "../components/ui/primitives";
+import { Badge, Button, Input, Textarea } from "../components/ui/primitives";
 import {
   api,
   type RedisKeyDetail,
@@ -239,16 +239,16 @@ export function RedisView({ tab }: { tab: WorkspaceTab }) {
 
                   <div className="mt-2.5 flex-1">
                     {detail.value.kind === "string" ? (
-                      <textarea
+                      <Textarea
                         value={stringDraft}
                         onChange={(e) => setStringDraft(e.target.value)}
-                        className="h-full w-full resize-none rounded border border-border bg-surface p-2.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
+                        className="h-full resize-none p-2.5 font-mono"
                       />
                     ) : (
-                      <textarea
+                      <Textarea
                         value={jsonDraft}
                         onChange={(e) => setJsonDraft(e.target.value)}
-                        className="h-full w-full resize-none rounded border border-border bg-surface p-2.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
+                        className="h-full resize-none p-2.5 font-mono"
                       />
                     )}
                   </div>

@@ -1,8 +1,15 @@
 import * as DialogPrimitive from "@radix-ui/react-dialog";
+import * as SelectPrimitive from "@radix-ui/react-select";
 import * as SwitchPrimitive from "@radix-ui/react-switch";
-import { X } from "lucide-react";
+import { Check, ChevronDown, X } from "lucide-react";
 import * as React from "react";
 import { cn } from "../../lib/cn";
+
+const CONTROL_BASE_CLASS =
+  "rounded border border-border bg-input text-foreground transition-colors " +
+  "placeholder:text-muted hover:border-muted/60 " +
+  "focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary/40 " +
+  "disabled:cursor-not-allowed disabled:opacity-50";
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: "default" | "primary" | "ghost" | "danger" | "outline";
@@ -23,7 +30,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
         variant === "ghost" && "hover:bg-surface-muted text-foreground",
         variant === "danger" && "bg-danger text-white hover:bg-danger/90",
         variant === "outline" &&
-          "border border-border bg-transparent hover:bg-surface-muted text-foreground",
+          "border border-border bg-input hover:bg-surface-muted text-foreground",
         size === "xs" && "h-6 px-2 text-xs",
         size === "sm" && "h-7 px-2.5 text-xs",
         size === "md" && "h-8 px-3 text-sm",
@@ -41,16 +48,98 @@ export const Input = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <input
     ref={ref}
-    className={cn(
-      "h-7 w-full rounded border border-border bg-background px-2 text-xs text-foreground",
-      "placeholder:text-muted focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary/40",
-      "disabled:opacity-50",
-      className,
-    )}
+    className={cn("h-7 w-full px-2 text-xs", CONTROL_BASE_CLASS, className)}
     {...props}
   />
 ));
 Input.displayName = "Input";
+
+export const Textarea = React.forwardRef<
+  HTMLTextAreaElement,
+  React.TextareaHTMLAttributes<HTMLTextAreaElement>
+>(({ className, ...props }, ref) => (
+  <textarea
+    ref={ref}
+    className={cn("w-full p-2 text-xs", CONTROL_BASE_CLASS, className)}
+    {...props}
+  />
+));
+Textarea.displayName = "Textarea";
+
+export interface SelectOption {
+  value: string;
+  label: string;
+  disabled?: boolean;
+}
+
+export interface SelectProps {
+  value: string;
+  onValueChange: (value: string) => void;
+  options: SelectOption[];
+  placeholder?: string;
+  disabled?: boolean;
+  size?: "xs" | "sm";
+  id?: string;
+  "aria-label"?: string;
+  className?: string;
+}
+
+export function Select({
+  value,
+  onValueChange,
+  options,
+  placeholder,
+  disabled,
+  size = "sm",
+  id,
+  "aria-label": ariaLabel,
+  className,
+}: SelectProps) {
+  return (
+    <SelectPrimitive.Root value={value} onValueChange={onValueChange} disabled={disabled}>
+      <SelectPrimitive.Trigger
+        id={id}
+        aria-label={ariaLabel}
+        className={cn(
+          "inline-flex w-full items-center justify-between gap-1.5 text-left",
+          CONTROL_BASE_CLASS,
+          size === "xs" ? "h-6 px-2 text-[11px]" : "h-7 px-2 text-xs",
+          className,
+        )}
+      >
+        <span className="truncate">
+          <SelectPrimitive.Value placeholder={placeholder} />
+        </span>
+        <SelectPrimitive.Icon asChild>
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" />
+        </SelectPrimitive.Icon>
+      </SelectPrimitive.Trigger>
+      <SelectPrimitive.Portal>
+        <SelectPrimitive.Content
+          position="popper"
+          sideOffset={4}
+          className="z-[60] max-h-64 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-md border border-border bg-surface p-1 text-xs text-foreground shadow-xl"
+        >
+          <SelectPrimitive.Viewport className="space-y-0.5">
+            {options.map((opt) => (
+              <SelectPrimitive.Item
+                key={opt.value}
+                value={opt.value}
+                disabled={opt.disabled}
+                className="relative flex cursor-pointer select-none items-center justify-between gap-2 rounded px-2 py-1.5 text-foreground outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-40 data-[highlighted]:bg-surface-muted data-[state=checked]:font-medium data-[state=checked]:text-primary"
+              >
+                <SelectPrimitive.ItemText>{opt.label}</SelectPrimitive.ItemText>
+                <SelectPrimitive.ItemIndicator>
+                  <Check className="h-3.5 w-3.5 shrink-0 text-primary" />
+                </SelectPrimitive.ItemIndicator>
+              </SelectPrimitive.Item>
+            ))}
+          </SelectPrimitive.Viewport>
+        </SelectPrimitive.Content>
+      </SelectPrimitive.Portal>
+    </SelectPrimitive.Root>
+  );
+}
 
 export function Badge({
   children,
@@ -129,12 +218,12 @@ export function ModalDialog({
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[1px]" />
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs" />
         <DialogPrimitive.Content
           onOpenAutoFocus={onOpenAutoFocus}
           className={cn(
             "fixed left-1/2 top-1/2 z-50 w-full max-w-2xl -translate-x-1/2 -translate-y-1/2",
-            "rounded-lg border border-border bg-background shadow-2xl focus-visible:ring-2 focus-visible:ring-primary/50",
+            "rounded-xl border border-border bg-surface shadow-2xl focus-visible:ring-2 focus-visible:ring-primary/50",
             "flex max-h-[88vh] flex-col",
             className,
           )}

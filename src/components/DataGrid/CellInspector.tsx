@@ -2,7 +2,7 @@ import { Check, Copy, Loader2, Save, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, type CellInspectorPayload, type DbValue } from "../../lib/bindings";
 import { formatBytes, formatDbValue } from "../../lib/format";
-import { Badge, Button } from "../ui/primitives";
+import { Badge, Button, Textarea } from "../ui/primitives";
 
 export interface InspectedCellTarget {
   columnName: string;
@@ -170,19 +170,19 @@ export function CellInspector({
                 : "Not a binary value")}
           </pre>
         ) : viewMode === "json" && prettyJson ? (
-          <textarea
+          <Textarea
             value={editable ? draft : prettyJson}
             readOnly={!editable}
             onChange={(e) => setDraft(e.target.value)}
-            className="h-full w-full resize-none rounded border border-border bg-surface p-2 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
+            className="h-full resize-none font-mono"
           />
         ) : (
-          <textarea
+          <Textarea
             value={draft}
             readOnly={!editable}
             onChange={(e) => setDraft(e.target.value)}
             placeholder={activeValue.type === "null" ? "NULL" : ""}
-            className="h-full w-full resize-none rounded border border-border bg-surface p-2 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
+            className="h-full resize-none font-mono"
           />
         )}
       </div>

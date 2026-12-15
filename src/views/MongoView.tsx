@@ -1,7 +1,7 @@
 import { Braces, Folder, Plus, RefreshCw, Save, Table2, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
-import { Button, Input } from "../components/ui/primitives";
+import { Button, Input, Textarea } from "../components/ui/primitives";
 import { api, type MongoCollectionInfo } from "../lib/bindings";
 import { useUiStore } from "../stores/useUiStore";
 import type { WorkspaceTab } from "../stores/useWorkspaceStore";
@@ -155,11 +155,11 @@ export function MongoView({ tab }: { tab: WorkspaceTab }) {
             {inserting && (
               <div className="border-b border-border bg-surface p-3 space-y-2">
                 <div className="font-semibold">Insert New Document</div>
-                <textarea
+                <Textarea
                   value={newDocJson}
                   onChange={(e) => setNewDocJson(e.target.value)}
                   rows={5}
-                  className="w-full rounded border border-border bg-background p-2 font-mono text-xs"
+                  className="font-mono"
                 />
                 <div className="flex justify-end gap-2">
                   <Button variant="ghost" size="xs" onClick={() => setInserting(false)}>
@@ -211,11 +211,11 @@ export function MongoView({ tab }: { tab: WorkspaceTab }) {
                     </div>
                   </div>
                   {editingIndex === idx ? (
-                    <textarea
+                    <Textarea
                       value={editDraft}
                       onChange={(e) => setEditDraft(e.target.value)}
                       rows={8}
-                      className="w-full rounded border border-primary bg-background p-2 font-mono text-xs"
+                      className="border-primary font-mono"
                     />
                   ) : (
                     <pre className="overflow-x-auto font-mono text-xs text-foreground">{doc}</pre>
