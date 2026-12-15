@@ -2,7 +2,7 @@ use crate::dialect::SqlDialect;
 use plc_db_core::{ColumnFilter, DbError, DbResult};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use winnow::ascii::{caseless, multispace0, multispace1};
+use winnow::ascii::{multispace0, multispace1, Caseless};
 use winnow::combinator::{alt, delimited, opt, preceded, separated};
 use winnow::prelude::*;
 use winnow::token::take_while;
@@ -183,7 +183,7 @@ pub fn parse_filter_expression(input: &str) -> DbResult<FilterExpr> {
     }
 }
 
-fn parse_expr(input: &mut &str) -> PResult<FilterExpr> {
+fn parse_expr(input: &mut &str) -> ModalResult<FilterExpr> {
     alt((
         parse_not_null,
         parse_null,
@@ -198,21 +198,21 @@ fn parse_expr(input: &mut &str) -> PResult<FilterExpr> {
     .parse_next(input)
 }
 
-fn parse_null(input: &mut &str) -> PResult<FilterExpr> {
-    (caseless("NULL"), multispace0)
+fn parse_null(input: &mut &str) -> ModalResult<FilterExpr> {
+    (Caseless("NULL"), multispace0)
         .value(FilterExpr::IsNull)
         .parse_next(input)
 }
 
-fn parse_not_null(input: &mut &str) -> PResult<FilterExpr> {
-    (caseless("NOT"), multispace1, caseless("NULL"), multispace0)
+fn parse_not_null(input: &mut &str) -> ModalResult<FilterExpr> {
+    (Caseless("NOT"), multispace1, Caseless("NULL"), multispace0)
         .value(FilterExpr::IsNotNull)
         .parse_next(input)
 }
 
-fn parse_in(input: &mut &str) -> PResult<FilterExpr> {
+fn parse_in(input: &mut &str) -> ModalResult<FilterExpr> {
     let items = preceded(
-        (caseless("IN"), multispace0),
+        (Caseless("IN"), multispace0),
         delimited(
             ('(', multispace0),
             separated(1.., parse_list_item, (multispace0, ',', multispace0)),
@@ -223,9 +223,9 @@ fn parse_in(input: &mut &str) -> PResult<FilterExpr> {
     Ok(FilterExpr::In(items))
 }
 
-fn parse_not_in(input: &mut &str) -> PResult<FilterExpr> {
+fn parse_not_in(input: &mut &str) -> ModalResult<FilterExpr> {
     let items = preceded(
-        (caseless("NOT"), multispace1, caseless("IN"), multispace0),
+        (Caseless("NOT"), multispace1, Caseless("IN"), multispace0),
         delimited(
             ('(', multispace0),
             separated(1.., parse_list_item, (multispace0, ',', multispace0)),
@@ -236,13 +236,13 @@ fn parse_not_in(input: &mut &str) -> PResult<FilterExpr> {
     Ok(FilterExpr::NotIn(items))
 }
 
-fn parse_between(input: &mut &str) -> PResult<FilterExpr> {
+fn parse_between(input: &mut &str) -> ModalResult<FilterExpr> {
     let (_, _, low, _, _, _, high) = (
-        caseless("BETWEEN"),
+        Caseless("BETWEEN"),
         multispace1,
         parse_token_value,
         multispace1,
-        caseless("AND"),
+        Caseless("AND"),
         multispace1,
         parse_token_value,
     )
@@ -250,22 +250,22 @@ fn parse_between(input: &mut &str) -> PResult<FilterExpr> {
     Ok(FilterExpr::Between(low, high))
 }
 
-fn parse_contains(input: &mut &str) -> PResult<FilterExpr> {
+fn parse_contains(input: &mut &str) -> ModalResult<FilterExpr> {
     let (_, _, val) = ('~', multispace0, parse_rest_value).parse_next(input)?;
     Ok(FilterExpr::Contains(val))
 }
 
-fn parse_not_contains(input: &mut &str) -> PResult<FilterExpr> {
+fn parse_not_contains(input: &mut &str) -> ModalResult<FilterExpr> {
     let (_, _, val) = ("!~", multispace0, parse_rest_value).parse_next(input)?;
     Ok(FilterExpr::NotContains(val))
 }
 
-fn parse_starts_with(input: &mut &str) -> PResult<FilterExpr> {
+fn parse_starts_with(input: &mut &str) -> ModalResult<FilterExpr> {
     let (_, val) = ('^', parse_rest_value).parse_next(input)?;
     Ok(FilterExpr::StartsWith(val))
 }
 
-fn parse_comparison(input: &mut &str) -> PResult<FilterExpr> {
+fn parse_comparison(input: &mut &str) -> ModalResult<FilterExpr> {
     let op = alt((">=", "<=", "!=", "<>", "=", ">", "<")).parse_next(input)?;
     let _ = multispace0.parse_next(input)?;
     let val = parse_rest_value.parse_next(input)?;
@@ -281,7 +281,7 @@ fn parse_comparison(input: &mut &str) -> PResult<FilterExpr> {
     Ok(expr)
 }
 
-fn parse_list_item(input: &mut &str) -> PResult<String> {
+fn parse_list_item(input: &mut &str) -> ModalResult<String> {
     alt((
         delimited('\'', take_while(0.., |c| c != '\''), '\'').map(str::to_string),
         delimited('"', take_while(0.., |c| c != '"'), '"').map(str::to_string),
@@ -290,7 +290,7 @@ fn parse_list_item(input: &mut &str) -> PResult<String> {
     .parse_next(input)
 }
 
-fn parse_token_value(input: &mut &str) -> PResult<String> {
+fn parse_token_value(input: &mut &str) -> ModalResult<String> {
     alt((
         delimited('\'', take_while(0.., |c| c != '\''), '\'').map(str::to_string),
         take_while(1.., |c: char| !c.is_whitespace()).map(str::to_string),
@@ -298,7 +298,7 @@ fn parse_token_value(input: &mut &str) -> PResult<String> {
     .parse_next(input)
 }
 
-fn parse_rest_value(input: &mut &str) -> PResult<String> {
+fn parse_rest_value(input: &mut &str) -> ModalResult<String> {
     let quoted = opt(delimited('\'', take_while(0.., |c| c != '\''), '\'')).parse_next(input)?;
     if let Some(q) = quoted {
         return Ok(q.to_string());
