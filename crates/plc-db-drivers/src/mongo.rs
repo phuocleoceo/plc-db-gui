@@ -404,16 +404,15 @@ impl DbSession for MongoSession {
             .map(|s| parse_json_doc(Some(s)))
             .transpose()?;
 
-        let mut opts_builder = FindOptions::builder()
+        let opts = FindOptions::builder()
             .limit(req.limit as i64)
-            .skip(req.skip);
-        if let Some(sort_doc) = sort {
-            opts_builder = opts_builder.sort(sort_doc);
-        }
+            .skip(req.skip)
+            .sort(sort)
+            .build();
 
         let mut cursor = coll
             .find(filter.clone())
-            .with_options(opts_builder.build())
+            .with_options(opts)
             .await
             .map_err(|e| DbError::QueryFailed {
                 message: e.to_string(),

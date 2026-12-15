@@ -767,39 +767,40 @@ impl DbSession for PostgresSession {
 
                     // U-01: Stream rows via `query_raw` and stop immediately at `max_rows + 1`
                     let max_rows = limits.max_rows.map(|m| m as usize);
-                    let empty_params: [&(dyn tokio_postgres::types::ToSql + Sync); 0] = [];
-                    let stream = self
-                        .client
-                        .query_raw(&stmt, empty_params)
-                        .await
-                        .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?;
-                    pin_mut!(stream);
-
                     let mut rows: Vec<Vec<DbValue>> =
                         Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));
                     let mut has_more = false;
                     let mut hit_limit = false;
 
-                    while let Some(pg_row) = stream
-                        .try_next()
-                        .await
-                        .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?
                     {
-                        if let Some(limit) = max_rows {
-                            if rows.len() >= limit {
-                                has_more = true;
-                                hit_limit = true;
-                                break;
+                        let empty_params: [&(dyn tokio_postgres::types::ToSql + Sync); 0] = [];
+                        let stream = self
+                            .client
+                            .query_raw(&stmt, empty_params)
+                            .await
+                            .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?;
+                        pin_mut!(stream);
+
+                        while let Some(pg_row) = stream
+                            .try_next()
+                            .await
+                            .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?
+                        {
+                            if let Some(limit) = max_rows {
+                                if rows.len() >= limit {
+                                    has_more = true;
+                                    hit_limit = true;
+                                    break;
+                                }
                             }
+                            let decoded: Vec<DbValue> = (0..columns.len())
+                                .map(|idx| decode_pg_value(&pg_row, idx, true))
+                                .collect();
+                            rows.push(decoded);
                         }
-                        let decoded: Vec<DbValue> = (0..columns.len())
-                            .map(|idx| decode_pg_value(&pg_row, idx, true))
-                            .collect();
-                        rows.push(decoded);
                     }
 
-                    // Drop stream before potentially cancelling remaining server output
-                    drop(stream);
+                    // Stream is dropped above before potentially cancelling remaining server output
                     if hit_limit {
                         // Signal server to stop producing unread tuples so connection drains fast
                         self.send_cancel().await;

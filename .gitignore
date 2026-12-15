@@ -3,6 +3,7 @@ node_modules/
 target/
 dist/
 src-tauri/target/
+src-tauri/gen/schemas/
 
 # Lockfiles / local caches
 .DS_Store

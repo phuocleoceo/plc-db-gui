@@ -11,5 +11,4 @@ plc-db-core.workspace = true
 serde.workspace = true
 specta.workspace = true
 sqlformat.workspace = true
-sqlparser.workspace = true
 winnow.workspace = true

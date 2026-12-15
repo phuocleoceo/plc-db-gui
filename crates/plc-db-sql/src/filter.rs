@@ -50,14 +50,13 @@ pub fn validate_filter_expression(input: &str) -> FilterValidationResult {
     }
 }
 
+fn has_unclosed_single_quote(val: &str) -> bool {
+    let v = val.trim();
+    v.starts_with('\'') && (v.len() < 2 || !v.ends_with('\''))
+}
+
 fn detect_syntax_error(trimmed: &str) -> Option<(String, usize)> {
     let upper = trimmed.to_uppercase();
-
-    // Check unclosed single quote
-    if trimmed.chars().filter(|&c| c == '\'').count() % 2 == 1 {
-        let pos = trimmed.rfind('\'').unwrap_or(0);
-        return Some(("Unclosed single quote (') in filter value".into(), pos));
-    }
 
     // Bare comparison operators without a value
     for op in [">=", "<=", "!=", "<>", "!~", "=", ">", "<", "~", "^"] {
@@ -67,6 +66,10 @@ fn detect_syntax_error(trimmed: &str) -> Option<(String, usize)> {
                     format!("Operator '{op}' requires a value after it"),
                     op.len(),
                 ));
+            }
+            if has_unclosed_single_quote(rest) {
+                let pos = trimmed.rfind('\'').unwrap_or(op.len());
+                return Some(("Unclosed single quote (') in filter value".into(), pos));
             }
             return None;
         }
@@ -96,6 +99,11 @@ fn detect_syntax_error(trimmed: &str) -> Option<(String, usize)> {
         if !trimmed[close + 1..].trim().is_empty() {
             return Some(("Unexpected trailing characters after ')'".into(), close + 1));
         }
+        let inner = &trimmed[open + 1..close];
+        if inner.split(',').any(has_unclosed_single_quote) {
+            let pos = trimmed.rfind('\'').unwrap_or(open + 1);
+            return Some(("Unclosed single quote (') in filter value".into(), pos));
+        }
         return None;
     }
 
@@ -109,20 +117,30 @@ fn detect_syntax_error(trimmed: &str) -> Option<(String, usize)> {
             ));
         }
         let rest_upper = rest.to_uppercase();
-        if !rest_upper.contains(" AND ") {
+        let Some(and_idx) = rest_upper.find(" AND ") else {
             return Some((
                 "BETWEEN requires 'AND <upper>', e.g. BETWEEN 10 AND 20".into(),
                 trimmed.len(),
             ));
-        }
-        let parts: Vec<&str> = rest_upper.splitn(2, " AND ").collect();
-        if parts.len() < 2 || parts[0].trim().is_empty() || parts[1].trim().is_empty() {
+        };
+        let lower = rest[..and_idx].trim();
+        let upper_bound = rest[and_idx + " AND ".len()..].trim();
+        if lower.is_empty() || upper_bound.is_empty() {
             return Some((
                 "BETWEEN requires both lower and upper bounds".into(),
                 trimmed.len(),
             ));
         }
+        if has_unclosed_single_quote(lower) || has_unclosed_single_quote(upper_bound) {
+            let pos = trimmed.rfind('\'').unwrap_or("BETWEEN".len());
+            return Some(("Unclosed single quote (') in filter value".into(), pos));
+        }
         return None;
+    }
+
+    if has_unclosed_single_quote(trimmed) {
+        let pos = trimmed.rfind('\'').unwrap_or(0);
+        return Some(("Unclosed single quote (') in filter value".into(), pos));
     }
 
     None

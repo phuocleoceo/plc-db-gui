@@ -30,6 +30,11 @@ const SYNTAX_TEMPLATES = [
   { label: "BETWEEN a AND b", template: "BETWEEN 1 AND 10" },
 ];
 
+function hasUnclosedSingleQuote(val: string): boolean {
+  const v = val.trim();
+  return v.startsWith("'") && (v.length < 2 || !v.endsWith("'"));
+}
+
 /**
  * Mirrors Rust `plc_db_sql::validate_filter_expression` for instant inline feedback
  * without IPC latency, blocking invalid filters from being applied (U-24).
@@ -39,15 +44,6 @@ export function validateFilterClient(input: string): FilterError | null {
   if (!trimmed) return null;
   const upper = trimmed.toUpperCase();
 
-  // Unclosed single quote
-  const singleQuotes = (trimmed.match(/'/g) ?? []).length;
-  if (singleQuotes % 2 === 1) {
-    return {
-      message: "Unclosed single quote (')",
-      position: trimmed.lastIndexOf("'"),
-    };
-  }
-
   for (const op of [">=", "<=", "!=", "<>", "!~", "=", ">", "<", "~", "^"]) {
     if (trimmed.startsWith(op)) {
       const rest = trimmed.slice(op.length).trim();
@@ -55,6 +51,12 @@ export function validateFilterClient(input: string): FilterError | null {
         return {
           message: `Operator '${op}' requires a value`,
           position: op.length,
+        };
+      }
+      if (hasUnclosedSingleQuote(rest)) {
+        return {
+          message: "Unclosed single quote (')",
+          position: trimmed.lastIndexOf("'"),
         };
       }
       return null;
@@ -83,6 +85,12 @@ export function validateFilterClient(input: string): FilterError | null {
     if (trimmed.slice(close + 1).trim()) {
       return { message: "Unexpected characters after ')'", position: close + 1 };
     }
+    if (trimmed.slice(open + 1, close).split(",").some(hasUnclosedSingleQuote)) {
+      return {
+        message: "Unclosed single quote (')",
+        position: trimmed.lastIndexOf("'"),
+      };
+    }
     return null;
   }
 
@@ -101,7 +109,20 @@ export function validateFilterClient(input: string): FilterError | null {
     if (!low || !high) {
       return { message: "BETWEEN requires both lower and upper bounds", position: trimmed.length };
     }
+    if (hasUnclosedSingleQuote(low) || hasUnclosedSingleQuote(high)) {
+      return {
+        message: "Unclosed single quote (')",
+        position: trimmed.lastIndexOf("'"),
+      };
+    }
     return null;
+  }
+
+  if (hasUnclosedSingleQuote(trimmed)) {
+    return {
+      message: "Unclosed single quote (')",
+      position: trimmed.lastIndexOf("'"),
+    };
   }
 
   return null;

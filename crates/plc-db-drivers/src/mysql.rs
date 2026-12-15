@@ -612,7 +612,7 @@ impl DbSession for MySqlSession {
 
                 if cols_meta.is_empty() {
                     let affected = result_set.affected_rows();
-                    result_set.drop_result().await.map_err(map_mysql_err)?;
+                    let _ = result_set.collect::<Row>().await.map_err(map_mysql_err)?;
                     results.push(QueryResult {
                         columns: vec![],
                         rows: vec![],
@@ -650,16 +650,6 @@ impl DbSession for MySqlSession {
                         }
                     }
 
-                    if has_more {
-                        let kp = self.pool.clone();
-                        tokio::spawn(async move {
-                            if let Ok(mut killer) = kp.get_conn().await {
-                                let _ = killer.query_drop(format!("KILL QUERY {conn_id}")).await;
-                            }
-                        });
-                        let _ = result_set.drop_result().await;
-                    }
-
                     results.push(QueryResult {
                         columns: cols_meta,
                         rows,
@@ -671,6 +661,17 @@ impl DbSession for MySqlSession {
                         message: None,
                         result_id: None,
                     });
+
+                    if has_more {
+                        let kp = self.pool.clone();
+                        tokio::spawn(async move {
+                            if let Ok(mut killer) = kp.get_conn().await {
+                                let _ = killer.query_drop(format!("KILL QUERY {conn_id}")).await;
+                            }
+                        });
+                        let _ = result_set.drop_result().await;
+                        return Ok(results);
+                    }
                 }
             }
             if results.is_empty() {
@@ -767,7 +768,7 @@ impl DbSession for MySqlSession {
                 let _ = tx.rollback().await;
                 return Err(map_mysql_err(err));
             }
-            total += tx.affected_rows().unwrap_or(0);
+            total += tx.affected_rows();
         }
         tx.commit().await.map_err(map_mysql_err)?;
         Ok(total)

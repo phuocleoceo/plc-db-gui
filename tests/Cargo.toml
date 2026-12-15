@@ -8,6 +8,9 @@ publish = false
 [dependencies]
 chrono.workspace = true
 plc-db-core.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
 plc-db-drivers.workspace = true
 plc-db-io.workspace = true
 plc-db-sql.workspace = true
@@ -18,4 +21,3 @@ testcontainers.workspace = true
 testcontainers-modules.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-uuid.workspace = true

@@ -10,7 +10,6 @@ use plc_db_core::{
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
 };
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem, Row};
@@ -466,7 +465,6 @@ impl DbSession for MssqlSession {
             let mut current_cols: Option<Vec<ColumnMeta>> = None;
             let mut current_rows: Vec<Vec<DbValue>> = Vec::new();
             let mut current_has_more = false;
-            let mut skip_rest_of_set = false;
 
             while let Some(item) = stream.try_next().await.map_err(map_tds_err)? {
                 match item {
@@ -484,7 +482,6 @@ impl DbSession for MssqlSession {
                                 result_id: None,
                             });
                             current_has_more = false;
-                            skip_rest_of_set = false;
                         }
                         current_cols = Some(
                             meta.columns()
@@ -501,9 +498,6 @@ impl DbSession for MssqlSession {
                         );
                     }
                     QueryItem::Row(row) => {
-                        if skip_rest_of_set {
-                            continue;
-                        }
                         if current_cols.is_none() {
                             current_cols = Some(
                                 row.columns()
@@ -522,7 +516,6 @@ impl DbSession for MssqlSession {
                         if let Some(limit) = max_rows {
                             if current_rows.len() >= limit {
                                 current_has_more = true;
-                                skip_rest_of_set = true;
                                 break;
                             }
                         }
@@ -738,7 +731,7 @@ impl DbSession for MssqlSession {
                             }
                         }
                     }
-                }
+                };
             }
         }
 

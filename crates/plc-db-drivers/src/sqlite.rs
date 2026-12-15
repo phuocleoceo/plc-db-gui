@@ -175,7 +175,7 @@ fn run_query_sync(
         }
     })? {
         stepped += 1;
-        if stepped % 256 == 0 && cancel.is_cancelled() {
+        if stepped.is_multiple_of(256) && cancel.is_cancelled() {
             return Err(DbError::Cancelled);
         }
         if let Some(limit) = max_rows {
@@ -802,12 +802,12 @@ impl DbSession for SqliteSession {
             }
         });
 
-        let res = tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || -> DbResult<Result<i64, rusqlite::Error>> {
             let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
-            guard.query_row(&count_sql, [], |r| r.get::<_, i64>(0))
+            Ok(guard.query_row(&count_sql, [], |r| r.get::<_, i64>(0)))
         })
         .await
-        .map_err(|e| DbError::Internal(e.to_string()))?;
+        .map_err(|e| DbError::Internal(e.to_string()))??;
         timer.abort();
 
         match res {

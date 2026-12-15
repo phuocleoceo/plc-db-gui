@@ -38,7 +38,7 @@ impl ServerCertVerifier for NoCertificateVerification {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -52,7 +52,11 @@ pub fn build_rustls_config(ssl: &SslConfig) -> DbResult<ClientConfig> {
         let _ = roots.add(cert);
     }
 
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(map_tls_err)?
+        .with_root_certificates(roots);
     let mut config = builder.with_no_client_auth();
 
     if ssl.accept_invalid_certs {
@@ -66,7 +70,7 @@ pub fn build_rustls_config(ssl: &SslConfig) -> DbResult<ClientConfig> {
 
 #[allow(dead_code)]
 pub fn ensure_crypto_provider() -> DbResult<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     Ok(())
 }
 
