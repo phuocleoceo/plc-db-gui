@@ -604,7 +604,9 @@ impl DbSession for PostgresSession {
                     .await
                     .map_err(pg_error_to_db_error)?;
                 let def: String = row.get(0);
-                Ok(format!("CREATE OR REPLACE VIEW \"{target_schema}\".\"{name}\" AS\n{def}"))
+                Ok(format!(
+                    "CREATE OR REPLACE VIEW \"{target_schema}\".\"{name}\" AS\n{def}"
+                ))
             }
             _ => {
                 let structure = self.get_table_structure(Some(target_schema), name).await?;
@@ -615,7 +617,10 @@ impl DbSession for PostgresSession {
                     foreign_keys: structure.foreign_keys,
                     indexes: structure.indexes,
                 };
-                Ok(plc_db_sql::build_create_table_sql(&spec, SqlDialect::Postgres).join(";\n") + ";")
+                Ok(
+                    plc_db_sql::build_create_table_sql(&spec, SqlDialect::Postgres).join(";\n")
+                        + ";",
+                )
             }
         }
     }
@@ -666,7 +671,12 @@ impl DbSession for PostgresSession {
             })
             .collect();
 
-        let table_hashes = self.schema_fingerprints(database).await.ok().flatten().unwrap_or_default();
+        let table_hashes = self
+            .schema_fingerprints(database)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
 
         Ok(SchemaCache {
             database: database.map(ToString::to_string),
@@ -1096,7 +1106,9 @@ impl DbSession for PostgresSession {
         if begin_ok {
             let _ = self
                 .client
-                .batch_execute(&format!("SET LOCAL statement_timeout = '{timeout_clamped}ms'"))
+                .batch_execute(&format!(
+                    "SET LOCAL statement_timeout = '{timeout_clamped}ms'"
+                ))
                 .await;
         }
         let res = self.client.query_one(&count_sql, &[]).await;

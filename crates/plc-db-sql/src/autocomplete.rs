@@ -13,11 +13,46 @@ pub struct SqlCompletionItem {
 }
 
 const SQL_KEYWORDS: &[&str] = &[
-    "SELECT", "FROM", "WHERE", "JOIN", "LEFT JOIN", "INNER JOIN", "RIGHT JOIN", "ON", "GROUP BY",
-    "ORDER BY", "HAVING", "LIMIT", "OFFSET", "INSERT INTO", "VALUES", "UPDATE", "SET",
-    "DELETE FROM", "CREATE TABLE", "ALTER TABLE", "DROP TABLE", "DISTINCT", "AS", "AND", "OR",
-    "NOT", "IN", "IS NULL", "IS NOT NULL", "BETWEEN", "LIKE", "ILIKE", "CASE", "WHEN", "THEN",
-    "ELSE", "END", "UNION ALL", "WITH", "EXPLAIN",
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "JOIN",
+    "LEFT JOIN",
+    "INNER JOIN",
+    "RIGHT JOIN",
+    "ON",
+    "GROUP BY",
+    "ORDER BY",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "INSERT INTO",
+    "VALUES",
+    "UPDATE",
+    "SET",
+    "DELETE FROM",
+    "CREATE TABLE",
+    "ALTER TABLE",
+    "DROP TABLE",
+    "DISTINCT",
+    "AS",
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "IS NULL",
+    "IS NOT NULL",
+    "BETWEEN",
+    "LIKE",
+    "ILIKE",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "UNION ALL",
+    "WITH",
+    "EXPLAIN",
 ];
 
 /// Context-aware SQL autocomplete helper that parses aliases in the query
@@ -72,7 +107,10 @@ pub fn suggest_completions(
     }
 
     let prev_keyword = last_sql_keyword(prefix);
-    let expect_table = matches!(prev_keyword.as_deref(), Some("FROM" | "JOIN" | "INTO" | "UPDATE"));
+    let expect_table = matches!(
+        prev_keyword.as_deref(),
+        Some("FROM" | "JOIN" | "INTO" | "UPDATE")
+    );
 
     for table in &schema.tables {
         items.push(SqlCompletionItem {
@@ -168,6 +206,16 @@ fn extract_table_aliases(sql: &str) -> HashMap<String, String> {
 fn is_clause_keyword(tok: &str) -> bool {
     matches!(
         tok.to_uppercase().as_str(),
-        "WHERE" | "ON" | "JOIN" | "LEFT" | "RIGHT" | "INNER" | "OUTER" | "GROUP" | "ORDER" | "LIMIT" | "SET"
+        "WHERE"
+            | "ON"
+            | "JOIN"
+            | "LEFT"
+            | "RIGHT"
+            | "INNER"
+            | "OUTER"
+            | "GROUP"
+            | "ORDER"
+            | "LIMIT"
+            | "SET"
     )
 }

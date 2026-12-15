@@ -420,7 +420,11 @@ impl DbSession for RedisSession {
             "string" => {
                 let s: String = conn.get(key).await.unwrap_or_default();
                 let len = s.len() as u64;
-                (RedisKeyType::String, RedisValuePayload::String(s), Some(len))
+                (
+                    RedisKeyType::String,
+                    RedisValuePayload::String(s),
+                    Some(len),
+                )
             }
             "hash" => {
                 let map: Vec<(String, String)> = conn.hgetall(key).await.unwrap_or_default();
@@ -430,7 +434,11 @@ impl DbSession for RedisSession {
             "list" => {
                 let items: Vec<String> = conn.lrange(key, 0, 999).await.unwrap_or_default();
                 let len = items.len() as u64;
-                (RedisKeyType::List, RedisValuePayload::List(items), Some(len))
+                (
+                    RedisKeyType::List,
+                    RedisValuePayload::List(items),
+                    Some(len),
+                )
             }
             "set" => {
                 let items: Vec<String> = conn.smembers(key).await.unwrap_or_default();
@@ -438,10 +446,16 @@ impl DbSession for RedisSession {
                 (RedisKeyType::Set, RedisValuePayload::Set(items), Some(len))
             }
             "zset" => {
-                let items: Vec<(String, f64)> =
-                    conn.zrange_withscores(key, 0, 999).await.unwrap_or_default();
+                let items: Vec<(String, f64)> = conn
+                    .zrange_withscores(key, 0, 999)
+                    .await
+                    .unwrap_or_default();
                 let len = items.len() as u64;
-                (RedisKeyType::ZSet, RedisValuePayload::ZSet(items), Some(len))
+                (
+                    RedisKeyType::ZSet,
+                    RedisValuePayload::ZSet(items),
+                    Some(len),
+                )
             }
             _ => (
                 RedisKeyType::Unknown,
@@ -473,28 +487,24 @@ impl DbSession for RedisSession {
         let mut conn = self.conn.clone();
         match value {
             RedisValuePayload::String(s) => {
-                let _: () = conn
-                    .set(key, s)
-                    .await
-                    .map_err(|e| DbError::QueryFailed {
-                        message: e.to_string(),
-                        line: None,
-                        col: None,
-                        detail: None,
-                    })?;
+                let _: () = conn.set(key, s).await.map_err(|e| DbError::QueryFailed {
+                    message: e.to_string(),
+                    line: None,
+                    col: None,
+                    detail: None,
+                })?;
             }
             RedisValuePayload::Hash(entries) => {
                 let _: () = conn.del(key).await.unwrap_or(());
                 if !entries.is_empty() {
-                    let _: () = conn
-                        .hset_multiple(key, entries)
-                        .await
-                        .map_err(|e| DbError::QueryFailed {
+                    let _: () = conn.hset_multiple(key, entries).await.map_err(|e| {
+                        DbError::QueryFailed {
                             message: e.to_string(),
                             line: None,
                             col: None,
                             detail: None,
-                        })?;
+                        }
+                    })?;
                 }
             }
             RedisValuePayload::List(items) => {
@@ -528,15 +538,15 @@ impl DbSession for RedisSession {
             RedisValuePayload::ZSet(items) => {
                 let _: () = conn.del(key).await.unwrap_or(());
                 for (member, score) in items {
-                    let _: () = conn
-                        .zadd(key, member, *score)
-                        .await
-                        .map_err(|e| DbError::QueryFailed {
-                            message: e.to_string(),
-                            line: None,
-                            col: None,
-                            detail: None,
-                        })?;
+                    let _: () =
+                        conn.zadd(key, member, *score)
+                            .await
+                            .map_err(|e| DbError::QueryFailed {
+                                message: e.to_string(),
+                                line: None,
+                                col: None,
+                                detail: None,
+                            })?;
                 }
             }
         }

@@ -94,10 +94,7 @@ fn detect_syntax_error(trimmed: &str) -> Option<(String, usize)> {
             return Some(("IN (...) list cannot be empty".into(), open + 1));
         }
         if !trimmed[close + 1..].trim().is_empty() {
-            return Some((
-                "Unexpected trailing characters after ')'".into(),
-                close + 1,
-            ));
+            return Some(("Unexpected trailing characters after ')'".into(), close + 1));
         }
         return None;
     }
@@ -414,11 +411,23 @@ mod tests {
 
     #[test]
     fn parses_excel_like_filters() {
-        assert_eq!(parse_filter_expression("=42").unwrap(), FilterExpr::Eq("42".into()));
-        assert_eq!(parse_filter_expression(">100").unwrap(), FilterExpr::Gt("100".into()));
-        assert_eq!(parse_filter_expression("~alice").unwrap(), FilterExpr::Contains("alice".into()));
+        assert_eq!(
+            parse_filter_expression("=42").unwrap(),
+            FilterExpr::Eq("42".into())
+        );
+        assert_eq!(
+            parse_filter_expression(">100").unwrap(),
+            FilterExpr::Gt("100".into())
+        );
+        assert_eq!(
+            parse_filter_expression("~alice").unwrap(),
+            FilterExpr::Contains("alice".into())
+        );
         assert_eq!(parse_filter_expression("NULL").unwrap(), FilterExpr::IsNull);
-        assert_eq!(parse_filter_expression("NOT NULL").unwrap(), FilterExpr::IsNotNull);
+        assert_eq!(
+            parse_filter_expression("NOT NULL").unwrap(),
+            FilterExpr::IsNotNull
+        );
         assert_eq!(
             parse_filter_expression("IN (1, 2, 'three')").unwrap(),
             FilterExpr::In(vec!["1".into(), "2".into(), "three".into()])

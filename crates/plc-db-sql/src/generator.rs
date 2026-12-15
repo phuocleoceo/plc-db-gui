@@ -16,7 +16,16 @@ pub fn build_select_page_sql(
     offset: u64,
     dialect: SqlDialect,
 ) -> String {
-    build_select_page_sql_with_keyset(schema, table, where_clause, sorts, limit, offset, None, dialect)
+    build_select_page_sql_with_keyset(
+        schema,
+        table,
+        where_clause,
+        sorts,
+        limit,
+        offset,
+        None,
+        dialect,
+    )
 }
 
 /// Builds a paginated `SELECT` query using keyset pagination (`WHERE (pk) > (:last) LIMIT n`)
@@ -105,7 +114,11 @@ fn build_keyset_predicate(cursor: &KeysetCursor, dialect: SqlDialect) -> Option<
         if cursor.values.iter().any(DbValue::is_null) {
             return None;
         }
-        let cols: Vec<String> = cursor.columns.iter().map(|c| dialect.quote_ident(c)).collect();
+        let cols: Vec<String> = cursor
+            .columns
+            .iter()
+            .map(|c| dialect.quote_ident(c))
+            .collect();
         let vals: Vec<String> = cursor
             .values
             .iter()

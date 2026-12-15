@@ -61,9 +61,7 @@ where
                 total_bytes: Some(total_bytes),
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 status: IoJobStatus::Cancelled,
-                message: Some(format!(
-                    "Stopped after {statements_executed} statements"
-                )),
+                message: Some(format!("Stopped after {statements_executed} statements")),
                 error: None,
             };
             on_progress(evt.clone());

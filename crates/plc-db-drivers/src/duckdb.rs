@@ -283,12 +283,14 @@ impl DbSession for DuckDbSession {
         tokio::task::spawn_blocking(move || {
             let start = Instant::now();
             let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
-            let mut stmt = guard.prepare(&sql_owned).map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })?;
+            let mut stmt = guard
+                .prepare(&sql_owned)
+                .map_err(|e| DbError::QueryFailed {
+                    message: e.to_string(),
+                    line: None,
+                    col: None,
+                    detail: None,
+                })?;
             let mut rows = stmt.query([]).map_err(|e| DbError::QueryFailed {
                 message: e.to_string(),
                 line: None,

@@ -300,12 +300,7 @@ impl ResultStore {
     ) -> DbResult<String> {
         let handle = self.get_buffer_handle(result_id).await?;
         let guard = handle.lock().await;
-        format_result_ranges(
-            &guard,
-            ranges,
-            format,
-            table_name.unwrap_or("result"),
-        )
+        format_result_ranges(&guard, ranges, format, table_name.unwrap_or("result"))
     }
 }
 
@@ -440,7 +435,13 @@ fn format_result_ranges(
             out.push_str("| ");
             out.push_str(&col_names.join(" | "));
             out.push_str(" |\n| ");
-            out.push_str(&col_names.iter().map(|_| "---").collect::<Vec<_>>().join(" | "));
+            out.push_str(
+                &col_names
+                    .iter()
+                    .map(|_| "---")
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            );
             out.push_str(" |\n");
             for (start, end) in merged {
                 let mut pos = start;

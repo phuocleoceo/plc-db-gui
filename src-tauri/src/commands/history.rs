@@ -15,7 +15,11 @@ pub async fn list_query_history(
 ) -> Result<Vec<QueryHistoryEntry>, ErrorPayload> {
     state
         .store
-        .list_history(search.as_deref(), connection_id.as_deref(), limit.unwrap_or(200))
+        .list_history(
+            search.as_deref(),
+            connection_id.as_deref(),
+            limit.unwrap_or(200),
+        )
         .map_err(Into::into)
 }
 

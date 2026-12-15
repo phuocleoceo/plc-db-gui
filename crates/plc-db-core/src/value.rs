@@ -153,8 +153,9 @@ impl DbValue {
             | Self::Time(s)
             | Self::Timestamp(s)
             | Self::Uuid(s) => serde_json::Value::String(s.clone()),
-            Self::Json(s) => serde_json::from_str(s)
-                .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
+            Self::Json(s) => {
+                serde_json::from_str(s).unwrap_or_else(|_| serde_json::Value::String(s.clone()))
+            }
             Self::Bytes { base64, .. } => serde_json::Value::String(base64.clone()),
             Self::Array(items) => {
                 serde_json::Value::Array(items.iter().map(Self::to_json_value).collect())

@@ -167,11 +167,7 @@ pub trait DbSession: Send + Sync {
     // Redis-specific optional operations (Phase 4)
     // -----------------------------------------------------------------------
 
-    async fn redis_scan_keys(
-        &self,
-        _pattern: &str,
-        _count: u32,
-    ) -> DbResult<Vec<RedisKeyInfo>> {
+    async fn redis_scan_keys(&self, _pattern: &str, _count: u32) -> DbResult<Vec<RedisKeyInfo>> {
         Err(DbError::Unsupported {
             engine: self.engine().display_name().into(),
             operation: "redis_scan_keys".into(),
@@ -215,10 +211,7 @@ pub trait DbSession: Send + Sync {
         })
     }
 
-    async fn mongo_find_documents(
-        &self,
-        _req: &MongoQueryRequest,
-    ) -> DbResult<MongoDocumentsPage> {
+    async fn mongo_find_documents(&self, _req: &MongoQueryRequest) -> DbResult<MongoDocumentsPage> {
         Err(DbError::Unsupported {
             engine: self.engine().display_name().into(),
             operation: "mongo_find_documents".into(),

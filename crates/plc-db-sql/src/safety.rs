@@ -85,7 +85,15 @@ pub fn is_read_only_sql_statement(sql: &str) -> bool {
         .unwrap_or("");
     matches!(
         first_word,
-        "SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "PRAGMA" | "DESCRIBE" | "DESC" | "VALUES" | "TABLE"
+        "SELECT"
+            | "WITH"
+            | "SHOW"
+            | "EXPLAIN"
+            | "PRAGMA"
+            | "DESCRIBE"
+            | "DESC"
+            | "VALUES"
+            | "TABLE"
     ) && !contains_write_keyword_in_cte(&upper)
 }
 
@@ -94,7 +102,15 @@ fn contains_write_keyword_in_cte(upper: &str) -> bool {
         return false;
     }
     // Block data-modifying CTEs like `WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x`
-    for kw in [" INSERT ", " UPDATE ", " DELETE ", " MERGE ", " DROP ", " TRUNCATE ", " ALTER "] {
+    for kw in [
+        " INSERT ",
+        " UPDATE ",
+        " DELETE ",
+        " MERGE ",
+        " DROP ",
+        " TRUNCATE ",
+        " ALTER ",
+    ] {
         if upper.contains(kw) || upper.contains(&format!("({}", kw.trim_start())) {
             return true;
         }
@@ -211,7 +227,10 @@ mod tests {
         assert!(res.is_dangerous);
         assert_eq!(res.warnings.len(), 3);
         assert_eq!(res.warnings[0].target_object.as_deref(), Some("users"));
-        assert_eq!(res.warnings[2].target_object.as_deref(), Some("public.logs"));
+        assert_eq!(
+            res.warnings[2].target_object.as_deref(),
+            Some("public.logs")
+        );
 
         let safe = check_dangerous_sql(
             "DELETE FROM users WHERE id = 1; UPDATE orders SET status='x' WHERE id = 2;",
@@ -222,9 +241,17 @@ mod tests {
 
     #[test]
     fn read_only_check_strips_comments_and_blocks_modifying_ctes() {
-        assert!(is_read_only_sql_statement("-- comment\nSELECT * FROM users"));
-        assert!(is_read_only_sql_statement("/* block */ WITH a AS (SELECT 1) SELECT * FROM a"));
-        assert!(!is_read_only_sql_statement("-- comment\nDELETE FROM users WHERE id = 1"));
-        assert!(!is_read_only_sql_statement("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d"));
+        assert!(is_read_only_sql_statement(
+            "-- comment\nSELECT * FROM users"
+        ));
+        assert!(is_read_only_sql_statement(
+            "/* block */ WITH a AS (SELECT 1) SELECT * FROM a"
+        ));
+        assert!(!is_read_only_sql_statement(
+            "-- comment\nDELETE FROM users WHERE id = 1"
+        ));
+        assert!(!is_read_only_sql_statement(
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d"
+        ));
     }
 }

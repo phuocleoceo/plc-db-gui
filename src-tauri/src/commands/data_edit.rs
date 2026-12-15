@@ -1,7 +1,5 @@
 use crate::state::AppState;
-use plc_db_core::{
-    ChangesetCommitResult, ChangesetPreview, DbError, ErrorPayload, TableChangeSet,
-};
+use plc_db_core::{ChangesetCommitResult, ChangesetPreview, DbError, ErrorPayload, TableChangeSet};
 use plc_db_sql::{build_changeset_preview, SqlDialect};
 use std::time::Instant;
 use tauri::State;

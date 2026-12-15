@@ -180,7 +180,8 @@ impl ConnectionConfig {
     /// Returns a sanitized clone with all plaintext secrets stripped for UI / disk storage.
     pub fn sanitized(&self) -> Self {
         let mut copy = self.clone();
-        copy.has_password = copy.has_password || copy.password.as_ref().is_some_and(|p| !p.is_empty());
+        copy.has_password =
+            copy.has_password || copy.password.as_ref().is_some_and(|p| !p.is_empty());
         copy.password = None;
         if let Some(ssh) = copy.ssh_tunnel.as_mut() {
             ssh.password = None;

@@ -114,7 +114,11 @@ fn tds_col_to_db_value(col: &ColumnData<'_>) -> DbValue {
 
 fn row_to_values(row: &Row) -> Vec<DbValue> {
     (0..row.len())
-        .map(|i| row.try_get_data(i).map(tds_col_to_db_value).unwrap_or(DbValue::Null))
+        .map(|i| {
+            row.try_get_data(i)
+                .map(tds_col_to_db_value)
+                .unwrap_or(DbValue::Null)
+        })
         .collect()
 }
 
@@ -433,7 +437,9 @@ impl DbSession for MssqlSession {
             }
         }
         Ok(SchemaCache {
-            database: database.or(self.database.as_deref()).map(ToString::to_string),
+            database: database
+                .or(self.database.as_deref())
+                .map(ToString::to_string),
             schemas: vec!["dbo".into()],
             tables: cached,
             version: 1,
@@ -623,8 +629,7 @@ impl DbSession for MssqlSession {
             let tuples: Vec<String> = chunk
                 .iter()
                 .map(|r| {
-                    let vals: Vec<String> =
-                        r.iter().map(|v| dialect.format_literal(v)).collect();
+                    let vals: Vec<String> = r.iter().map(|v| dialect.format_literal(v)).collect();
                     format!("({})", vals.join(", "))
                 })
                 .collect();
@@ -748,7 +753,11 @@ impl DbSession for MssqlSession {
             let rows = stream.into_first_result().await.map_err(map_tds_err)?;
             let cnt = rows
                 .first()
-                .and_then(|r| r.get::<i32, _>(0).map(i64::from).or_else(|| r.get::<i64, _>(0)))
+                .and_then(|r| {
+                    r.get::<i32, _>(0)
+                        .map(i64::from)
+                        .or_else(|| r.get::<i64, _>(0))
+                })
                 .unwrap_or(0);
             Ok::<u64, DbError>(cnt.max(0) as u64)
         };

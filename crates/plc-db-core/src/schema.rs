@@ -180,34 +180,15 @@ pub struct TableAlterSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum TableAlterOp {
-    RenameTable {
-        new_name: String,
-    },
-    AddColumn {
-        column: ColumnDef,
-    },
-    DropColumn {
-        name: String,
-    },
-    RenameColumn {
-        old_name: String,
-        new_name: String,
-    },
-    AlterColumn {
-        column: ColumnDef,
-    },
-    AddIndex {
-        index: IndexDef,
-    },
-    DropIndex {
-        name: String,
-    },
-    AddForeignKey {
-        fk: ForeignKeyDef,
-    },
-    DropForeignKey {
-        name: String,
-    },
+    RenameTable { new_name: String },
+    AddColumn { column: ColumnDef },
+    DropColumn { name: String },
+    RenameColumn { old_name: String, new_name: String },
+    AlterColumn { column: ColumnDef },
+    AddIndex { index: IndexDef },
+    DropIndex { name: String },
+    AddForeignKey { fk: ForeignKeyDef },
+    DropForeignKey { name: String },
 }
 
 // ---------------------------------------------------------------------------

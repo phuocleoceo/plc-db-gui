@@ -267,7 +267,11 @@ pub async fn get_result_rows(
 ) -> Result<ResultRowsPage, ErrorPayload> {
     state
         .result_store
-        .get_rows(&result_id, offset as usize, (limit as usize).clamp(1, 5_000))
+        .get_rows(
+            &result_id,
+            offset as usize,
+            (limit as usize).clamp(1, 5_000),
+        )
         .await
         .map_err(Into::into)
 }
@@ -380,8 +384,7 @@ pub async fn query_table_page(
         .await
         .map_err(ErrorPayload::from)?;
     let dialect = SqlDialect::from(session.engine());
-    let where_clause =
-        build_where_clause(&request.filters, dialect).map_err(ErrorPayload::from)?;
+    let where_clause = build_where_clause(&request.filters, dialect).map_err(ErrorPayload::from)?;
     let order_by = build_order_by_clause(&request.sorts, dialect);
 
     let cancel = state.register_execution(&execution_id).await;

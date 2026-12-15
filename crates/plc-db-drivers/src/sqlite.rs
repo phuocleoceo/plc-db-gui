@@ -65,8 +65,7 @@ impl DbDriver for SqliteDriver {
 
 fn open_sqlite_connection(path: &str, read_only: bool) -> DbResult<Connection> {
     if path == ":memory:" {
-        return Connection::open_in_memory()
-            .map_err(|e| DbError::ConnectionFailed(e.to_string()));
+        return Connection::open_in_memory().map_err(|e| DbError::ConnectionFailed(e.to_string()));
     }
     let flags = if read_only {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI
@@ -342,7 +341,9 @@ impl DbSession for SqliteSession {
     ) -> DbResult<TableStructure> {
         let conn = Arc::clone(&self.conn);
         let table_name = table.to_string();
-        let schema_name = schema.map(ToString::to_string).or_else(|| Some("main".into()));
+        let schema_name = schema
+            .map(ToString::to_string)
+            .or_else(|| Some("main".into()));
 
         tokio::task::spawn_blocking(move || {
             let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
@@ -524,7 +525,12 @@ impl DbSession for SqliteSession {
                 });
             }
         }
-        let table_hashes = self.schema_fingerprints(None).await.ok().flatten().unwrap_or_default();
+        let table_hashes = self
+            .schema_fingerprints(None)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         Ok(SchemaCache {
             database: Some("main".into()),
             schemas: vec!["main".into()],
@@ -602,14 +608,12 @@ impl DbSession for SqliteSession {
         let stmts = statements.to_vec();
         tokio::task::spawn_blocking(move || {
             let mut guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
-            let tx = guard
-                .transaction()
-                .map_err(|e| DbError::QueryFailed {
-                    message: e.to_string(),
-                    line: None,
-                    col: None,
-                    detail: None,
-                })?;
+            let tx = guard.transaction().map_err(|e| DbError::QueryFailed {
+                message: e.to_string(),
+                line: None,
+                col: None,
+                detail: None,
+            })?;
             let mut total = 0u64;
             for sql in &stmts {
                 let n = tx.execute(sql, []).map_err(|e| DbError::QueryFailed {
@@ -656,8 +660,7 @@ impl DbSession for SqliteSession {
             let tuples: Vec<String> = chunk
                 .iter()
                 .map(|r| {
-                    let vals: Vec<String> =
-                        r.iter().map(|v| dialect.format_literal(v)).collect();
+                    let vals: Vec<String> = r.iter().map(|v| dialect.format_literal(v)).collect();
                     format!("({})", vals.join(", "))
                 })
                 .collect();

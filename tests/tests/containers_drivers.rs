@@ -8,7 +8,10 @@ use plc_db_core::{
     DatabaseEngine, DbDriver, DbValue, FetchLimits, MongoQueryRequest, RedisValuePayload,
 };
 use plc_db_drivers::{
-    mongo::MongoDriver, mssql::MssqlDriver, mysql::MySqlDriver, postgres::PostgresDriver,
+    mongo::MongoDriver,
+    mssql::MssqlDriver,
+    mysql::MySqlDriver,
+    postgres::PostgresDriver,
     redis::{build_redis_key_tree, RedisDriver},
 };
 use plc_db_tests::make_test_config;
@@ -98,7 +101,8 @@ async fn mysql_driver_integration() {
     session
         .execute_transaction(
             &[
-                "CREATE TABLE IF NOT EXISTS my_items (id BIGINT PRIMARY KEY, title VARCHAR(100))".into(),
+                "CREATE TABLE IF NOT EXISTS my_items (id BIGINT PRIMARY KEY, title VARCHAR(100))"
+                    .into(),
                 "INSERT INTO my_items VALUES (1, 'Hello MySQL')".into(),
             ],
             cancel.clone(),

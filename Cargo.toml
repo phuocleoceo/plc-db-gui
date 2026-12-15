@@ -15,8 +15,6 @@ members = [
 version = "1.0.0"
 edition = "2021"
 license = "MIT"
-authors = ["plc-db-gui contributors"]
-repository = "https://github.com/plc-db-gui/plc-db-gui"
 
 [workspace.dependencies]
 # Internal crates
@@ -42,7 +40,6 @@ tauri-specta = { version = "2.0.0-rc.20", features = ["derive", "typescript"] }
 
 # Error & Logging
 thiserror = "2.0"
-anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 tracing-appender = "0.2"
@@ -75,8 +72,8 @@ duckdb = { version = "1.1", features = ["bundled"] }
 # TLS & SSH (100% pure Rust)
 rustls = { version = "0.23", features = ["ring"] }
 rustls-native-certs = "0.8"
-russh = "0.47"
-russh-keys = "0.47"
+russh = "0.46"
+russh-keys = "0.46"
 
 # Local storage & security
 directories = "5.0"

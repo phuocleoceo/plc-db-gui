@@ -172,11 +172,7 @@ pub async fn get_schema_cache(
                     .tables
                     .into_iter()
                     .map(|t| {
-                        let key = format!(
-                            "{}.{}",
-                            t.schema.as_deref().unwrap_or("main"),
-                            t.name
-                        );
+                        let key = format!("{}.{}", t.schema.as_deref().unwrap_or("main"), t.name);
                         (key, t)
                     })
                     .collect();
@@ -231,10 +227,8 @@ pub async fn get_schema_cache(
                 let mut tables: Vec<CachedTableMeta> = by_key.into_values().collect();
                 tables.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
 
-                let mut schemas_set: Vec<String> = tables
-                    .iter()
-                    .filter_map(|t| t.schema.clone())
-                    .collect();
+                let mut schemas_set: Vec<String> =
+                    tables.iter().filter_map(|t| t.schema.clone()).collect();
                 schemas_set.sort();
                 schemas_set.dedup();
 

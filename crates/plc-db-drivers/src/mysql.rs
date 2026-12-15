@@ -129,7 +129,9 @@ fn mysql_val_to_db_value(val: Value, truncate_large: bool) -> DbValue {
 
 fn map_mysql_err(err: mysql_async::Error) -> DbError {
     let msg = err.to_string();
-    if msg.contains("Query execution was interrupted") || msg.contains("maximum statement execution time exceeded") {
+    if msg.contains("Query execution was interrupted")
+        || msg.contains("maximum statement execution time exceeded")
+    {
         return DbError::Cancelled;
     }
     let line = extract_mysql_line(&msg);
@@ -176,7 +178,10 @@ impl DbSession for MySqlSession {
             .get_conn()
             .await
             .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
-        let ver: Option<String> = conn.query_first("SELECT VERSION()").await.map_err(map_mysql_err)?;
+        let ver: Option<String> = conn
+            .query_first("SELECT VERSION()")
+            .await
+            .map_err(map_mysql_err)?;
         Ok(ver.unwrap_or_else(|| "MySQL".into()))
     }
 
@@ -275,7 +280,10 @@ impl DbSession for MySqlSession {
         database: Option<&str>,
         schema: Option<&str>,
     ) -> DbResult<Vec<TriggerDef>> {
-        let target_db = schema.or(database).or(self.database.as_deref()).unwrap_or("");
+        let target_db = schema
+            .or(database)
+            .or(self.database.as_deref())
+            .unwrap_or("");
         let mut conn = self
             .pool
             .get_conn()
@@ -306,7 +314,10 @@ impl DbSession for MySqlSession {
         database: Option<&str>,
         schema: Option<&str>,
     ) -> DbResult<Vec<RoutineDef>> {
-        let target_db = schema.or(database).or(self.database.as_deref()).unwrap_or("");
+        let target_db = schema
+            .or(database)
+            .or(self.database.as_deref())
+            .unwrap_or("");
         let mut conn = self
             .pool
             .get_conn()
@@ -366,26 +377,28 @@ impl DbSession for MySqlSession {
         let mut pk_cols = Vec::new();
         let columns: Vec<ColumnDef> = col_rows
             .into_iter()
-            .map(|(name, data_type, nullable, default_value, key, extra, comment, pos)| {
-                let is_pk = key == "PRI";
-                if is_pk {
-                    pk_cols.push(name.clone());
-                }
-                ColumnDef {
-                    name,
-                    data_type,
-                    nullable: nullable == "YES",
-                    default_value,
-                    is_primary_key: is_pk,
-                    is_auto_increment: extra.contains("auto_increment"),
-                    comment: if comment.is_empty() {
-                        None
-                    } else {
-                        Some(comment)
-                    },
-                    ordinal_position: pos,
-                }
-            })
+            .map(
+                |(name, data_type, nullable, default_value, key, extra, comment, pos)| {
+                    let is_pk = key == "PRI";
+                    if is_pk {
+                        pk_cols.push(name.clone());
+                    }
+                    ColumnDef {
+                        name,
+                        data_type,
+                        nullable: nullable == "YES",
+                        default_value,
+                        is_primary_key: is_pk,
+                        is_auto_increment: extra.contains("auto_increment"),
+                        comment: if comment.is_empty() {
+                            None
+                        } else {
+                            Some(comment)
+                        },
+                        ordinal_position: pos,
+                    }
+                },
+            )
             .collect();
 
         let fk_rows: Vec<(String, String, String, String, String)> = conn
@@ -400,15 +413,17 @@ impl DbSession for MySqlSession {
 
         let foreign_keys: Vec<ForeignKeyDef> = fk_rows
             .into_iter()
-            .map(|(name, col, ref_schema, ref_table, ref_col)| ForeignKeyDef {
-                name,
-                columns: vec![col],
-                ref_schema: Some(ref_schema),
-                ref_table,
-                ref_columns: vec![ref_col],
-                on_update: None,
-                on_delete: None,
-            })
+            .map(
+                |(name, col, ref_schema, ref_table, ref_col)| ForeignKeyDef {
+                    name,
+                    columns: vec![col],
+                    ref_schema: Some(ref_schema),
+                    ref_table,
+                    ref_columns: vec![ref_col],
+                    on_update: None,
+                    on_delete: None,
+                },
+            )
             .collect();
 
         let idx_rows: Vec<(String, i32, String, String)> = conn
@@ -504,9 +519,16 @@ impl DbSession for MySqlSession {
                 });
             }
         }
-        let table_hashes = self.schema_fingerprints(database).await.ok().flatten().unwrap_or_default();
+        let table_hashes = self
+            .schema_fingerprints(database)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         Ok(SchemaCache {
-            database: database.or(self.database.as_deref()).map(ToString::to_string),
+            database: database
+                .or(self.database.as_deref())
+                .map(ToString::to_string),
             schemas: vec![],
             tables: cached,
             version: 1,
@@ -536,10 +558,8 @@ impl DbSession for MySqlSession {
              WHERE TABLE_SCHEMA = {db_expr} \
              GROUP BY TABLE_SCHEMA, TABLE_NAME"
         );
-        let rows: Vec<(String, String, Option<String>)> = conn
-            .query(&sql)
-            .await
-            .map_err(map_mysql_err)?;
+        let rows: Vec<(String, String, Option<String>)> =
+            conn.query(&sql).await.map_err(map_mysql_err)?;
         let mut map = HashMap::with_capacity(rows.len());
         for (schema, table, hash) in rows {
             map.insert(format!("{schema}.{table}"), hash.unwrap_or_default());
@@ -699,8 +719,7 @@ impl DbSession for MySqlSession {
             let tuples: Vec<String> = chunk
                 .iter()
                 .map(|r| {
-                    let vals: Vec<String> =
-                        r.iter().map(|v| dialect.format_literal(v)).collect();
+                    let vals: Vec<String> = r.iter().map(|v| dialect.format_literal(v)).collect();
                     format!("({})", vals.join(", "))
                 })
                 .collect();

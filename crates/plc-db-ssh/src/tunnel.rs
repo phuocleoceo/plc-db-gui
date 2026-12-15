@@ -81,9 +81,10 @@ impl SshTunnelManager {
             ..Default::default()
         });
 
-        let mut session = client::connect(config, (ssh.host.as_str(), ssh.port), TunnelClientHandler)
-            .await
-            .map_err(|e| DbError::SshTunnel(format!("Failed to connect to SSH host: {e}")))?;
+        let mut session =
+            client::connect(config, (ssh.host.as_str(), ssh.port), TunnelClientHandler)
+                .await
+                .map_err(|e| DbError::SshTunnel(format!("Failed to connect to SSH host: {e}")))?;
 
         let authenticated = match ssh.auth_method {
             SshAuthMethod::Password => {
@@ -97,19 +98,17 @@ impl SshTunnelManager {
                 let key_path = ssh.private_key_path.as_deref().ok_or_else(|| {
                     DbError::SshTunnel("Private key path is required for key auth".into())
                 })?;
-                let key_pair = russh_keys::load_secret_key(
-                    Path::new(key_path),
-                    ssh.passphrase.as_deref(),
-                )
-                .map_err(|e| DbError::SshTunnel(format!("Failed to load SSH private key: {e}")))?;
+                let key_pair =
+                    russh_keys::load_secret_key(Path::new(key_path), ssh.passphrase.as_deref())
+                        .map_err(|e| {
+                            DbError::SshTunnel(format!("Failed to load SSH private key: {e}"))
+                        })?;
                 session
                     .authenticate_publickey(&ssh.username, Arc::new(key_pair))
                     .await
                     .map_err(|e| DbError::SshTunnel(format!("SSH public key auth failed: {e}")))?
             }
-            SshAuthMethod::Agent => {
-                authenticate_with_agent(&mut session, &ssh.username).await?
-            }
+            SshAuthMethod::Agent => authenticate_with_agent(&mut session, &ssh.username).await?,
         };
 
         if !authenticated {
@@ -218,9 +217,7 @@ async fn authenticate_with_agent(
         .map_err(|e| DbError::SshTunnel(format!("Failed to query SSH agent keys: {e}")))?;
 
     for key in identities {
-        let (returned_agent, res) = session
-            .authenticate_future(username, key, agent)
-            .await;
+        let (returned_agent, res) = session.authenticate_future(username, key, agent).await;
         agent = returned_agent;
         if let Ok(true) = res {
             return Ok(true);

@@ -15,9 +15,7 @@ pub mod sqlite;
 
 pub(crate) mod tls;
 
-use plc_db_core::{
-    CellInspectorPayload, DatabaseEngine, DbDriver, DbError, DbResult, DbValue,
-};
+use plc_db_core::{CellInspectorPayload, DatabaseEngine, DbDriver, DbError, DbResult, DbValue};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -61,12 +59,13 @@ impl DriverRegistry {
     }
 
     pub fn get(&self, engine: DatabaseEngine) -> DbResult<Arc<dyn DbDriver>> {
-        self.drivers.get(&engine).cloned().ok_or_else(|| {
-            DbError::Unsupported {
+        self.drivers
+            .get(&engine)
+            .cloned()
+            .ok_or_else(|| DbError::Unsupported {
                 engine: engine.display_name().into(),
                 operation: "driver not enabled in this build".into(),
-            }
-        })
+            })
     }
 
     pub fn supported_engines(&self) -> Vec<DatabaseEngine> {

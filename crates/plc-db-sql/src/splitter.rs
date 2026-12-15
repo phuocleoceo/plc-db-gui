@@ -38,9 +38,10 @@ pub fn split_sql_statements(script: &str, dialect: SqlDialect) -> Vec<SqlStateme
     while i < len {
         // Handle MySQL DELIMITER directive at line start
         if dialect == SqlDialect::MySql && !has_non_ws {
-            if let Some(rest) = script[i..].strip_prefix("DELIMITER ").or_else(|| {
-                script[i..].strip_prefix("delimiter ")
-            }) {
+            if let Some(rest) = script[i..]
+                .strip_prefix("DELIMITER ")
+                .or_else(|| script[i..].strip_prefix("delimiter "))
+            {
                 let line_end = rest.find('\n').unwrap_or(rest.len());
                 let new_delim = rest[..line_end].trim();
                 if !new_delim.is_empty() {
@@ -347,7 +348,11 @@ pub fn statement_at_cursor(
     // Allow cursor on trailing whitespace of the same line immediately after a statement
     let bytes = script.as_bytes();
     let offset = (cursor_offset as usize).min(bytes.len());
-    if let Some(span) = spans.iter().rev().find(|s| (s.end_offset as usize) <= offset) {
+    if let Some(span) = spans
+        .iter()
+        .rev()
+        .find(|s| (s.end_offset as usize) <= offset)
+    {
         let gap = &script[span.end_offset as usize..offset];
         if gap.chars().all(|c| c == ' ' || c == '\t' || c == ';') {
             return Some(span.clone());
@@ -382,7 +387,8 @@ mod tests {
 
     #[test]
     fn splits_mysql_custom_delimiter() {
-        let sql = "DELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT 1; END //\nDELIMITER ;\nSELECT 2;";
+        let sql =
+            "DELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT 1; END //\nDELIMITER ;\nSELECT 2;";
         let spans = split_sql_statements(sql, SqlDialect::MySql);
         assert_eq!(spans.len(), 2);
         assert!(spans[0].sql.contains("CREATE PROCEDURE"));

@@ -316,8 +316,8 @@ where
             out
         }
         ImportFormat::Xlsx => {
-            let mut wb = open_workbook_auto(&request.file_path)
-                .map_err(|e| DbError::Io(e.to_string()))?;
+            let mut wb =
+                open_workbook_auto(&request.file_path).map_err(|e| DbError::Io(e.to_string()))?;
             let sheet_name = wb
                 .sheet_names()
                 .first()
@@ -444,7 +444,10 @@ where
         total_bytes: Some(total_bytes),
         elapsed_ms: start.elapsed().as_millis() as u64,
         status: IoJobStatus::Completed,
-        message: Some(format!("Imported {rows_processed} rows into {}", request.target_table)),
+        message: Some(format!(
+            "Imported {rows_processed} rows into {}",
+            request.target_table
+        )),
         error: None,
     };
     on_progress(final_evt.clone());

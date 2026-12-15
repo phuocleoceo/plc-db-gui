@@ -99,9 +99,8 @@ fn parse_json_doc(raw: Option<&str>) -> DbResult<Document> {
     if trimmed.is_empty() {
         return Ok(Document::new());
     }
-    let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
-        DbError::InvalidFilter(format!("Invalid MongoDB JSON document: {e}"))
-    })?;
+    let val: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| DbError::InvalidFilter(format!("Invalid MongoDB JSON document: {e}")))?;
     bson::to_document(&val)
         .map_err(|e| DbError::InvalidFilter(format!("Failed to convert JSON to BSON: {e}")))
 }
@@ -295,14 +294,16 @@ impl DbSession for MongoSession {
             .limit(i64::from(request.limit))
             .skip(request.offset)
             .build();
-        let mut cursor = coll.find(doc! {}).with_options(opts).await.map_err(|e| {
-            DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            }
-        })?;
+        let mut cursor =
+            coll.find(doc! {})
+                .with_options(opts)
+                .await
+                .map_err(|e| DbError::QueryFailed {
+                    message: e.to_string(),
+                    line: None,
+                    col: None,
+                    detail: None,
+                })?;
 
         let mut docs = Vec::new();
         let mut keys = BTreeSet::new();
@@ -455,12 +456,15 @@ impl DbSession for MongoSession {
             .client
             .database(database)
             .collection::<Document>(collection);
-        let res = coll.insert_one(doc).await.map_err(|e| DbError::QueryFailed {
-            message: e.to_string(),
-            line: None,
-            col: None,
-            detail: None,
-        })?;
+        let res = coll
+            .insert_one(doc)
+            .await
+            .map_err(|e| DbError::QueryFailed {
+                message: e.to_string(),
+                line: None,
+                col: None,
+                detail: None,
+            })?;
         Ok(res.inserted_id.to_string())
     }
 
@@ -481,15 +485,15 @@ impl DbSession for MongoSession {
             .client
             .database(database)
             .collection::<Document>(collection);
-        let res = coll
-            .replace_one(filter, replacement)
-            .await
-            .map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })?;
+        let res =
+            coll.replace_one(filter, replacement)
+                .await
+                .map_err(|e| DbError::QueryFailed {
+                    message: e.to_string(),
+                    line: None,
+                    col: None,
+                    detail: None,
+                })?;
         Ok(res.modified_count)
     }
 
@@ -507,12 +511,15 @@ impl DbSession for MongoSession {
             .client
             .database(database)
             .collection::<Document>(collection);
-        let res = coll.delete_one(filter).await.map_err(|e| DbError::QueryFailed {
-            message: e.to_string(),
-            line: None,
-            col: None,
-            detail: None,
-        })?;
+        let res = coll
+            .delete_one(filter)
+            .await
+            .map_err(|e| DbError::QueryFailed {
+                message: e.to_string(),
+                line: None,
+                col: None,
+                detail: None,
+            })?;
         Ok(res.deleted_count)
     }
 }

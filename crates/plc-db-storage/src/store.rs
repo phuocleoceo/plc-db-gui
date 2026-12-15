@@ -526,8 +526,11 @@ impl LocalStore {
             .conn
             .lock()
             .map_err(|e| DbError::Storage(e.to_string()))?;
-        conn.execute("DELETE FROM workspace_drafts WHERE tab_id = ?1", params![tab_id])
-            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM workspace_drafts WHERE tab_id = ?1",
+            params![tab_id],
+        )
+        .map_err(|e| DbError::Storage(e.to_string()))?;
         Ok(())
     }
 }

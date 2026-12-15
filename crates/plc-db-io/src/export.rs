@@ -1,5 +1,7 @@
 use crate::progress::{IoJobStatus, IoProgressEvent};
-use plc_db_core::{CountMode, DbError, DbResult, DbSession, DbValue, FetchLimits, TableDataRequest};
+use plc_db_core::{
+    CountMode, DbError, DbResult, DbSession, DbValue, FetchLimits, TableDataRequest,
+};
 use plc_db_sql::{build_insert_sql, SqlDialect};
 use rust_xlsxwriter::Workbook;
 use serde::{Deserialize, Serialize};
@@ -336,7 +338,10 @@ where
     Ok(final_evt)
 }
 
-fn row_to_json_map(headers: &[String], row: &[DbValue]) -> serde_json::Map<String, serde_json::Value> {
+fn row_to_json_map(
+    headers: &[String],
+    row: &[DbValue],
+) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::with_capacity(headers.len());
     for (idx, name) in headers.iter().enumerate() {
         let val = row
