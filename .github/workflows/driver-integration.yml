@@ -1,0 +1,35 @@
+name: Driver Integration Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_filter:
+        description: "Optional test name filter (e.g. mssql_driver_integration). Leave empty to run all."
+        required: false
+        default: ""
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  integration-docker:
+    name: Driver Integration Tests (testcontainers)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libsecret-1-dev
+      - name: Run testcontainers driver suite
+        env:
+          TEST_FILTER: ${{ inputs.test_filter }}
+        run: |
+          if [ -n "$TEST_FILTER" ]; then
+            cargo test -p plc-db-tests --test containers_drivers "$TEST_FILTER" -- --ignored --test-threads=1
+          else
+            cargo test -p plc-db-tests -- --ignored --test-threads=1
+          fi

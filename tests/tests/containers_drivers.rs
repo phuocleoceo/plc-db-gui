@@ -5,7 +5,7 @@
 //! `cargo test -p plc-db-tests -- --ignored --test-threads=1`
 
 use plc_db_core::{
-    DatabaseEngine, DbDriver, DbValue, FetchLimits, MongoQueryRequest, RedisValuePayload,
+    DatabaseEngine, DbDriver, DbValue, FetchLimits, MongoQueryRequest, RedisValuePayload, SslMode,
 };
 use plc_db_drivers::{
     mongo::MongoDriver,
@@ -124,7 +124,11 @@ async fn mysql_driver_integration() {
 #[tokio::test]
 #[ignore = "requires Docker daemon"]
 async fn mssql_driver_integration() {
-    let container = mssql_server::MssqlServer::default().start().await.unwrap();
+    let container = mssql_server::MssqlServer::default()
+        .with_accept_eula()
+        .start()
+        .await
+        .unwrap();
     let port = container.get_host_port_ipv4(1433).await.unwrap();
 
     let mut cfg = make_test_config(DatabaseEngine::Mssql);
@@ -132,6 +136,7 @@ async fn mssql_driver_integration() {
     cfg.username = Some("sa".into());
     cfg.password = Some("yourStrong(!)Password".into());
     cfg.database = Some("master".into());
+    cfg.ssl.mode = SslMode::Require;
     cfg.ssl.accept_invalid_certs = true;
 
     let session = MssqlDriver.connect(&cfg).await.expect("connect mssql");
