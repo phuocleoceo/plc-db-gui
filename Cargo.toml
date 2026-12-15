@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 
@@ -76,7 +76,7 @@ russh-keys = "0.46"
 
 # Local storage & security
 directories = "5.0"
-keyring = "3.6"
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 aes-gcm = "0.10"
 argon2 = "0.5"
 rand = "0.8"

@@ -226,6 +226,26 @@ pub struct ParsedConnectionUri {
     pub redis_db: Option<i64>,
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
 /// Parses standard database connection strings into structured connection fields.
 pub fn parse_connection_uri(raw: &str) -> DbResult<ParsedConnectionUri> {
     let trimmed = raw.trim();
@@ -290,14 +310,14 @@ pub fn parse_connection_uri(raw: &str) -> DbResult<ParsedConnectionUri> {
     let username = if url.username().is_empty() {
         None
     } else {
-        Some(url.username().to_string())
+        Some(percent_decode(url.username()))
     };
-    let password = url.password().map(ToString::to_string);
+    let password = url.password().map(percent_decode);
     let path_db = url.path().trim_start_matches('/');
     let database = if path_db.is_empty() {
         None
     } else {
-        Some(path_db.to_string())
+        Some(percent_decode(path_db))
     };
 
     let redis_db = if engine == DatabaseEngine::Redis {

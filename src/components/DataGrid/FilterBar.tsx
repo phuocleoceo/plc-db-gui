@@ -181,7 +181,7 @@ export function FilterBar({ columns, filters, onChange, onApply }: FilterBarProp
               </button>
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
-              <DropdownMenu.Content className="z-50 min-w-52 rounded-md border border-border bg-background p-1 text-xs shadow-lg">
+              <DropdownMenu.Content className="z-50 min-w-52 rounded-md border border-border bg-surface p-1 text-xs shadow-lg">
                 <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
                   Filter Syntax (applies to first column)
                 </div>

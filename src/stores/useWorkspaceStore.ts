@@ -16,8 +16,15 @@ export interface WorkspaceTab {
   savedScriptId?: string | null;
   initialFilters?: ColumnFilter[];
   dirty?: boolean;
-  /** VS Code-style preview tab: replaced on next single-click, pinned on edit/double-click (U-41). */
+  /** VS Code-style preview tab: replaced on next single-click, promoted on edit/double-click (U-41). */
   isPreview?: boolean;
+  /** Pinned tabs stay in the left pinned zone and are protected from batch close & middle-click close. */
+  pinned?: boolean;
+}
+
+export interface BatchCloseResult {
+  closedIds: string[];
+  skippedDirtyCount: number;
 }
 
 interface WorkspaceState {
@@ -52,8 +59,18 @@ interface WorkspaceState {
     savedScriptId?: string | null;
   }) => string;
   closeTab: (tabId: string) => void;
+  closeOtherTabs: (tabId: string) => BatchCloseResult;
+  closeTabsToLeft: (tabId: string) => BatchCloseResult;
+  closeTabsToRight: (tabId: string) => BatchCloseResult;
+  closeConnectionTabs: (connectionId: string) => BatchCloseResult;
+  closeAllTabs: () => BatchCloseResult;
   reopenLastClosedTab: () => void;
+  /** Promote a preview tab to a permanent tab (clears `isPreview`). */
   pinTab: (tabId: string) => void;
+  /** Toggle pinned state, moving pinned tabs into the left pinned zone. */
+  togglePinTab: (tabId: string) => void;
+  /** Drag-and-drop reorder within the same pinned/unpinned zone. */
+  reorderTabs: (fromId: string, toId: string) => void;
   setActiveTab: (tabId: string) => void;
   toggleSplitTab: (tabId: string | null) => void;
   setTabDirty: (tabId: string, dirty: boolean) => void;
@@ -89,9 +106,78 @@ function scheduleDraftSave(tab: WorkspaceTab, sql: string) {
   );
 }
 
+function cleanupClosedTabSideEffects(closed: WorkspaceTab[]) {
+  for (const tab of closed) {
+    const pendingTimer = draftTimers.get(tab.id);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      draftTimers.delete(tab.id);
+    }
+    if (tab.kind === "query") {
+      void api.deleteWorkspaceDraft(tab.id).catch(() => undefined);
+    }
+  }
+}
+
+function appendClosedTabs(existing: WorkspaceTab[], closed: WorkspaceTab[]): WorkspaceTab[] {
+  if (closed.length === 0) return existing;
+  const normalized = closed.map((tb) => ({ ...tb, pinned: false }));
+  const closedIds = new Set(normalized.map((tb) => tb.id));
+  const filteredExisting = existing.filter((tb) => !closedIds.has(tb.id));
+  return [...normalized, ...filteredExisting].slice(0, MAX_CLOSED_HISTORY);
+}
+
 function touchLru(list: string[], tabId: string): string[] {
   const filtered = list.filter((id) => id !== tabId);
   return [tabId, ...filtered].slice(0, MAX_LRU_MOUNTED);
+}
+
+function applyBatchClose(
+  state: WorkspaceState,
+  candidates: WorkspaceTab[],
+  fallbackAnchorId: string | null,
+): { nextState: Partial<WorkspaceState>; result: BatchCloseResult } {
+  const skippedDirtyCount = candidates.filter((t) => !t.pinned && t.dirty).length;
+  const toClose = candidates.filter((t) => !t.pinned && !t.dirty);
+  if (toClose.length === 0) {
+    return { nextState: {}, result: { closedIds: [], skippedDirtyCount } };
+  }
+
+  cleanupClosedTabSideEffects(toClose);
+
+  const closedSet = new Set(toClose.map((t) => t.id));
+  const nextTabs = state.tabs.filter((t) => !closedSet.has(t.id));
+  const activeStillOpen = state.activeTabId !== null && !closedSet.has(state.activeTabId);
+
+  let nextActive = state.activeTabId;
+  if (!activeStillOpen) {
+    if (fallbackAnchorId && !closedSet.has(fallbackAnchorId)) {
+      nextActive = fallbackAnchorId;
+    } else {
+      const prevIdx = state.tabs.findIndex((t) => t.id === state.activeTabId);
+      const fallback = nextTabs[Math.min(Math.max(0, prevIdx), nextTabs.length - 1)] ?? null;
+      nextActive = fallback?.id ?? null;
+    }
+  }
+
+  const nextSplit =
+    state.splitTabId && closedSet.has(state.splitTabId) ? null : state.splitTabId;
+  const filteredLru = state.lruTabIds.filter((id) => !closedSet.has(id));
+  const nextLru = nextActive ? touchLru(filteredLru, nextActive) : filteredLru;
+
+  return {
+    nextState: {
+      tabs: nextTabs,
+      activeTabId: nextActive,
+      splitTabId: nextSplit,
+      closedTabs: appendClosedTabs(state.closedTabs, toClose),
+      lruTabIds: nextLru,
+    },
+    result: {
+      closedIds: toClose.map((t) => t.id),
+      skippedDirtyCount,
+    },
+  };
 }
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
@@ -105,9 +191,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const id = tabInput.id ?? `tab-${Date.now()}-${tabCounter++}`;
     const newTab: WorkspaceTab = { ...tabInput, id };
     set((state) => {
-      // U-41: If opening a preview tab, replace the existing preview tab (if clean)
+      // U-41: If opening a preview tab, replace the existing clean unpinned preview tab
       if (newTab.isPreview) {
-        const previewIdx = state.tabs.findIndex((t) => t.isPreview && !t.dirty);
+        const previewIdx = state.tabs.findIndex((t) => t.isPreview && !t.dirty && !t.pinned);
         if (previewIdx >= 0) {
           const nextTabs = [...state.tabs];
           const replacedId = nextTabs[previewIdx].id;
@@ -123,8 +209,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           };
         }
       }
+      const nextTabs = newTab.pinned
+        ? [
+            ...state.tabs.filter((t) => t.pinned),
+            { ...newTab, isPreview: false },
+            ...state.tabs.filter((t) => !t.pinned),
+          ]
+        : [...state.tabs, newTab];
       return {
-        tabs: [...state.tabs, newTab],
+        tabs: nextTabs,
         activeTabId: id,
         lruTabIds: touchLru(state.lruTabIds, id),
       };
@@ -143,9 +236,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     );
     if (existing) {
       set((state) => ({
-        tabs: !preview && existing.isPreview
-          ? state.tabs.map((t) => (t.id === existing.id ? { ...t, isPreview: false } : t))
-          : state.tabs,
+        tabs:
+          !preview && existing.isPreview
+            ? state.tabs.map((t) => (t.id === existing.id ? { ...t, isPreview: false } : t))
+            : state.tabs,
         activeTabId: existing.id,
         lruTabIds: touchLru(state.lruTabIds, existing.id),
       }));
@@ -203,14 +297,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   closeTab: (tabId) => {
     const closing = get().tabs.find((t) => t.id === tabId);
-    const pendingTimer = draftTimers.get(tabId);
-    if (pendingTimer) {
-      clearTimeout(pendingTimer);
-      draftTimers.delete(tabId);
-    }
-    if (closing?.kind === "query") {
-      void api.deleteWorkspaceDraft(tabId).catch(() => undefined);
-    }
+    if (!closing) return;
+    cleanupClosedTabSideEffects([closing]);
     set((state) => {
       const idx = state.tabs.findIndex((t) => t.id === tabId);
       const nextTabs = state.tabs.filter((t) => t.id !== tabId);
@@ -219,9 +307,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         nextActive = nextTabs[Math.max(0, idx - 1)]?.id ?? null;
       }
       const nextSplit = state.splitTabId === tabId ? null : state.splitTabId;
-      const nextClosed = closing
-        ? [closing, ...state.closedTabs].slice(0, MAX_CLOSED_HISTORY)
-        : state.closedTabs;
+      const nextClosed = appendClosedTabs(state.closedTabs, [closing]);
       const nextLru = state.lruTabIds.filter((id) => id !== tabId);
       return {
         tabs: nextTabs,
@@ -233,11 +319,85 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     });
   },
 
+  closeOtherTabs: (tabId) => {
+    let result: BatchCloseResult = { closedIds: [], skippedDirtyCount: 0 };
+    set((state) => {
+      const target = state.tabs.find((t) => t.id === tabId);
+      if (!target) return state;
+      const candidates = state.tabs.filter((t) => t.id !== tabId);
+      const batch = applyBatchClose(state, candidates, target.id);
+      result = batch.result;
+      return batch.nextState;
+    });
+    return result;
+  },
+
+  closeTabsToLeft: (tabId) => {
+    let result: BatchCloseResult = { closedIds: [], skippedDirtyCount: 0 };
+    set((state) => {
+      const idx = state.tabs.findIndex((t) => t.id === tabId);
+      if (idx <= 0) return state;
+      const candidates = state.tabs.slice(0, idx);
+      const batch = applyBatchClose(state, candidates, tabId);
+      result = batch.result;
+      return batch.nextState;
+    });
+    return result;
+  },
+
+  closeTabsToRight: (tabId) => {
+    let result: BatchCloseResult = { closedIds: [], skippedDirtyCount: 0 };
+    set((state) => {
+      const idx = state.tabs.findIndex((t) => t.id === tabId);
+      if (idx === -1 || idx >= state.tabs.length - 1) return state;
+      const candidates = state.tabs.slice(idx + 1);
+      const batch = applyBatchClose(state, candidates, tabId);
+      result = batch.result;
+      return batch.nextState;
+    });
+    return result;
+  },
+
+  closeConnectionTabs: (connectionId) => {
+    let result: BatchCloseResult = { closedIds: [], skippedDirtyCount: 0 };
+    set((state) => {
+      const candidates = state.tabs.filter((t) => t.connectionId === connectionId);
+      const batch = applyBatchClose(state, candidates, null);
+      result = batch.result;
+      return batch.nextState;
+    });
+    return result;
+  },
+
+  closeAllTabs: () => {
+    let result: BatchCloseResult = { closedIds: [], skippedDirtyCount: 0 };
+    set((state) => {
+      const batch = applyBatchClose(state, state.tabs, null);
+      result = batch.result;
+      return batch.nextState;
+    });
+    return result;
+  },
+
   reopenLastClosedTab: () => {
     const state = get();
     if (state.closedTabs.length === 0) return;
     const [last, ...rest] = state.closedTabs;
-    const restored: WorkspaceTab = { ...last, dirty: false, isPreview: false };
+    const existing = state.tabs.find((t) => t.id === last.id);
+    if (existing) {
+      set({
+        closedTabs: rest,
+        activeTabId: existing.id,
+        lruTabIds: touchLru(state.lruTabIds, existing.id),
+      });
+      return;
+    }
+    const restored: WorkspaceTab = {
+      ...last,
+      dirty: false,
+      isPreview: false,
+      pinned: false,
+    };
     set({
       closedTabs: rest,
       tabs: [...state.tabs, restored],
@@ -250,6 +410,40 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((state) => ({
       tabs: state.tabs.map((t) => (t.id === tabId ? { ...t, isPreview: false } : t)),
     })),
+
+  togglePinTab: (tabId) =>
+    set((state) => {
+      const idx = state.tabs.findIndex((t) => t.id === tabId);
+      if (idx === -1) return state;
+      const target = state.tabs[idx];
+      const nextPinned = !target.pinned;
+      const updated: WorkspaceTab = {
+        ...target,
+        pinned: nextPinned,
+        isPreview: nextPinned ? false : target.isPreview,
+      };
+      const remaining = state.tabs.filter((t) => t.id !== tabId);
+      const pinnedList = remaining.filter((t) => Boolean(t.pinned));
+      const unpinnedList = remaining.filter((t) => !t.pinned);
+      const nextTabs = [...pinnedList, updated, ...unpinnedList];
+      return { tabs: nextTabs };
+    }),
+
+  reorderTabs: (fromId, toId) =>
+    set((state) => {
+      if (fromId === toId) return state;
+      const fromIdx = state.tabs.findIndex((t) => t.id === fromId);
+      const toIdx = state.tabs.findIndex((t) => t.id === toId);
+      if (fromIdx === -1 || toIdx === -1) return state;
+      const fromTab = state.tabs[fromIdx];
+      const toTab = state.tabs[toIdx];
+      // Keep pinned tabs strictly in the pinned zone and unpinned tabs in the unpinned zone
+      if (Boolean(fromTab.pinned) !== Boolean(toTab.pinned)) return state;
+      const nextTabs = [...state.tabs];
+      const [moved] = nextTabs.splice(fromIdx, 1);
+      nextTabs.splice(toIdx, 0, moved);
+      return { tabs: nextTabs };
+    }),
 
   setActiveTab: (tabId) =>
     set((state) => ({

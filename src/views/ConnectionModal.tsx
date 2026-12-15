@@ -12,7 +12,7 @@ import {
 } from "../lib/bindings";
 import { useConnectionStore } from "../stores/useConnectionStore";
 import { useUiStore } from "../stores/useUiStore";
-import { Button, Input, ModalDialog, Switch } from "../components/ui/primitives";
+import { Button, Input, ModalDialog, Select, Switch } from "../components/ui/primitives";
 
 const ENGINES: { value: DatabaseEngine; label: string; defaultPort: number | null; fileBased?: boolean }[] = [
   { value: "postgres", label: "PostgreSQL", defaultPort: 5432 },
@@ -190,13 +190,13 @@ export function ConnectionModal() {
       description="Passwords and SSH passphrases are stored securely in OS Keychain."
     >
       {/* Quick URI Import */}
-      <div className="mb-3 flex items-center gap-1.5 rounded border border-border bg-surface p-2">
-        <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" />
+      <div className="mb-3 flex items-center gap-1.5 rounded border border-border bg-input p-1.5">
+        <Link2 className="ml-1 h-3.5 w-3.5 shrink-0 text-muted" />
         <Input
           value={uriInput}
           onChange={(e) => setUriInput(e.target.value)}
           placeholder="Paste URI (postgres://, mysql://, sqlite://, redis://, mongodb://)..."
-          className="h-6 border-0 bg-transparent px-1 font-mono text-[11px] focus:ring-0"
+          className="h-6 border-0 bg-transparent px-1 font-mono text-[11px] hover:border-transparent focus:ring-0"
         />
         <Button variant="outline" size="xs" onClick={handleParseUri}>
           Parse URI
@@ -238,30 +238,31 @@ export function ConnectionModal() {
         <div className="grid grid-cols-2 gap-3 text-xs">
           {/* U-28: Environment, Color & Read-Only at the TOP — editable even while connected */}
           <div
-            className="col-span-2 grid grid-cols-12 items-center gap-2 rounded border border-border bg-surface p-2.5"
+            className="col-span-2 grid grid-cols-12 items-center gap-2 rounded border border-border bg-surface-muted/40 p-2.5"
             style={form.color ? { borderLeft: `4px solid ${form.color}` } : undefined}
           >
-            <label className="col-span-5 space-y-1">
-              <span className="font-medium text-muted">Environment</span>
-              <select
+            <div className="col-span-5 space-y-1">
+              <span className="block font-medium text-muted">Environment</span>
+              <Select
+                aria-label="Environment"
                 value={form.environment}
-                onChange={(e) => {
-                  const env = e.target.value as EnvironmentTag;
+                onValueChange={(val) => {
+                  const env = val as EnvironmentTag;
                   const color =
                     env === "prod" ? "#ef4444" : env === "staging" ? "#f59e0b" : "#10b981";
                   setForm({ ...form, environment: env, color });
                 }}
-                className="h-7 w-full rounded border border-border bg-background px-2 text-xs text-foreground"
-              >
-                <option value="dev">Dev (Green)</option>
-                <option value="staging">Staging (Amber)</option>
-                <option value="prod">Production (Red + Safety Guard)</option>
-              </select>
-            </label>
+                options={[
+                  { value: "dev", label: "Dev (Green)" },
+                  { value: "staging", label: "Staging (Amber)" },
+                  { value: "prod", label: "Production (Red + Safety Guard)" },
+                ]}
+              />
+            </div>
 
             <label className="col-span-3 space-y-1">
               <span className="font-medium text-muted">Accent Color</span>
-              <div className="flex h-7 items-center gap-1.5 rounded border border-border bg-background px-2">
+              <div className="flex h-7 items-center gap-1.5 rounded border border-border bg-input px-2 transition-colors hover:border-muted/60">
                 <input
                   type="color"
                   aria-label="Connection accent color"
@@ -296,20 +297,15 @@ export function ConnectionModal() {
                 placeholder="Production Analytics DB"
               />
             </label>
-            <label className="space-y-1">
-              <span className="font-medium text-muted">Engine</span>
-              <select
+            <div className="space-y-1">
+              <span className="block font-medium text-muted">Engine</span>
+              <Select
+                aria-label="Engine"
                 value={form.engine}
-                onChange={(e) => handleEngineChange(e.target.value as DatabaseEngine)}
-                className="h-7 w-full rounded border border-border bg-background px-2 text-xs text-foreground"
-              >
-                {ENGINES.map((eng) => (
-                  <option key={eng.value} value={eng.value}>
-                    {eng.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+                onValueChange={(val) => handleEngineChange(val as DatabaseEngine)}
+                options={ENGINES.map((eng) => ({ value: eng.value, label: eng.label }))}
+              />
+            </div>
           </div>
 
           {isFileBased ? (
@@ -393,24 +389,25 @@ export function ConnectionModal() {
 
       {section === "ssl" && (
         <div className="space-y-3 text-xs">
-          <label className="block space-y-1">
-            <span className="font-medium text-muted">SSL / TLS Mode (Pure Rust rustls)</span>
-            <select
+          <div className="space-y-1">
+            <span className="block font-medium text-muted">SSL / TLS Mode (Pure Rust rustls)</span>
+            <Select
+              aria-label="SSL / TLS Mode"
               value={form.ssl.mode}
-              onChange={(e) =>
-                setForm({ ...form, ssl: { ...form.ssl, mode: e.target.value as SslMode } })
+              onValueChange={(val) =>
+                setForm({ ...form, ssl: { ...form.ssl, mode: val as SslMode } })
               }
-              className="h-7 w-full rounded border border-border bg-background px-2 text-xs text-foreground"
-            >
-              <option value="disable">Disable</option>
-              <option value="prefer">Prefer</option>
-              <option value="require">Require</option>
-              <option value="verifyCa">Verify CA</option>
-              <option value="verifyFull">Verify Full</option>
-            </select>
-          </label>
+              options={[
+                { value: "disable", label: "Disable" },
+                { value: "prefer", label: "Prefer" },
+                { value: "require", label: "Require" },
+                { value: "verifyCa", label: "Verify CA" },
+                { value: "verifyFull", label: "Verify Full" },
+              ]}
+            />
+          </div>
 
-          <div className="flex items-center justify-between rounded border border-border bg-surface px-3 py-2">
+          <div className="flex items-center justify-between rounded border border-border bg-surface-muted/40 px-3 py-2">
             <div>
               <div className="font-medium">Accept Self-Signed / Invalid Certificates</div>
               <div className="text-[11px] text-muted">
@@ -429,7 +426,7 @@ export function ConnectionModal() {
 
       {section === "ssh" && (
         <div className="space-y-3 text-xs">
-          <div className="flex items-center justify-between rounded border border-border bg-surface px-3 py-2">
+          <div className="flex items-center justify-between rounded border border-border bg-surface-muted/40 px-3 py-2">
             <div>
               <div className="font-medium">Enable SSH Tunnel (Jump Host via russh)</div>
               <div className="text-[11px] text-muted">
@@ -475,23 +472,24 @@ export function ConnectionModal() {
                   }
                 />
               </label>
-              <label className="space-y-1">
-                <span className="font-medium text-muted">Auth Method</span>
-                <select
+              <div className="space-y-1">
+                <span className="block font-medium text-muted">Auth Method</span>
+                <Select
+                  aria-label="Auth Method"
                   value={ssh.authMethod}
-                  onChange={(e) =>
+                  onValueChange={(val) =>
                     setForm({
                       ...form,
-                      sshTunnel: { ...ssh, authMethod: e.target.value as SshAuthMethod },
+                      sshTunnel: { ...ssh, authMethod: val as SshAuthMethod },
                     })
                   }
-                  className="h-7 w-full rounded border border-border bg-background px-2 text-xs text-foreground"
-                >
-                  <option value="password">Password</option>
-                  <option value="privateKey">Private Key (RSA / Ed25519)</option>
-                  <option value="agent">SSH Agent</option>
-                </select>
-              </label>
+                  options={[
+                    { value: "password", label: "Password" },
+                    { value: "privateKey", label: "Private Key (RSA / Ed25519)" },
+                    { value: "agent", label: "SSH Agent" },
+                  ]}
+                />
+              </div>
 
               {ssh.authMethod === "password" && (
                 <label className="col-span-2 space-y-1">

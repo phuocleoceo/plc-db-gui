@@ -11,6 +11,7 @@ import {
   FolderOpen,
   Layers,
   Loader2,
+  PanelLeftClose,
   Plug,
   PlugZap,
   Plus,
@@ -122,6 +123,7 @@ export function ObjectTree() {
   const density = useUiStore((s) => s.density);
   const openConnectionModal = useUiStore((s) => s.openConnectionModal);
   const openImportExportModal = useUiStore((s) => s.openImportExportModal);
+  const toggleSidebar = useUiStore((s) => s.toggleSidebar);
   const requestDangerConfirm = useUiStore((s) => s.requestDangerConfirm);
   const setStatusMessage = useUiStore((s) => s.setStatusMessage);
   const pushToast = useUiStore((s) => s.pushToast);
@@ -528,16 +530,27 @@ export function ObjectTree() {
         <span className="text-[11px] font-bold uppercase tracking-wider text-muted">
           Explorer
         </span>
-        <Button
-          variant="primary"
-          size="xs"
-          onClick={() => openConnectionModal(null)}
-          title="New Connection"
-          aria-label="New Connection"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          New
-        </Button>
+        <div className="flex items-center gap-1">
+          <Button
+            variant="primary"
+            size="xs"
+            onClick={() => openConnectionModal(null)}
+            title="New Connection"
+            aria-label="New Connection"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            New
+          </Button>
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={toggleSidebar}
+            title="Collapse Sidebar"
+            aria-label="Collapse Sidebar"
+          >
+            <PanelLeftClose className="h-3.5 w-3.5 text-muted" />
+          </Button>
+        </div>
       </div>
 
       {/* Debounced Fuzzy Search */}
@@ -652,7 +665,7 @@ export function ObjectTree() {
                       </ContextMenu.Trigger>
 
                       <ContextMenu.Portal>
-                        <ContextMenu.Content className="z-50 min-w-44 rounded-md border border-border bg-background p-1 text-xs shadow-lg">
+                        <ContextMenu.Content className="z-50 min-w-44 rounded-md border border-border bg-surface p-1 text-xs shadow-lg">
                           {!session ? (
                             <ContextMenu.Item
                               onSelect={() => void handleConnect(conn)}
@@ -826,7 +839,7 @@ export function ObjectTree() {
                     </ContextMenu.Trigger>
 
                     <ContextMenu.Portal>
-                      <ContextMenu.Content className="z-50 min-w-44 rounded-md border border-border bg-background p-1 text-xs shadow-lg">
+                      <ContextMenu.Content className="z-50 min-w-44 rounded-md border border-border bg-surface p-1 text-xs shadow-lg">
                         <ContextMenu.Item
                           onSelect={() =>
                             openTableTab({

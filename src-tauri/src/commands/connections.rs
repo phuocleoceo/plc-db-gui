@@ -196,6 +196,18 @@ pub async fn connect_session(
         })?;
 
     let mut resolved = state.hydrate_secrets(stored.clone());
+    if stored.has_password && resolved.password.as_deref().is_none_or(str::is_empty) {
+        return Err(ErrorPayload {
+            code: "VAULT_ERROR".into(),
+            message: format!(
+                "Saved password for '{}' could not be loaded from keychain/vault. Please edit the connection and re-enter the password.",
+                stored.name
+            ),
+            line: None,
+            col: None,
+            detail: None,
+        });
+    }
     let session_id = Uuid::new_v4().to_string();
     let mut ssh_tunnel_active = false;
 

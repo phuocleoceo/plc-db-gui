@@ -3,6 +3,7 @@ import { CommandPalette } from "./components/CommandPalette/CommandPalette";
 import { AppShell } from "./components/Layout/AppShell";
 import { CloseTabDialog } from "./components/Modals/CloseTabDialog";
 import { DangerConfirmDialog } from "./components/Modals/DangerConfirmDialog";
+import { ShortcutsModal } from "./components/Modals/ShortcutsModal";
 import { ToastContainer } from "./components/Modals/ToastContainer";
 import { useConnectionStore } from "./stores/useConnectionStore";
 import { useUiStore } from "./stores/useUiStore";
@@ -38,6 +39,12 @@ export function App() {
     document.documentElement.classList.toggle("dark", isDark);
   }, [isDark]);
 
+  // Hydrate persisted UI zoom on startup
+  useEffect(() => {
+    const initialZoom = useUiStore.getState().uiZoom;
+    useUiStore.getState().setUiZoom(initialZoom, { persist: false });
+  }, []);
+
   useEffect(() => {
     void loadConnections();
   }, [loadConnections]);
@@ -46,6 +53,7 @@ export function App() {
     <>
       <AppShell isDark={isDark} />
       <CommandPalette />
+      <ShortcutsModal />
       <Suspense fallback={null}>
         {connectionModalOpen && <ConnectionModal />}
         {importExportTarget && <ImportExportModal />}

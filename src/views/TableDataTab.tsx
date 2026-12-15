@@ -18,7 +18,7 @@ import { ChangesetBar } from "../components/DataGrid/ChangesetBar";
 import { DataGrid } from "../components/DataGrid/DataGrid";
 import { FilterBar } from "../components/DataGrid/FilterBar";
 import { SqlPreviewModal } from "../components/Modals/SqlPreviewModal";
-import { Badge, Button } from "../components/ui/primitives";
+import { Badge, Button, Select } from "../components/ui/primitives";
 import {
   api,
   type ChangesetPreview,
@@ -427,25 +427,24 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
               Count exact
             </Button>
           )}
-          <select
+          <Select
             aria-label="Rows per page"
-            value={pageSize}
-            onChange={(e) => {
-              const nextSize = Number(e.target.value);
+            size="xs"
+            className="w-24"
+            value={String(pageSize)}
+            onValueChange={(val) => {
+              const nextSize = Number(val);
               guardUnsavedChanges("Changing page size", () => {
                 keysetCursorsRef.current.clear();
                 setPageSize(nextSize);
                 setPageIndex(0);
               });
             }}
-            className="h-6 rounded border border-border bg-background px-1.5 text-[11px] text-foreground"
-          >
-            {[50, 100, 250, 500].map((n) => (
-              <option key={n} value={n}>
-                {n} / page
-              </option>
-            ))}
-          </select>
+            options={[50, 100, 250, 500].map((n) => ({
+              value: String(n),
+              label: `${n} / page`,
+            }))}
+          />
           <Button
             variant="outline"
             size="xs"
