@@ -45,13 +45,23 @@ impl DbDriver for PostgresDriver {
         let host = config.effective_host().trim();
         pg_cfg.host(if host.is_empty() { "127.0.0.1" } else { host });
         pg_cfg.port(config.effective_port());
-        if let Some(user) = config.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(user) = config
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             pg_cfg.user(user);
         }
         if let Some(pwd) = config.password.as_deref().filter(|s| !s.is_empty()) {
             pg_cfg.password(pwd);
         }
-        if let Some(db) = config.database.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(db) = config
+            .database
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             pg_cfg.dbname(db);
         }
 
