@@ -1,14 +1,17 @@
-use crate::build_cell_inspector_payload;
+use crate::{
+    annotate_columns, build_cell_inspector_payload, empty_query_result, group_cached_tables,
+    trim_page_sentinel, StructureCache,
+};
 use async_trait::async_trait;
 use futures::StreamExt;
 use mysql_async::prelude::*;
 use mysql_async::{OptsBuilder, Pool, Row, SslOpts, Value};
 use plc_db_core::{
-    CachedColumnMeta, CachedTableMeta, CellInspectorPayload, ColumnDef, ColumnMeta,
-    ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
-    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
-    PrimaryKeyDef, QueryResult, RoutineDef, SchemaCache, SchemaInfo, SslMode, TableCountResult,
-    TableDataRequest, TableKind, TableStructure, TableSummary, TriggerDef,
+    CachedColumnMeta, CellInspectorPayload, ColumnDef, ColumnMeta, ConnectionConfig,
+    ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult,
+    DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef, PrimaryKeyDef,
+    QueryResult, RoutineDef, SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest,
+    TableKind, TableStructure, TableSummary, TriggerDef,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
@@ -24,6 +27,60 @@ pub struct MySqlSession {
     pool: Pool,
     database: Option<String>,
     read_only: bool,
+    structure_cache: StructureCache,
+}
+
+impl MySqlSession {
+    /// Table structure for grid annotations, served from a short TTL cache.
+    async fn cached_table_structure(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> DbResult<TableStructure> {
+        let schema_key = schema.or(self.database.as_deref()).unwrap_or("");
+        if let Some(hit) = self.structure_cache.get(schema_key, table) {
+            return Ok(hit);
+        }
+        let structure = self.get_table_structure(schema, table).await?;
+        self.structure_cache.put(schema_key, table, &structure);
+        Ok(structure)
+    }
+
+    async fn bulk_cached_columns(
+        &self,
+        database: Option<&str>,
+    ) -> DbResult<Vec<(String, String, CachedColumnMeta)>> {
+        let db = database.or(self.database.as_deref()).unwrap_or("");
+        let mut conn = self
+            .pool
+            .get_conn()
+            .await
+            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+        let rows: Vec<(String, String, String, String, String)> = conn
+            .exec(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, COLUMN_KEY \
+                 FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA = COALESCE(NULLIF(?, ''), DATABASE()) \
+                 ORDER BY TABLE_NAME, ORDINAL_POSITION",
+                (db,),
+            )
+            .await
+            .map_err(map_mysql_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(schema, table, name, data_type, key)| {
+                (
+                    schema,
+                    table,
+                    CachedColumnMeta {
+                        name,
+                        data_type,
+                        is_primary_key: key == "PRI",
+                    },
+                )
+            })
+            .collect())
+    }
 }
 
 #[async_trait]
@@ -72,6 +129,7 @@ impl DbDriver for MySqlDriver {
             pool,
             database: config.database.clone(),
             read_only: config.read_only,
+            structure_cache: StructureCache::default(),
         }))
     }
 
@@ -499,32 +557,15 @@ impl DbSession for MySqlSession {
     }
 
     async fn build_schema_cache(&self, database: Option<&str>) -> DbResult<SchemaCache> {
-        let tables = self.list_tables(database, None).await?;
-        let mut cached = Vec::with_capacity(tables.len());
-        for t in tables {
-            if let Ok(st) = self.get_table_structure(t.schema.as_deref(), &t.name).await {
-                cached.push(CachedTableMeta {
-                    schema: t.schema,
-                    name: t.name,
-                    kind: t.kind,
-                    columns: st
-                        .columns
-                        .into_iter()
-                        .map(|c| CachedColumnMeta {
-                            name: c.name,
-                            data_type: c.data_type,
-                            is_primary_key: c.is_primary_key,
-                        })
-                        .collect(),
-                });
-            }
-        }
-        let table_hashes = self
-            .schema_fingerprints(database)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        // Three bulk queries on separate pool connections, run concurrently —
+        // instead of 3 information_schema queries per table (N+1 round-trips).
+        let (tables, columns, hashes) = tokio::join!(
+            self.list_tables(database, None),
+            self.bulk_cached_columns(database),
+            self.schema_fingerprints(database),
+        );
+        let cached = group_cached_tables(tables?, columns?);
+        let table_hashes = hashes.ok().flatten().unwrap_or_default();
         Ok(SchemaCache {
             database: database
                 .or(self.database.as_deref())
@@ -611,6 +652,8 @@ impl DbSession for MySqlSession {
                     .unwrap_or_default();
 
                 if cols_meta.is_empty() {
+                    // DDL (ALTER / DROP / CREATE ...) may change table structure.
+                    self.structure_cache.clear();
                     let affected = result_set.affected_rows();
                     let _ = result_set.collect::<Row>().await.map_err(map_mysql_err)?;
                     results.push(QueryResult {
@@ -753,6 +796,7 @@ impl DbSession for MySqlSession {
         if self.read_only {
             return Err(DbError::ReadOnly);
         }
+        self.structure_cache.clear();
         let mut conn = self
             .pool
             .get_conn()
@@ -792,69 +836,50 @@ impl DbSession for MySqlSession {
             request.keyset_cursor.as_ref(),
             SqlDialect::MySql,
         );
-        let mut results = self
-            .execute_statement(
-                &sql,
-                cancel.clone(),
-                FetchLimits {
-                    max_rows: Some(request.limit),
-                },
-            )
-            .await?;
-        let mut page = results.pop().unwrap_or(QueryResult {
-            columns: vec![],
-            rows: vec![],
-            rows_affected: None,
-            total_rows: None,
-            total_rows_estimated: false,
-            elapsed_ms: 0,
-            has_more: false,
-            message: None,
-            result_id: None,
-        });
-
-        if let Ok(structure) = self
-            .get_table_structure(request.schema.as_deref(), &request.table)
-            .await
-        {
-            for col_meta in &mut page.columns {
-                if let Some(def) = structure.columns.iter().find(|c| c.name == col_meta.name) {
-                    col_meta.data_type = def.data_type.clone();
-                    col_meta.nullable = def.nullable;
-                    col_meta.is_primary_key = def.is_primary_key;
-                }
-                if let Some(fk) = structure
-                    .foreign_keys
-                    .iter()
-                    .find(|fk| fk.columns.iter().any(|c| c == &col_meta.name))
-                {
-                    col_meta.fk_ref_table = Some(fk.ref_table.clone());
-                    col_meta.fk_ref_column = fk.ref_columns.first().cloned();
-                }
-            }
-        }
-
         let effective_mode = match request.count_mode {
             CountMode::None if request.include_total_count => CountMode::Estimated,
             other => other,
         };
-        if effective_mode != CountMode::None {
-            if let Ok(cnt) = self
-                .count_table_rows(
-                    request.schema.as_deref(),
-                    &request.table,
-                    where_clause,
-                    effective_mode == CountMode::Exact,
-                    3_000,
-                    cancel,
-                )
-                .await
-            {
-                page.total_rows = cnt.count;
-                page.total_rows_estimated = cnt.estimated;
+        let count_fut = async {
+            if effective_mode == CountMode::None {
+                return None;
             }
-        }
+            self.count_table_rows(
+                request.schema.as_deref(),
+                &request.table,
+                where_clause,
+                effective_mode == CountMode::Exact,
+                3_000,
+                cancel.clone(),
+            )
+            .await
+            .ok()
+        };
 
+        // SELECT, (cached) structure and count each take their own pool
+        // connection, so they run in parallel instead of back-to-back.
+        // `max_rows` = LIMIT + 1 so the sentinel row never triggers KILL QUERY.
+        let (results, structure, count) = tokio::join!(
+            self.execute_statement(
+                &sql,
+                cancel.clone(),
+                FetchLimits {
+                    max_rows: Some(fetch_limit),
+                },
+            ),
+            self.cached_table_structure(request.schema.as_deref(), &request.table),
+            count_fut,
+        );
+
+        let mut page = results?.pop().unwrap_or_else(empty_query_result);
+        trim_page_sentinel(&mut page, request.limit);
+        if let Ok(structure) = structure {
+            annotate_columns(&mut page.columns, &structure, true);
+        }
+        if let Some(cnt) = count {
+            page.total_rows = cnt.count;
+            page.total_rows_estimated = cnt.estimated;
+        }
         Ok(page)
     }
 

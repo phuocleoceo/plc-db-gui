@@ -9,6 +9,7 @@ pub enum SqlDialect {
     MySql,
     Sqlite,
     Mssql,
+    Oracle,
     DuckDb,
     ClickHouse,
 }
@@ -20,6 +21,7 @@ impl From<DatabaseEngine> for SqlDialect {
             DatabaseEngine::MySql => Self::MySql,
             DatabaseEngine::Sqlite => Self::Sqlite,
             DatabaseEngine::Mssql => Self::Mssql,
+            DatabaseEngine::Oracle => Self::Oracle,
             DatabaseEngine::DuckDb => Self::DuckDb,
             DatabaseEngine::ClickHouse => Self::ClickHouse,
             DatabaseEngine::Redis | DatabaseEngine::MongoDb => Self::Postgres,
@@ -33,7 +35,7 @@ impl SqlDialect {
         match self {
             Self::MySql => format!("`{}`", ident.replace('`', "``")),
             Self::Mssql => format!("[{}]", ident.replace(']', "]]")),
-            Self::Postgres | Self::Sqlite | Self::DuckDb | Self::ClickHouse => {
+            Self::Postgres | Self::Sqlite | Self::Oracle | Self::DuckDb | Self::ClickHouse => {
                 format!("\"{}\"", ident.replace('"', "\"\""))
             }
         }
@@ -59,7 +61,32 @@ impl SqlDialect {
     pub fn ilike_op(self) -> &'static str {
         match self {
             Self::Postgres | Self::DuckDb | Self::ClickHouse => "ILIKE",
-            Self::MySql | Self::Sqlite | Self::Mssql => "LIKE",
+            Self::MySql | Self::Sqlite | Self::Mssql | Self::Oracle => "LIKE",
+        }
+    }
+
+    /// Whether `ilike_op` is NOT case-insensitive by itself, so the column and
+    /// pattern must be folded with `UPPER()` (Oracle compares case-sensitively).
+    pub fn needs_upper_for_ilike(self) -> bool {
+        matches!(self, Self::Oracle)
+    }
+
+    /// Clause appended after a LIKE pattern escaped with backslashes. Oracle has
+    /// no default LIKE escape character, so it must be declared explicitly.
+    pub fn like_escape_clause(self) -> &'static str {
+        match self {
+            Self::Oracle => " ESCAPE '\\'",
+            _ => "",
+        }
+    }
+
+    /// Literal for a boolean (Oracle < 23c and MSSQL / SQLite have no boolean literal).
+    pub fn bool_literal(self, value: bool) -> &'static str {
+        match (self, value) {
+            (Self::Mssql | Self::Sqlite | Self::Oracle, true) => "1",
+            (Self::Mssql | Self::Sqlite | Self::Oracle, false) => "0",
+            (_, true) => "TRUE",
+            (_, false) => "FALSE",
         }
     }
 
@@ -67,10 +94,7 @@ impl SqlDialect {
     pub fn format_literal(self, value: &DbValue) -> String {
         match value {
             DbValue::Null => "NULL".to_string(),
-            DbValue::Bool(b) => match self {
-                Self::Mssql | Self::Sqlite => if *b { "1" } else { "0" }.to_string(),
-                _ => if *b { "TRUE" } else { "FALSE" }.to_string(),
-            },
+            DbValue::Bool(b) => self.bool_literal(*b).to_string(),
             DbValue::Int64(s) | DbValue::Decimal(s) => {
                 // Validate numeric string to prevent injection
                 if s.chars()
@@ -88,6 +112,15 @@ impl SqlDialect {
                 } else {
                     "NULL".to_string()
                 }
+            }
+            // Oracle parses quoted dates with session NLS formats; ANSI literals are
+            // format-independent. Fall back to a plain string if the value does not
+            // look like an ISO date / timestamp.
+            DbValue::Date(s) if self == Self::Oracle => {
+                oracle_datetime_literal(s, false).unwrap_or_else(|| self.quote_string(s))
+            }
+            DbValue::Timestamp(s) if self == Self::Oracle => {
+                oracle_datetime_literal(s, true).unwrap_or_else(|| self.quote_string(s))
             }
             DbValue::Text(s)
             | DbValue::Date(s)
@@ -107,6 +140,7 @@ impl SqlDialect {
                     Self::Postgres => format!("E'\\\\x{encoded}'"),
                     Self::Sqlite | Self::MySql => format!("X'{encoded}'"),
                     Self::Mssql => format!("0x{encoded}"),
+                    Self::Oracle => format!("HEXTORAW('{encoded}')"),
                     _ => format!("X'{encoded}'"),
                 }
             }
@@ -122,4 +156,34 @@ impl SqlDialect {
             DbValue::Truncated { preview, .. } => self.quote_string(preview),
         }
     }
+}
+
+/// Builds an Oracle ANSI `DATE '…'` / `TIMESTAMP '…'` literal from an ISO-8601
+/// string (`2024-05-01`, `2024-05-01T10:20:30.123`, `2024-05-01 10:20:30+07:00`).
+fn oracle_datetime_literal(raw: &str, timestamp: bool) -> Option<String> {
+    let s = raw.trim().replacen('T', " ", 1);
+    let s = s
+        .strip_suffix('Z')
+        .map_or(s.clone(), |v| format!("{v} +00:00"));
+    let bytes = s.as_bytes();
+    let looks_iso = bytes.len() >= 10
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && s.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | '.' | ' ' | '+'));
+    if !looks_iso {
+        return None;
+    }
+    if !timestamp && s.len() == 10 {
+        return Some(format!("DATE '{s}'"));
+    }
+    // A DATE column also accepts a TIMESTAMP literal (implicit conversion).
+    let body = if s.len() == 10 {
+        format!("{s} 00:00:00")
+    } else {
+        s
+    };
+    // `TIMESTAMP '… +07:00'` is a valid TIMESTAMP WITH TIME ZONE literal too.
+    Some(format!("TIMESTAMP '{body}'"))
 }

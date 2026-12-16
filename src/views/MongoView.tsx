@@ -1,5 +1,5 @@
 import { Braces, Folder, Plus, RefreshCw, Save, Table2, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { Button, Input, Textarea } from "../components/ui/primitives";
 import { api, type MongoCollectionInfo } from "../lib/bindings";
@@ -20,29 +20,49 @@ export function MongoView({ tab }: { tab: WorkspaceTab }) {
   const [newDocJson, setNewDocJson] = useState('{\n  "name": "example"\n}');
   const [inserting, setInserting] = useState(false);
 
+  const errorText = (err: unknown) =>
+    typeof err === "object" && err && "message" in err ? String(err.message) : String(err);
+
+  // Does not depend on the selected collection: picking a collection must not
+  // re-list (and re-count) every collection in the database.
   const loadCollections = useCallback(async () => {
-    const list = await api.mongoListCollections(tab.sessionId, database);
-    setCollections(list);
-    if (!selectedCollection && list[0]) {
-      setSelectedCollection(list[0].name);
+    try {
+      const list = await api.mongoListCollections(tab.sessionId, database);
+      setCollections(list);
+      setSelectedCollection((cur) => cur ?? list[0]?.name ?? null);
+    } catch (err) {
+      setStatusMessage(`Failed to list collections: ${errorText(err)}`);
     }
-  }, [tab.sessionId, database, selectedCollection]);
+  }, [tab.sessionId, database, setStatusMessage]);
+
+  // The filter is read through a ref so typing in the box does not fire a
+  // find + count per keystroke (half-typed JSON also used to throw); queries
+  // run on collection change, Enter and the Find button.
+  const filterRef = useRef(filterJson);
+  filterRef.current = filterJson;
+  const loadSeq = useRef(0);
 
   const loadDocuments = useCallback(async () => {
     if (!selectedCollection) return;
-    const page = await api.mongoFindDocuments(tab.sessionId, {
-      database,
-      collection: selectedCollection,
-      filterJson,
-      sortJson: null,
-      limit: 50,
-      skip: 0,
-    });
-    setDocuments(page.documents);
-    setStatusMessage(
-      `${database}.${selectedCollection}: ${page.documents.length} docs (${page.elapsedMs}ms)`,
-    );
-  }, [tab.sessionId, database, selectedCollection, filterJson, setStatusMessage]);
+    const seq = ++loadSeq.current;
+    try {
+      const page = await api.mongoFindDocuments(tab.sessionId, {
+        database,
+        collection: selectedCollection,
+        filterJson: filterRef.current,
+        sortJson: null,
+        limit: 50,
+        skip: 0,
+      });
+      if (seq !== loadSeq.current) return; // a newer request superseded this one
+      setDocuments(page.documents);
+      setStatusMessage(
+        `${database}.${selectedCollection}: ${page.documents.length} docs (${page.elapsedMs}ms)`,
+      );
+    } catch (err) {
+      if (seq === loadSeq.current) setStatusMessage(`Find failed: ${errorText(err)}`);
+    }
+  }, [tab.sessionId, database, selectedCollection, setStatusMessage]);
 
   useEffect(() => {
     void loadCollections();

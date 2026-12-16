@@ -1,3 +1,4 @@
+use crate::{annotate_columns, empty_query_result, trim_page_sentinel};
 use async_trait::async_trait;
 use duckdb::{types::ValueRef, Connection};
 use plc_db_core::{
@@ -322,7 +323,7 @@ impl DbSession for DuckDbSession {
                 detail: None,
             })? {
                 stepped += 1;
-                if stepped % 256 == 0 && cancel.is_cancelled() {
+                if stepped.is_multiple_of(256) && cancel.is_cancelled() {
                     return Err(DbError::Cancelled);
                 }
                 if let Some(limit) = max_rows {
@@ -404,12 +405,21 @@ impl DbSession for DuckDbSession {
                 &sql,
                 cancel.clone(),
                 FetchLimits {
-                    max_rows: Some(request.limit),
+                    max_rows: Some(fetch_limit),
                 },
             )
             .await?
             .pop()
-            .unwrap();
+            .unwrap_or_else(empty_query_result);
+        trim_page_sentinel(&mut page, request.limit);
+
+        // PK / FK annotations make the grid editable (they were never set for DuckDB).
+        if let Ok(structure) = self
+            .get_table_structure(request.schema.as_deref(), &request.table)
+            .await
+        {
+            annotate_columns(&mut page.columns, &structure, true);
+        }
 
         let effective_mode = match request.count_mode {
             CountMode::None if request.include_total_count => CountMode::Estimated,

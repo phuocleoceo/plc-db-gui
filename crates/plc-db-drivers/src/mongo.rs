@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bson::{doc, Bson, Document};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use mongodb::options::{ClientOptions, FindOptions};
 use mongodb::Client;
 use plc_db_core::{
@@ -11,7 +11,7 @@ use plc_db_core::{
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 pub struct MongoDriver;
@@ -45,9 +45,16 @@ impl DbDriver for MongoDriver {
         let opts = ClientOptions::parse(&uri)
             .await
             .map_err(|e| DbError::ConnectionFailed(format!("Invalid MongoDB URI: {e}")))?;
+        // Prefer the explicit database field, then the one embedded in the URI
+        // path (Atlas `mongodb+srv://…/mydb`), then `admin`.
+        let default_db = config
+            .database
+            .clone()
+            .filter(|d| !d.is_empty())
+            .or_else(|| opts.default_database.clone())
+            .unwrap_or_else(|| "admin".into());
         let client = Client::with_options(opts)
             .map_err(|e| DbError::ConnectionFailed(format!("MongoDB client error: {e}")))?;
-        let default_db = config.database.clone().unwrap_or_else(|| "admin".into());
 
         // Ping server
         client
@@ -373,20 +380,28 @@ impl DbSession for MongoSession {
                 col: None,
                 detail: None,
             })?;
-        let mut out = Vec::with_capacity(names.len());
-        for name in names {
-            let count = db
-                .collection::<Document>(&name)
-                .estimated_document_count()
-                .await
-                .ok();
-            out.push(MongoCollectionInfo {
-                database: database.to_string(),
-                name,
-                document_count: count,
-                size_bytes: None,
-            });
-        }
+        // Count collections concurrently (bounded) instead of one round-trip per
+        // collection in sequence — on Atlas that was ~100 ms × N collections.
+        let out = futures::stream::iter(names)
+            .map(|name| {
+                let db = db.clone();
+                async move {
+                    let count = db
+                        .collection::<Document>(&name)
+                        .estimated_document_count()
+                        .await
+                        .ok();
+                    MongoCollectionInfo {
+                        database: database.to_string(),
+                        name,
+                        document_count: count,
+                        size_bytes: None,
+                    }
+                }
+            })
+            .buffered(16)
+            .collect::<Vec<_>>()
+            .await;
         Ok(out)
     }
 
@@ -410,30 +425,46 @@ impl DbSession for MongoSession {
             .sort(sort)
             .build();
 
-        let mut cursor = coll
-            .find(filter.clone())
-            .with_options(opts)
-            .await
-            .map_err(|e| DbError::QueryFailed {
+        let find_fut = async {
+            let mut cursor = coll
+                .find(filter.clone())
+                .with_options(opts)
+                .await
+                .map_err(|e| DbError::QueryFailed {
+                    message: e.to_string(),
+                    line: None,
+                    col: None,
+                    detail: None,
+                })?;
+            let mut documents = Vec::new();
+            while let Some(doc) = cursor.try_next().await.map_err(|e| DbError::QueryFailed {
                 message: e.to_string(),
                 line: None,
                 col: None,
                 detail: None,
-            })?;
-
-        let mut documents = Vec::new();
-        while let Some(doc) = cursor.try_next().await.map_err(|e| DbError::QueryFailed {
-            message: e.to_string(),
-            line: None,
-            col: None,
-            detail: None,
-        })? {
-            let json = serde_json::to_string_pretty(&Bson::Document(doc).into_relaxed_extjson())
-                .unwrap_or_default();
-            documents.push(json);
-        }
-
-        let total_count = coll.count_documents(filter).await.ok();
+            })? {
+                let json =
+                    serde_json::to_string_pretty(&Bson::Document(doc).into_relaxed_extjson())
+                        .unwrap_or_default();
+                documents.push(json);
+            }
+            Ok::<_, DbError>(documents)
+        };
+        // An empty filter uses collection metadata (O(1)); `count_documents({})`
+        // scans the whole collection. Filtered counts are capped so a slow count
+        // never holds the page hostage. Both run alongside the find.
+        let count_fut = async {
+            if filter.is_empty() {
+                coll.estimated_document_count().await.ok()
+            } else {
+                coll.count_documents(filter.clone())
+                    .max_time(Duration::from_secs(3))
+                    .await
+                    .ok()
+            }
+        };
+        let (documents, total_count) = tokio::join!(find_fut, count_fut);
+        let documents = documents?;
         Ok(MongoDocumentsPage {
             documents,
             total_count,

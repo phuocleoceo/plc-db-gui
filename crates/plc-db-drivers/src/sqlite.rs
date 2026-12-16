@@ -1,4 +1,6 @@
-use crate::build_cell_inspector_payload;
+use crate::{
+    annotate_columns, build_cell_inspector_payload, empty_query_result, trim_page_sentinel,
+};
 use async_trait::async_trait;
 use plc_db_core::{
     CachedColumnMeta, CachedTableMeta, CellInspectorPayload, ColumnDef, ColumnMeta,
@@ -713,42 +715,19 @@ impl DbSession for SqliteSession {
                 &sql,
                 cancel.clone(),
                 FetchLimits {
-                    max_rows: Some(request.limit),
+                    max_rows: Some(fetch_limit),
                 },
             )
             .await?;
-        let mut page = results.pop().unwrap_or(QueryResult {
-            columns: vec![],
-            rows: vec![],
-            rows_affected: None,
-            total_rows: None,
-            total_rows_estimated: false,
-            elapsed_ms: 0,
-            has_more: false,
-            message: None,
-            result_id: None,
-        });
+        let mut page = results.pop().unwrap_or_else(empty_query_result);
+        trim_page_sentinel(&mut page, request.limit);
 
-        // Enrich column metadata with PK and FK info
+        // Enrich column metadata with PK and FK info (local PRAGMAs: cheap, no cache needed)
         if let Ok(structure) = self
             .get_table_structure(request.schema.as_deref(), &request.table)
             .await
         {
-            for col_meta in &mut page.columns {
-                if let Some(def) = structure.columns.iter().find(|c| c.name == col_meta.name) {
-                    col_meta.data_type = def.data_type.clone();
-                    col_meta.nullable = def.nullable;
-                    col_meta.is_primary_key = def.is_primary_key;
-                }
-                if let Some(fk) = structure
-                    .foreign_keys
-                    .iter()
-                    .find(|fk| fk.columns.iter().any(|c| c == &col_meta.name))
-                {
-                    col_meta.fk_ref_table = Some(fk.ref_table.clone());
-                    col_meta.fk_ref_column = fk.ref_columns.first().cloned();
-                }
-            }
+            annotate_columns(&mut page.columns, &structure, true);
         }
 
         let effective_mode = match request.count_mode {

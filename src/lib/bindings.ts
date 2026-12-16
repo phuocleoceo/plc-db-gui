@@ -10,6 +10,7 @@ export type DatabaseEngine =
   | "mySql"
   | "sqlite"
   | "mssql"
+  | "oracle"
   | "redis"
   | "mongoDb"
   | "duckDb"
@@ -109,8 +110,19 @@ export interface ConnectionConfig {
   color?: string | null;
   readOnly: boolean;
   redisDb?: number | null;
+  /** Oracle: `database` is a SID instead of a service name. */
+  oracleUseSid?: boolean;
+  /** Oracle: commit after every statement instead of manual COMMIT / ROLLBACK. */
+  autoCommit?: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Transaction status of a manual-commit session (Oracle). */
+export interface TransactionState {
+  manual: boolean;
+  pending: boolean;
+  pendingStatements: number;
 }
 
 export interface ParsedConnectionUri {
@@ -716,6 +728,14 @@ export const api = {
     invoke<ChangesetPreview>("preview_changeset", { sessionId, changeset }),
   commitChangeset: (sessionId: string, changeset: TableChangeSet) =>
     invoke<ChangesetCommitResult>("commit_changeset", { sessionId, changeset }),
+
+  // Manual transactions (Oracle)
+  getTransactionState: (sessionId: string) =>
+    invoke<TransactionState>("get_transaction_state", { sessionId }),
+  commitTransaction: (sessionId: string) =>
+    invoke<TransactionState>("commit_transaction", { sessionId }),
+  rollbackTransaction: (sessionId: string) =>
+    invoke<TransactionState>("rollback_transaction", { sessionId }),
 
   // Schema / DDL
   previewCreateTable: (sessionId: string, spec: CreateTableSpec) =>

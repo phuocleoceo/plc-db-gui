@@ -35,6 +35,8 @@ import { findStatementAtCursor, utf16ToUtf8Offset } from "../lib/sqlSplit";
 import { useConnectionStore } from "../stores/useConnectionStore";
 import { useSchemaStore } from "../stores/useSchemaStore";
 import { useUiStore } from "../stores/useUiStore";
+import { useTransactionStore } from "../stores/useTransactionStore";
+import { TransactionControls } from "../components/Transaction/TransactionControls";
 import { useWorkspaceStore, type WorkspaceTab } from "../stores/useWorkspaceStore";
 
 interface LogMessage {
@@ -229,6 +231,8 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
             break;
           case "finished":
             wasCancelled = evt.data.cancelled;
+            // Oracle: DML leaves a pending transaction (COMMIT / ROLLBACK in toolbar)
+            void useTransactionStore.getState().refresh(tab.sessionId);
             setStatusMessage(
               evt.data.cancelled
                 ? "Query cancelled — session remains active"
@@ -574,6 +578,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
               Cancel ({elapsedSec.toFixed(1)}s)
             </Button>
           )}
+          <TransactionControls sessionId={tab.sessionId} />
 
           <Button variant="ghost" size="xs" onClick={handleExplain} disabled={Boolean(runningExecId)}>
             <Sparkles className="h-3.5 w-3.5" />
@@ -775,7 +780,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                   {/* Output Content */}
                   <div className="min-h-0 flex-1 overflow-auto">
                     {activeOutputTab === "messages" ? (
-                      <div className="space-y-1 p-2.5 font-mono text-xs">
+                      <div className="space-y-1 p-2.5 text-xs">
                         {messages.length === 0 ? (
                           <div className="text-muted">
                             Press {formatShortcut("Enter")} to run statement at cursor, or Shift+
@@ -889,7 +894,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                                   <span>{item.rowsAffected.toLocaleString()} rows</span>
                                 )}
                                 {item.database && (
-                                  <span className="truncate font-mono">{item.database}</span>
+                                  <span className="truncate">{item.database}</span>
                                 )}
                               </div>
                               <span>{new Date(item.executedAt).toLocaleTimeString()}</span>

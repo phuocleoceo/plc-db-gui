@@ -71,7 +71,7 @@ export function ShortcutsModal() {
                   className="flex items-center justify-between gap-3 rounded border border-border/70 bg-background/60 px-3 py-1.5 text-xs"
                 >
                   <span className="text-foreground/90">{item.desc}</span>
-                  <kbd className="shrink-0 rounded border border-border bg-surface-muted px-2 py-0.5 font-mono text-[11px] text-foreground">
+                  <kbd className="shrink-0 rounded border border-border bg-surface-muted px-2 py-0.5 text-[11px] text-foreground">
                     {item.keys}
                   </kbd>
                 </div>

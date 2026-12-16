@@ -556,7 +556,7 @@ export function TabBar({ onRequestCloseTab }: TabBarProps) {
                 >
                   <X className="h-3.5 w-3.5 shrink-0 text-muted" />
                   <span className="flex-1">Close</span>
-                  <span className="font-mono text-[10px] text-muted">{closeShortcut}</span>
+                  <span className="text-[10px] text-muted">{closeShortcut}</span>
                 </button>
 
                 <button
@@ -615,7 +615,7 @@ export function TabBar({ onRequestCloseTab }: TabBarProps) {
                 >
                   <RotateCcw className="h-3.5 w-3.5 shrink-0 text-muted" />
                   <span className="flex-1">Reopen Closed Tab</span>
-                  <span className="font-mono text-[10px] text-muted">{reopenShortcut}</span>
+                  <span className="text-[10px] text-muted">{reopenShortcut}</span>
                 </button>
 
                 <button
@@ -694,7 +694,7 @@ export function TabBar({ onRequestCloseTab }: TabBarProps) {
                   >
                     <Plus className="h-3.5 w-3.5 shrink-0 text-muted" />
                     <span className="flex-1">New SQL Query Tab</span>
-                    <span className="font-mono text-[10px] text-muted">{formatShortcut("T")}</span>
+                    <span className="text-[10px] text-muted">{formatShortcut("T")}</span>
                   </button>
                 )}
                 <button
@@ -709,7 +709,7 @@ export function TabBar({ onRequestCloseTab }: TabBarProps) {
                 >
                   <RotateCcw className="h-3.5 w-3.5 shrink-0 text-muted" />
                   <span className="flex-1">Reopen Closed Tab</span>
-                  <span className="font-mono text-[10px] text-muted">{reopenShortcut}</span>
+                  <span className="text-[10px] text-muted">{reopenShortcut}</span>
                 </button>
                 {tabs.length > 0 && (
                   <>

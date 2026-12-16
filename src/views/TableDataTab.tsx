@@ -15,6 +15,7 @@ import {
   type InspectedCellTarget,
 } from "../components/DataGrid/CellInspector";
 import { ChangesetBar } from "../components/DataGrid/ChangesetBar";
+import { TransactionControls } from "../components/Transaction/TransactionControls";
 import { DataGrid } from "../components/DataGrid/DataGrid";
 import { FilterBar } from "../components/DataGrid/FilterBar";
 import { SqlPreviewModal } from "../components/Modals/SqlPreviewModal";
@@ -31,6 +32,7 @@ import {
 import { formatDbValue, formatRowCount } from "../lib/format";
 import { useChangesetStore } from "../stores/useChangesetStore";
 import { useConnectionStore } from "../stores/useConnectionStore";
+import { useTransactionStore } from "../stores/useTransactionStore";
 import { useUiStore } from "../stores/useUiStore";
 import { useWorkspaceStore, type WorkspaceTab } from "../stores/useWorkspaceStore";
 
@@ -298,13 +300,21 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
       const res = await api.commitChangeset(tab.sessionId, cs);
       discardTab(tab.id);
       setPreviewModal(null);
+      // Oracle (manual commit): the changes are applied in the session but stay
+      // uncommitted until Commit / Rollback in the toolbar or status bar.
+      const txState = await useTransactionStore.getState().refresh(tab.sessionId);
+      const awaitingCommit = Boolean(txState?.manual && txState.pending);
       setStatusMessage(
-        `Saved ${res.statementsExecuted} statement(s), ${res.totalRowsAffected} row(s) affected (${res.elapsedMs}ms)`,
+        `${awaitingCommit ? "Applied (pending COMMIT)" : "Saved"} ${res.statementsExecuted} statement(s), ${res.totalRowsAffected} row(s) affected (${res.elapsedMs}ms)`,
       );
       pushToast({
-        kind: "success",
-        title: `Saved changes to ${tableName}`,
-        detail: `${res.statementsExecuted} statement(s), ${res.totalRowsAffected} row(s) affected`,
+        kind: awaitingCommit ? "warning" : "success",
+        title: awaitingCommit
+          ? `Changes to ${tableName} applied — not committed yet`
+          : `Saved changes to ${tableName}`,
+        detail: awaitingCommit
+          ? "Press Commit to make them permanent, or Rollback to undo."
+          : `${res.statementsExecuted} statement(s), ${res.totalRowsAffected} row(s) affected`,
       });
       await fetchData(true);
     } catch (err) {
@@ -346,6 +356,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
             )}
             Refresh
           </Button>
+          <TransactionControls sessionId={tab.sessionId} compact />
           {!readOnly && (
             <Button
               variant="outline"
@@ -399,7 +410,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
           {usedKeyset && <Badge variant="dev">Keyset</Badge>}
           {rowCount != null ? (
             <span
-              className="font-mono text-[11px] text-foreground"
+              className="tabular-nums text-[11px] text-foreground"
               title={
                 rowCountEstimated
                   ? `Estimated ~${rowCount.toLocaleString()} rows from database catalog`
@@ -458,7 +469,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
           >
             <ChevronLeft className="h-3.5 w-3.5" />
           </Button>
-          <span className="font-mono text-[11px] text-foreground">Page {pageIndex + 1}</span>
+          <span className="tabular-nums text-[11px] text-foreground">Page {pageIndex + 1}</span>
           <Button
             variant="outline"
             size="xs"

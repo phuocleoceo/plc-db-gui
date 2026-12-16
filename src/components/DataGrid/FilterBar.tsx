@@ -192,7 +192,7 @@ export function FilterBar({ columns, filters, onChange, onApply }: FilterBarProp
                       const targetCol = columns[0]?.name;
                       if (targetCol) updateFilter(targetCol, item.template);
                     }}
-                    className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 font-mono text-[11px] hover:bg-surface-muted focus:outline-none"
+                    className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-[11px] hover:bg-surface-muted focus:outline-none"
                   >
                     <span className="font-sans text-foreground">{item.label}</span>
                     <code className="text-primary">{item.template}</code>
@@ -220,7 +220,7 @@ export function FilterBar({ columns, filters, onChange, onApply }: FilterBarProp
                   title={err ? `Error at char ${err.position}: ${err.message}` : `Filter ${col.name}`}
                   placeholder={`${col.name} (=, ~, >)`}
                   className={cn(
-                    "h-6 pr-5 font-mono text-[11px]",
+                    "h-6 pr-5 text-[11px]",
                     err && "border-danger bg-danger/10 text-danger focus:border-danger focus:ring-danger/40",
                   )}
                 />
@@ -272,7 +272,7 @@ export function FilterBar({ columns, filters, onChange, onApply }: FilterBarProp
         >
           <AlertCircle className="h-3.5 w-3.5 shrink-0" />
           <span>
-            Filter error on <strong className="font-mono">{firstErrorEntry[0]}</strong> (pos{" "}
+            Filter error on <strong>{firstErrorEntry[0]}</strong> (pos{" "}
             {firstErrorEntry[1].position}): {firstErrorEntry[1].message}
           </span>
         </div>

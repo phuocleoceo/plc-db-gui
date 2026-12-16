@@ -214,3 +214,15 @@ pub struct TableCountResult {
     pub timed_out: bool,
     pub elapsed_ms: u64,
 }
+
+/// Transaction status of a session with manual commit control (Oracle).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TransactionState {
+    /// The session runs in manual-commit mode (COMMIT / ROLLBACK required).
+    pub manual: bool,
+    /// Uncommitted changes (or row locks) currently exist in the session.
+    pub pending: bool,
+    /// Number of data-changing statements executed since the last COMMIT / ROLLBACK.
+    pub pending_statements: u32,
+}

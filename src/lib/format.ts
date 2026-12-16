@@ -50,6 +50,11 @@ export function parseEditedCellValue(raw: string, original?: DbValue, dirty = tr
       return { type: "decimal", value: raw };
     case "json":
       return { type: "json", value: raw };
+    // Keep temporal types so engines can emit typed literals (Oracle: TIMESTAMP '…')
+    case "date":
+    case "time":
+    case "timestamp":
+      return { type: original.type, value: raw };
     default:
       return { type: "text", value: raw };
   }

@@ -31,6 +31,7 @@ import { cn } from "../../lib/cn";
 import { isModKey } from "../../lib/shortcuts";
 import { useConnectionStore } from "../../stores/useConnectionStore";
 import { useSchemaStore } from "../../stores/useSchemaStore";
+import { useTransactionStore } from "../../stores/useTransactionStore";
 import { useUiStore } from "../../stores/useUiStore";
 import { useWorkspaceStore } from "../../stores/useWorkspaceStore";
 import { Badge, Button, Input } from "../ui/primitives";
@@ -59,6 +60,7 @@ type FlatTreeNode =
       session: ActiveSessionInfo;
       schemaName: string;
       expanded: boolean;
+      tablesLoaded: boolean;
       tableCount: number;
     }
   | {
@@ -169,8 +171,12 @@ export function ObjectTree() {
         for (const schemaName of schemaNames) {
           const schemaKey = `${session.sessionId}:${schemaName}`;
           const schemaNodeId = `schema:${schemaKey}`;
-          const schemaOpen = expandedSchemas[schemaKey] ?? true;
-          const allTables = meta.tablesBySchema[schemaName] ?? [];
+          // Only default to expanded when the tables are already loaded; otherwise the
+          // first click would flip a "phantom-open" empty node closed (needing 2 clicks).
+          const loadedTables = meta.tablesBySchema[schemaName];
+          const tablesLoaded = loadedTables !== undefined;
+          const schemaOpen = expandedSchemas[schemaKey] ?? tablesLoaded;
+          const allTables = loadedTables ?? [];
           const filteredTables = needle
             ? allTables.filter((t) => fuzzyMatchLower(t.name.toLowerCase(), needle))
             : allTables;
@@ -190,6 +196,7 @@ export function ObjectTree() {
             session,
             schemaName,
             expanded: schemaOpen,
+            tablesLoaded,
             tableCount: filteredTables.length,
           });
 
@@ -254,32 +261,50 @@ export function ObjectTree() {
     virtualizer.measure();
   }, [itemHeight, virtualizer]);
 
+  /** Focus the existing Redis/Mongo tab for this session, or open a new one. */
+  const openEngineTab = useCallback(
+    (conn: ConnectionConfig, sessionId: string) => {
+      const kind = conn.engine === "redis" ? "redis" : "mongo";
+      const ws = useWorkspaceStore.getState();
+      const existingTab = ws.tabs.find((t) => t.kind === kind && t.sessionId === sessionId);
+      if (existingTab) {
+        ws.setActiveTab(existingTab.id);
+        return;
+      }
+      openTab(
+        kind === "redis"
+          ? { kind, title: `${conn.name} (Redis)`, sessionId, connectionId: conn.id }
+          : {
+              kind,
+              title: `${conn.name} (MongoDB)`,
+              sessionId,
+              connectionId: conn.id,
+              database: conn.database || "admin",
+            },
+      );
+    },
+    [openTab],
+  );
+
   const handleConnect = useCallback(
     async (conn: ConnectionConfig) => {
       const existing = sessionByConnId.get(conn.id);
       if (existing) {
         selectSession(existing.sessionId);
-        setExpandedConnIds((p) => ({ ...p, [conn.id]: !p[conn.id] }));
+        // Redis / Mongo have no table tree: their workspace is the tab itself, so a
+        // click on an already-connected node must (re)open or focus that tab.
+        if (conn.engine === "redis" || conn.engine === "mongoDb") {
+          openEngineTab(conn, existing.sessionId);
+        } else {
+          setExpandedConnIds((p) => ({ ...p, [conn.id]: !p[conn.id] }));
+        }
         return;
       }
       try {
         const session = await connect(conn.id);
         setExpandedConnIds((p) => ({ ...p, [conn.id]: true }));
-        if (conn.engine === "redis") {
-          openTab({
-            kind: "redis",
-            title: `${conn.name} (Redis)`,
-            sessionId: session.sessionId,
-            connectionId: conn.id,
-          });
-        } else if (conn.engine === "mongoDb") {
-          openTab({
-            kind: "mongo",
-            title: `${conn.name} (MongoDB)`,
-            sessionId: session.sessionId,
-            connectionId: conn.id,
-            database: conn.database ?? "admin",
-          });
+        if (conn.engine === "redis" || conn.engine === "mongoDb") {
+          openEngineTab(conn, session.sessionId);
         } else {
           await loadSessionMetadata(session.sessionId);
           await restoreDrafts(session.sessionId, conn.id);
@@ -297,13 +322,45 @@ export function ObjectTree() {
       sessionByConnId,
       selectSession,
       connect,
-      openTab,
+      openEngineTab,
       loadSessionMetadata,
       restoreDrafts,
       setStatusMessage,
       pushToast,
     ],
   );
+
+  // Oracle: never drop uncommitted work silently on disconnect.
+  const handleDisconnect = async (conn: ConnectionConfig, session: ActiveSessionInfo) => {
+    const tx = await useTransactionStore.getState().refresh(session.sessionId);
+    const finish = async () => {
+      await disconnect(session.sessionId);
+      useTransactionStore.getState().clear(session.sessionId);
+    };
+    if (!tx?.pending) {
+      await finish();
+      return;
+    }
+    requestDangerConfirm({
+      title: `Discard uncommitted changes on "${conn.name}"?`,
+      description: `${tx.pendingStatements} statement(s) have not been committed. Disconnecting will ROLLBACK them. To keep them, cancel and press Commit first.`,
+      connectionId: conn.id,
+      connectionName: conn.name,
+      connectionColor: conn.color,
+      databaseName: conn.database,
+      environment: conn.environment,
+      confirmLabel: "Rollback & Disconnect",
+      warnings: [
+        {
+          kind: "UNCOMMITTED_TRANSACTION",
+          line: 0,
+          reason: "Pending transaction will be rolled back.",
+          statementPreview: "ROLLBACK",
+        },
+      ],
+      onConfirm: () => void finish(),
+    });
+  };
 
   const handleToggleSchema = useCallback(
     (session: ActiveSessionInfo, schemaName: string, currentlyOpen: boolean) => {
@@ -708,7 +765,7 @@ export function ObjectTree() {
                                 Run SQL File (Stream)
                               </ContextMenu.Item>
                               <ContextMenu.Item
-                                onSelect={() => void disconnect(session.sessionId)}
+                                onSelect={() => void handleDisconnect(conn, session)}
                                 className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
                               >
                                 <Plug className="h-3.5 w-3.5 text-muted" />
@@ -774,7 +831,11 @@ export function ObjectTree() {
                       )}
                       <Layers className="h-3 w-3 shrink-0 text-primary/80" />
                       <span className="truncate">{node.label}</span>
-                      <span className="ml-auto text-[10px] opacity-75">{node.tableCount}</span>
+                      {node.tablesLoaded ? (
+                        <span className="ml-auto text-[10px] opacity-75">{node.tableCount}</span>
+                      ) : node.expanded ? (
+                        <Loader2 className="ml-auto h-3 w-3 shrink-0 animate-spin" />
+                      ) : null}
                     </button>
                   </div>
                 );

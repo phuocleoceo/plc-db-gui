@@ -48,6 +48,10 @@ pub fn build_specta() -> Builder<tauri::Wry> {
         commands::metadata::mongo_list_collections,
         // Queries, Streaming Execution, Result Store, Explain, Cancel, NoSQL Ops
         commands::query::execute_script,
+        // Manual transactions (Oracle)
+        commands::transaction::get_transaction_state,
+        commands::transaction::commit_transaction,
+        commands::transaction::rollback_transaction,
         commands::query::get_result_rows,
         commands::query::fetch_more_result_rows,
         commands::query::release_result,

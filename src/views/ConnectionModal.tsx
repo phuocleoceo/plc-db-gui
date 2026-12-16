@@ -19,6 +19,7 @@ const ENGINES: { value: DatabaseEngine; label: string; defaultPort: number | nul
   { value: "mySql", label: "MySQL / MariaDB", defaultPort: 3306 },
   { value: "sqlite", label: "SQLite", defaultPort: null, fileBased: true },
   { value: "mssql", label: "SQL Server (MSSQL)", defaultPort: 1433 },
+  { value: "oracle", label: "Oracle", defaultPort: 1521 },
   { value: "redis", label: "Redis", defaultPort: 6379 },
   { value: "mongoDb", label: "MongoDB", defaultPort: 27017 },
   { value: "duckDb", label: "DuckDB", defaultPort: null, fileBased: true },
@@ -61,6 +62,8 @@ function createEmptyConnection(): ConnectionConfig {
     color: "#10b981",
     readOnly: false,
     redisDb: 0,
+    oracleUseSid: false,
+    autoCommit: false,
     createdAt: now,
     updatedAt: now,
   };
@@ -196,7 +199,7 @@ export function ConnectionModal() {
           value={uriInput}
           onChange={(e) => setUriInput(e.target.value)}
           placeholder="Paste URI (postgres://, mysql://, sqlite://, redis://, mongodb://)..."
-          className="h-6 border-0 bg-transparent px-1 font-mono text-[11px] hover:border-transparent focus:ring-0"
+          className="h-6 border-0 bg-transparent px-1 text-[11px] hover:border-transparent focus:ring-0"
         />
         <Button variant="outline" size="xs" onClick={handleParseUri}>
           Parse URI
@@ -270,7 +273,7 @@ export function ConnectionModal() {
                   onChange={(e) => setForm({ ...form, color: e.target.value })}
                   className="h-4 w-5 cursor-pointer border-0 bg-transparent p-0"
                 />
-                <span className="font-mono text-[10px] text-muted">
+                <span className="text-[10px] text-muted">
                   {form.color ?? "#10b981"}
                 </span>
               </div>
@@ -316,7 +319,6 @@ export function ConnectionModal() {
                   value={form.filePath ?? ""}
                   onChange={(e) => setForm({ ...form, filePath: e.target.value })}
                   placeholder="/path/to/database.sqlite"
-                  className="font-mono"
                 />
                 <Button variant="outline" onClick={handleBrowseFile}>
                   <FolderOpen className="h-3.5 w-3.5" />
@@ -373,6 +375,24 @@ export function ConnectionModal() {
                     onChange={(e) => setForm({ ...form, redisDb: Number(e.target.value) })}
                   />
                 </label>
+              ) : form.engine === "oracle" ? (
+                <div className="space-y-1">
+                  <span className="flex items-center justify-between font-medium text-muted">
+                    {form.oracleUseSid ? "SID" : "Service Name"}
+                    <span className="flex items-center gap-1.5 text-[10px] font-normal">
+                      Use SID
+                      <Switch
+                        checked={Boolean(form.oracleUseSid)}
+                        onCheckedChange={(checked) => setForm({ ...form, oracleUseSid: checked })}
+                      />
+                    </span>
+                  </span>
+                  <Input
+                    value={form.database ?? ""}
+                    onChange={(e) => setForm({ ...form, database: e.target.value })}
+                    placeholder={form.oracleUseSid ? "ORCL" : "FREEPDB1"}
+                  />
+                </div>
               ) : (
                 <label className="space-y-1">
                   <span className="font-medium text-muted">Default Database</span>
@@ -381,6 +401,21 @@ export function ConnectionModal() {
                     onChange={(e) => setForm({ ...form, database: e.target.value })}
                   />
                 </label>
+              )}
+              {form.engine === "oracle" && (
+                <div className="col-span-2 flex items-center justify-between rounded border border-border bg-surface-muted/40 px-3 py-2">
+                  <div>
+                    <div className="font-medium text-foreground">Auto-commit</div>
+                    <div className="text-[10px] text-muted">
+                      Off (Oracle default): changes stay pending until you press Commit or
+                      Rollback. On: every statement and grid save is committed immediately.
+                    </div>
+                  </div>
+                  <Switch
+                    checked={Boolean(form.autoCommit)}
+                    onCheckedChange={(checked) => setForm({ ...form, autoCommit: checked })}
+                  />
+                </div>
               )}
             </>
           )}

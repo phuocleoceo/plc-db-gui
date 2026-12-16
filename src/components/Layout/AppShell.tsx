@@ -523,7 +523,7 @@ export function AppShell({ isDark }: { isDark: boolean }) {
                 ].map(([label, keys]) => (
                   <div key={label} className="flex items-center justify-between gap-2">
                     <span className="text-muted">{label}</span>
-                    <kbd className="rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-foreground">
+                    <kbd className="rounded border border-border bg-background px-1.5 py-0.5 text-[10px] text-foreground">
                       {keys}
                     </kbd>
                   </div>

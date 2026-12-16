@@ -29,6 +29,8 @@ interface SchemaStoreState {
   clearSession: (sessionId: string) => void;
 }
 
+const DEFAULT_SCHEMA_NAMES = ["public", "dbo", "main"];
+
 // Single-flight deduplication + generation counters inspired by DbGate's cache.ts (U-10)
 const inflightMetadata = new Map<string, Promise<void>>();
 const inflightTables = new Map<string, Promise<TableSummary[]>>();
@@ -133,7 +135,10 @@ export const useSchemaStore = create<SchemaStoreState>((set, get) => ({
         };
 
         if (schemas.length > 0) {
-          const firstSchema = schemas[0].name;
+          // Preload the engine's default schema (schemas are sorted alphabetically,
+          // so schemas[0] is often e.g. "audit" rather than "public").
+          const preferred = schemas.find((s) => DEFAULT_SCHEMA_NAMES.includes(s.name));
+          const firstSchema = (preferred ?? schemas[0]).name;
           tablesBySchema[firstSchema] = await api
             .listTables(sessionId, null, firstSchema)
             .catch(() => tablesBySchema[firstSchema] ?? []);

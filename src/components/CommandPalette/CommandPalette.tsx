@@ -159,7 +159,7 @@ export function CommandPalette() {
                   <PanelLeft className="h-3.5 w-3.5 text-muted" />
                   Toggle Explorer Sidebar
                 </span>
-                <kbd className="font-mono text-[10px] text-muted">{formatShortcut("B")}</kbd>
+                <kbd className="text-[10px] text-muted">{formatShortcut("B")}</kbd>
               </Command.Item>
 
               <Command.Item
@@ -199,7 +199,7 @@ export function CommandPalette() {
                   <ZoomIn className="h-3.5 w-3.5 text-muted" />
                   Zoom In (Current: {Math.round(uiZoom * 100)}%)
                 </span>
-                <kbd className="font-mono text-[10px] text-muted">{formatShortcut("=")}</kbd>
+                <kbd className="text-[10px] text-muted">{formatShortcut("=")}</kbd>
               </Command.Item>
 
               <Command.Item
@@ -213,7 +213,7 @@ export function CommandPalette() {
                   <ZoomOut className="h-3.5 w-3.5 text-muted" />
                   Zoom Out (Current: {Math.round(uiZoom * 100)}%)
                 </span>
-                <kbd className="font-mono text-[10px] text-muted">{formatShortcut("-")}</kbd>
+                <kbd className="text-[10px] text-muted">{formatShortcut("-")}</kbd>
               </Command.Item>
 
               <Command.Item
@@ -227,7 +227,7 @@ export function CommandPalette() {
                   <RotateCcw className="h-3.5 w-3.5 text-muted" />
                   Reset Zoom to 100%
                 </span>
-                <kbd className="font-mono text-[10px] text-muted">{formatShortcut("0")}</kbd>
+                <kbd className="text-[10px] text-muted">{formatShortcut("0")}</kbd>
               </Command.Item>
 
               {closedTabs.length > 0 && (
@@ -242,7 +242,7 @@ export function CommandPalette() {
                     <RotateCcw className="h-3.5 w-3.5 text-muted" />
                     Reopen Last Closed Tab ({closedTabs[0].title})
                   </span>
-                  <kbd className="font-mono text-[10px] text-muted">
+                  <kbd className="text-[10px] text-muted">
                     ⇧{formatShortcut("T")}
                   </kbd>
                 </Command.Item>
@@ -282,7 +282,7 @@ export function CommandPalette() {
                   <Keyboard className="h-3.5 w-3.5 text-muted" />
                   Show Keyboard Shortcuts
                 </span>
-                <kbd className="font-mono text-[10px] text-muted">?</kbd>
+                <kbd className="text-[10px] text-muted">?</kbd>
               </Command.Item>
             </Command.Group>
 
