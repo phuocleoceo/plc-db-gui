@@ -207,7 +207,6 @@ export function ImportExportModal() {
               value={filePath}
               onChange={(e) => setFilePath(e.target.value)}
               placeholder="/path/to/file..."
-              className="font-mono"
             />
             <Button variant="outline" onClick={handleChooseFile}>
               <FolderOpen className="h-3.5 w-3.5" /> Browse
@@ -242,7 +241,7 @@ export function ImportExportModal() {
                 <tbody>
                   {mappings.map((m, idx) => (
                     <tr key={m.sourceColumn} className="border-t border-border/60">
-                      <td className="px-2 py-1 font-mono">{m.sourceColumn}</td>
+                      <td className="px-2 py-1">{m.sourceColumn}</td>
                       <td className="px-2 py-1">
                         <Input
                           value={m.targetColumn}
@@ -253,7 +252,7 @@ export function ImportExportModal() {
                               ),
                             )
                           }
-                          className="h-6 font-mono text-[11px]"
+                          className="h-6 text-[11px]"
                         />
                       </td>
                       <td className="px-2 py-1">
@@ -277,7 +276,7 @@ export function ImportExportModal() {
                 Preview (first {preview.sampleRows.length} rows)
               </div>
               <div className="max-h-36 overflow-auto rounded border border-border">
-                <table className="w-full font-mono text-[11px]">
+                <table className="w-full tabular-nums text-[11px]">
                   <thead className="bg-surface-muted/70">
                     <tr>
                       {preview.sourceColumns.map((c) => (
@@ -321,7 +320,7 @@ export function ImportExportModal() {
           <div className="rounded border border-border bg-background/60 p-3 space-y-1.5">
             <div className="flex items-center justify-between font-medium">
               <span>{progress.message ?? progress.status}</span>
-              <span className="font-mono text-muted">
+              <span className="tabular-nums text-muted">
                 {progress.rowsProcessed.toLocaleString()} items • {formatBytes(progress.bytesProcessed)} •{" "}
                 {progress.elapsedMs}ms
               </span>

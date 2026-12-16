@@ -5,15 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["sqlite", "postgres", "mysql", "mssql", "redis", "mongodb"]
+default = ["sqlite", "postgres", "mysql", "mssql", "oracle", "redis", "mongodb"]
 sqlite = ["dep:rusqlite"]
 postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:postgres-types"]
 mysql = ["dep:mysql_async"]
 mssql = ["dep:tiberius"]
+oracle = ["dep:oracle-rs"]
 redis = ["dep:redis"]
 mongodb = ["dep:mongodb", "dep:bson"]
 duckdb = ["dep:duckdb"]
-all-drivers = ["sqlite", "postgres", "mysql", "mssql", "redis", "mongodb", "duckdb"]
+all-drivers = ["sqlite", "postgres", "mysql", "mssql", "oracle", "redis", "mongodb", "duckdb"]
 
 [dependencies]
 async-trait.workspace = true
@@ -38,6 +39,7 @@ tokio-postgres-rustls = { workspace = true, optional = true }
 postgres-types = { workspace = true, optional = true }
 mysql_async = { workspace = true, optional = true }
 tiberius = { workspace = true, optional = true }
+oracle-rs = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 mongodb = { workspace = true, optional = true }
 bson = { workspace = true, optional = true }

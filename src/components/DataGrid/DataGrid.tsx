@@ -162,12 +162,12 @@ const GridCell = React.memo(function GridCell({
               onCancelEdit();
             }
           }}
-          className="h-full w-full bg-background px-1.5 font-mono text-xs text-foreground outline-2 outline-primary"
+          className="h-full w-full bg-background px-1.5 tabular-nums text-xs text-foreground outline-2 outline-primary"
         />
       ) : (
         <div
           className={cn(
-            "flex h-full w-full items-center justify-between gap-1 truncate px-2 font-mono text-xs select-none",
+            "flex h-full w-full items-center justify-between gap-1 truncate px-2 tabular-nums text-xs select-none",
             isNull && "italic text-slate-600 dark:text-slate-400",
           )}
         >
@@ -850,7 +850,7 @@ export function DataGrid({
                         )
                       }
                       style={{ width: ROW_NUM_COL_WIDTH }}
-                      className="sticky left-0 z-10 flex h-full shrink-0 items-center justify-center border-r border-border bg-surface/90 font-mono text-[10px] text-muted hover:bg-surface-muted hover:text-foreground"
+                      className="sticky left-0 z-10 flex h-full shrink-0 items-center justify-center border-r border-border bg-surface/90 tabular-nums text-[10px] text-muted hover:bg-surface-muted hover:text-foreground"
                     >
                       {isInserted ? "+" : model.existingIdx + 1}
                     </button>
@@ -858,7 +858,7 @@ export function DataGrid({
                     {/* Virtualized Cells */}
                     <div className="relative h-full flex-1">
                       {model.loading ? (
-                        <div className="flex h-full items-center px-3 font-mono text-[11px] text-muted">
+                        <div className="flex h-full items-center px-3 text-[11px] text-muted">
                           Loading rows...
                         </div>
                       ) : (

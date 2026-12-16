@@ -6,6 +6,7 @@ import {
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import {
   MSSQL,
+  PLSQL,
   MySQL,
   PostgreSQL,
   SQLite,
@@ -103,6 +104,8 @@ function dialectForEngine(engine: DatabaseEngine) {
       return SQLite;
     case "mssql":
       return MSSQL;
+    case "oracle":
+      return PLSQL;
     default:
       return StandardSQL;
   }

@@ -1,4 +1,7 @@
-use crate::{build_cell_inspector_payload, tls::build_rustls_config};
+use crate::{
+    annotate_columns, build_cell_inspector_payload, empty_query_result, tls::build_rustls_config,
+    trim_page_sentinel, StructureCache,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures::{pin_mut, SinkExt, TryStreamExt};
@@ -29,9 +32,11 @@ pub struct PostgresDriver;
 pub struct PostgresSession {
     client: Arc<Client>,
     cancel_token: CancelToken,
-    use_tls: bool,
-    ssl_config: plc_db_core::SslConfig,
+    /// TLS config built once at connect time and reused for cancel requests
+    /// (rebuilding it reloads the OS root-cert store on every cancel).
+    tls_config: Option<rustls::ClientConfig>,
     read_only: bool,
+    structure_cache: StructureCache,
 }
 
 #[async_trait]
@@ -75,8 +80,12 @@ impl DbDriver for PostgresDriver {
         pg_cfg.ssl_mode(pg_ssl_mode);
 
         let use_tls = !matches!(config.ssl.mode, SslMode::Disable);
-        let client = if use_tls {
-            let tls_cfg = build_rustls_config(&config.ssl)?;
+        let tls_config = if use_tls {
+            Some(build_rustls_config(&config.ssl)?)
+        } else {
+            None
+        };
+        let client = if let Some(tls_cfg) = tls_config.clone() {
             let tls = MakeRustlsConnect::new(tls_cfg);
             let (client, connection) = pg_cfg.connect(tls).await.map_err(|e| {
                 let detail = format_pg_error(&e);
@@ -105,9 +114,9 @@ impl DbDriver for PostgresDriver {
         Ok(Arc::new(PostgresSession {
             client: Arc::new(client),
             cancel_token,
-            use_tls,
-            ssl_config: config.ssl.clone(),
+            tls_config,
             read_only: config.read_only,
+            structure_cache: StructureCache::default(),
         }))
     }
 
@@ -300,33 +309,43 @@ fn decode_pg_value(row: &Row, idx: usize, truncate_large: bool) -> DbValue {
 
 impl PostgresSession {
     async fn send_cancel(&self) {
-        if self.use_tls {
-            if let Ok(cfg) = build_rustls_config(&self.ssl_config) {
-                let _ = self
-                    .cancel_token
-                    .cancel_query(MakeRustlsConnect::new(cfg))
-                    .await;
-            }
-        } else {
-            let _ = self.cancel_token.cancel_query(NoTls).await;
-        }
+        cancel_with(&self.cancel_token, self.tls_config.clone()).await;
     }
 
     fn spawn_cancel_listener(&self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
         let token = self.cancel_token.clone();
-        let use_tls = self.use_tls;
-        let ssl = self.ssl_config.clone();
+        let tls = self.tls_config.clone();
         tokio::spawn(async move {
             cancel.cancelled().await;
-            if use_tls {
-                if let Ok(cfg) = build_rustls_config(&ssl) {
-                    let _ = token.cancel_query(MakeRustlsConnect::new(cfg)).await;
-                }
-            } else {
-                let _ = token.cancel_query(NoTls).await;
-            }
+            cancel_with(&token, tls).await;
         })
     }
+
+    /// Table structure for grid annotations, served from a short TTL cache.
+    async fn cached_table_structure(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> DbResult<TableStructure> {
+        let schema_key = schema.unwrap_or("public");
+        if let Some(hit) = self.structure_cache.get(schema_key, table) {
+            return Ok(hit);
+        }
+        let structure = self.get_table_structure(schema, table).await?;
+        self.structure_cache.put(schema_key, table, &structure);
+        Ok(structure)
+    }
+
+    fn invalidate_structure_cache(&self) {
+        self.structure_cache.clear();
+    }
+}
+
+async fn cancel_with(token: &CancelToken, tls: Option<rustls::ClientConfig>) {
+    let _ = match tls {
+        Some(cfg) => token.cancel_query(MakeRustlsConnect::new(cfg)).await,
+        None => token.cancel_query(NoTls).await,
+    };
 }
 
 #[async_trait]
@@ -775,6 +794,8 @@ impl DbSession for PostgresSession {
         let result = match stmt_res {
             Ok(stmt) => {
                 if stmt.columns().is_empty() {
+                    // DDL (ALTER / DROP / CREATE ...) may change table structure.
+                    self.invalidate_structure_cache();
                     let affected = self
                         .client
                         .execute(&stmt, &[])
@@ -983,6 +1004,7 @@ impl DbSession for PostgresSession {
         if self.read_only {
             return Err(DbError::ReadOnly);
         }
+        self.invalidate_structure_cache();
         let watcher = self.spawn_cancel_listener(cancel);
         self.client
             .batch_execute("BEGIN")
@@ -1025,45 +1047,29 @@ impl DbSession for PostgresSession {
             request.keyset_cursor.as_ref(),
             SqlDialect::Postgres,
         );
-        let mut results = self
-            .execute_statement(
+        // The SQL already carries `LIMIT limit + 1`, so read that sentinel row
+        // ourselves: hitting `max_rows` would fire a cancel request (a brand-new
+        // TCP/TLS connection) for a query that has already finished — and a late
+        // cancel can abort the next statement on this connection.
+        //
+        // The SELECT and the (cached) structure lookup are awaited together:
+        // tokio-postgres pipelines concurrent requests over one connection, so
+        // the round-trips overlap instead of adding up.
+        let (results, structure) = tokio::join!(
+            self.execute_statement(
                 &sql,
                 cancel.clone(),
                 FetchLimits {
-                    max_rows: Some(request.limit),
+                    max_rows: Some(fetch_limit),
                 },
-            )
-            .await?;
-        let mut page = results.pop().unwrap_or(QueryResult {
-            columns: vec![],
-            rows: vec![],
-            rows_affected: None,
-            total_rows: None,
-            total_rows_estimated: false,
-            elapsed_ms: 0,
-            has_more: false,
-            message: None,
-            result_id: None,
-        });
-
-        if let Ok(structure) = self
-            .get_table_structure(request.schema.as_deref(), &request.table)
-            .await
-        {
-            for col_meta in &mut page.columns {
-                if let Some(def) = structure.columns.iter().find(|c| c.name == col_meta.name) {
-                    col_meta.nullable = def.nullable;
-                    col_meta.is_primary_key = def.is_primary_key;
-                }
-                if let Some(fk) = structure
-                    .foreign_keys
-                    .iter()
-                    .find(|fk| fk.columns.iter().any(|c| c == &col_meta.name))
-                {
-                    col_meta.fk_ref_table = Some(fk.ref_table.clone());
-                    col_meta.fk_ref_column = fk.ref_columns.first().cloned();
-                }
-            }
+            ),
+            self.cached_table_structure(request.schema.as_deref(), &request.table),
+        );
+        let mut results = results?;
+        let mut page = results.pop().unwrap_or_else(empty_query_result);
+        trim_page_sentinel(&mut page, request.limit);
+        if let Ok(structure) = structure {
+            annotate_columns(&mut page.columns, &structure, false);
         }
 
         let effective_mode = match request.count_mode {

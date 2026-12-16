@@ -1,18 +1,22 @@
+use crate::{
+    annotate_columns, empty_query_result, group_cached_tables, trim_page_sentinel, StructureCache,
+};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use plc_db_core::{
-    CachedColumnMeta, CachedTableMeta, ColumnDef, ColumnMeta, ConnectionConfig,
-    ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult,
-    DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef, PrimaryKeyDef,
-    QueryResult, SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind,
-    TableStructure, TableSummary,
+    CachedColumnMeta, ColumnDef, ColumnMeta, ConnectionConfig, ConnectionTestResult, CountMode,
+    DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult, DbSession, DbValue, ExplainResult,
+    FetchLimits, ForeignKeyDef, IndexDef, PrimaryKeyDef, QueryResult, SchemaCache, SchemaInfo,
+    SslMode, TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem, Row};
+use tiberius::{
+    AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem, QueryStream, Row,
+};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
@@ -24,6 +28,48 @@ pub struct MssqlSession {
     client: Mutex<Client<Compat<TcpStream>>>,
     database: Option<String>,
     read_only: bool,
+    structure_cache: StructureCache,
+}
+
+impl MssqlSession {
+    /// Table structure for grid annotations, served from a short TTL cache.
+    async fn cached_table_structure(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> DbResult<TableStructure> {
+        let schema_key = schema.unwrap_or("dbo");
+        if let Some(hit) = self.structure_cache.get(schema_key, table) {
+            return Ok(hit);
+        }
+        let structure = self.get_table_structure(schema, table).await?;
+        self.structure_cache.put(schema_key, table, &structure);
+        Ok(structure)
+    }
+}
+
+/// Collects a multi-SELECT batch into exactly `count` result sets, keyed by each
+/// row's result index. (tiberius' `into_results` silently drops an EMPTY result
+/// set in the middle of a batch, which would shift every later set by one.)
+async fn collect_result_sets(
+    mut stream: QueryStream<'_>,
+    count: usize,
+) -> DbResult<std::vec::IntoIter<Vec<Row>>> {
+    let mut sets: Vec<Vec<Row>> = (0..count).map(|_| Vec::new()).collect();
+    while let Some(item) = stream.try_next().await.map_err(map_tds_err)? {
+        if let QueryItem::Row(row) = item {
+            if let Some(set) = sets.get_mut(row.result_index()) {
+                set.push(row);
+            }
+        }
+    }
+    Ok(sets.into_iter())
+}
+
+/// Anything that is not a plain read may change table structure.
+fn may_change_structure(sql: &str) -> bool {
+    let head = sql.trim_start().get(..6).unwrap_or("").to_ascii_uppercase();
+    !(head.starts_with("SELECT") || head.starts_with("WITH"))
 }
 
 #[async_trait]
@@ -64,6 +110,7 @@ impl DbDriver for MssqlDriver {
             client: Mutex::new(client),
             database: config.database.clone(),
             read_only: config.read_only,
+            structure_cache: StructureCache::default(),
         }))
     }
 
@@ -262,32 +309,23 @@ impl DbSession for MssqlSession {
         let target_schema = schema.unwrap_or("dbo");
         let mut client = self.client.lock().await;
 
-        let col_rows = client
+        // One batch = one round-trip for columns, PK, FKs and indexes
+        // (the session has a single connection, so 4 sequential queries
+        // also blocked every other operation for 4 round-trips).
+        let sets = client
             .query(
-                "SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, ORDINAL_POSITION \
-                 FROM INFORMATION_SCHEMA.COLUMNS \
-                 WHERE TABLE_SCHEMA = @P1 AND TABLE_NAME = @P2 ORDER BY ORDINAL_POSITION",
+                "SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, ORDINAL_POSITION FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = @P1 AND TABLE_NAME = @P2 ORDER BY ORDINAL_POSITION; \
+                 SELECT kcu.COLUMN_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' AND tc.TABLE_SCHEMA = @P1 AND tc.TABLE_NAME = @P2; \
+                 SELECT fk.name, c1.name, s2.name, t2.name, c2.name FROM sys.foreign_keys fk JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id JOIN sys.tables t1 ON fkc.parent_object_id = t1.object_id JOIN sys.schemas s1 ON t1.schema_id = s1.schema_id JOIN sys.columns c1 ON fkc.parent_object_id = c1.object_id AND fkc.parent_column_id = c1.column_id JOIN sys.tables t2 ON fkc.referenced_object_id = t2.object_id JOIN sys.schemas s2 ON t2.schema_id = s2.schema_id JOIN sys.columns c2 ON fkc.referenced_object_id = c2.object_id AND fkc.referenced_column_id = c2.column_id WHERE s1.name = @P1 AND t1.name = @P2; \
+                 SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc FROM sys.indexes i JOIN sys.tables t ON i.object_id = t.object_id JOIN sys.schemas s ON t.schema_id = s.schema_id WHERE s.name = @P1 AND t.name = @P2 AND i.name IS NOT NULL",
                 &[&target_schema, &table],
             )
             .await
-            .map_err(map_tds_err)?
-            .into_first_result()
-            .await
             .map_err(map_tds_err)?;
+        let mut sets = collect_result_sets(sets, 4).await?;
+        let col_rows = sets.next().unwrap_or_default();
 
-        let pk_rows = client
-            .query(
-                "SELECT kcu.COLUMN_NAME \
-                 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
-                 JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
-                 WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' AND tc.TABLE_SCHEMA = @P1 AND tc.TABLE_NAME = @P2",
-                &[&target_schema, &table],
-            )
-            .await
-            .map_err(map_tds_err)?
-            .into_first_result()
-            .await
-            .map_err(map_tds_err)?;
+        let pk_rows = sets.next().unwrap_or_default();
 
         let pk_cols: Vec<String> = pk_rows
             .into_iter()
@@ -315,25 +353,7 @@ impl DbSession for MssqlSession {
             })
             .collect();
 
-        let fk_rows = client
-            .query(
-                "SELECT fk.name, c1.name, s2.name, t2.name, c2.name \
-                 FROM sys.foreign_keys fk \
-                 JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id \
-                 JOIN sys.tables t1 ON fkc.parent_object_id = t1.object_id \
-                 JOIN sys.schemas s1 ON t1.schema_id = s1.schema_id \
-                 JOIN sys.columns c1 ON fkc.parent_object_id = c1.object_id AND fkc.parent_column_id = c1.column_id \
-                 JOIN sys.tables t2 ON fkc.referenced_object_id = t2.object_id \
-                 JOIN sys.schemas s2 ON t2.schema_id = s2.schema_id \
-                 JOIN sys.columns c2 ON fkc.referenced_object_id = c2.object_id AND fkc.referenced_column_id = c2.column_id \
-                 WHERE s1.name = @P1 AND t1.name = @P2",
-                &[&target_schema, &table],
-            )
-            .await
-            .map_err(map_tds_err)?
-            .into_first_result()
-            .await
-            .map_err(map_tds_err)?;
+        let fk_rows = sets.next().unwrap_or_default();
 
         let foreign_keys: Vec<ForeignKeyDef> = fk_rows
             .into_iter()
@@ -348,20 +368,7 @@ impl DbSession for MssqlSession {
             })
             .collect();
 
-        let idx_rows = client
-            .query(
-                "SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc \
-                 FROM sys.indexes i \
-                 JOIN sys.tables t ON i.object_id = t.object_id \
-                 JOIN sys.schemas s ON t.schema_id = s.schema_id \
-                 WHERE s.name = @P1 AND t.name = @P2 AND i.name IS NOT NULL",
-                &[&target_schema, &table],
-            )
-            .await
-            .map_err(map_tds_err)?
-            .into_first_result()
-            .await
-            .map_err(map_tds_err)?;
+        let idx_rows = sets.next().unwrap_or_default();
 
         let indexes: Vec<IndexDef> = idx_rows
             .into_iter()
@@ -415,31 +422,76 @@ impl DbSession for MssqlSession {
     }
 
     async fn build_schema_cache(&self, database: Option<&str>) -> DbResult<SchemaCache> {
-        let tables = self.list_tables(database, Some("dbo")).await?;
-        let mut cached = Vec::with_capacity(tables.len());
-        for t in tables {
-            if let Ok(st) = self.get_table_structure(t.schema.as_deref(), &t.name).await {
-                cached.push(CachedTableMeta {
-                    schema: t.schema,
-                    name: t.name,
-                    kind: t.kind,
-                    columns: st
-                        .columns
-                        .into_iter()
-                        .map(|c| CachedColumnMeta {
-                            name: c.name,
-                            data_type: c.data_type,
-                            is_primary_key: c.is_primary_key,
-                        })
-                        .collect(),
-                });
-            }
-        }
+        // One batch (tables + every column with its PK flag) for all schemas,
+        // instead of 4 queries per table over the single connection.
+        let mut sets = {
+            let mut client = self.client.lock().await;
+            let stream = client
+                .simple_query(
+                    "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES \
+                     ORDER BY TABLE_SCHEMA, TABLE_TYPE, TABLE_NAME; \
+                     SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, \
+                            CASE WHEN pk.COLUMN_NAME IS NULL THEN 0 ELSE 1 END \
+                     FROM INFORMATION_SCHEMA.COLUMNS c \
+                     LEFT JOIN ( \
+                         SELECT kcu.TABLE_SCHEMA, kcu.TABLE_NAME, kcu.COLUMN_NAME \
+                         FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
+                         JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
+                           ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA \
+                         WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' \
+                     ) pk ON pk.TABLE_SCHEMA = c.TABLE_SCHEMA AND pk.TABLE_NAME = c.TABLE_NAME \
+                          AND pk.COLUMN_NAME = c.COLUMN_NAME \
+                     ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION",
+                )
+                .await
+                .map_err(map_tds_err)?;
+            collect_result_sets(stream, 2).await?
+        };
+        let table_rows = sets.next().unwrap_or_default();
+        let column_rows = sets.next().unwrap_or_default();
+
+        let mut schemas: Vec<String> = Vec::new();
+        let tables: Vec<TableSummary> = table_rows
+            .into_iter()
+            .map(|r| {
+                let schema = r.get::<&str, _>(0).unwrap_or("dbo").to_string();
+                if !schemas.contains(&schema) {
+                    schemas.push(schema.clone());
+                }
+                TableSummary {
+                    schema: Some(schema),
+                    name: r.get::<&str, _>(1).unwrap_or_default().to_string(),
+                    kind: if r.get::<&str, _>(2).unwrap_or("").contains("VIEW") {
+                        TableKind::View
+                    } else {
+                        TableKind::Table
+                    },
+                    row_count_estimate: None,
+                    comment: None,
+                }
+            })
+            .collect();
+        let columns = column_rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get::<&str, _>(0).unwrap_or("dbo").to_string(),
+                    r.get::<&str, _>(1).unwrap_or_default().to_string(),
+                    CachedColumnMeta {
+                        name: r.get::<&str, _>(2).unwrap_or_default().to_string(),
+                        data_type: r.get::<&str, _>(3).unwrap_or_default().to_string(),
+                        is_primary_key: r.get::<i32, _>(4).unwrap_or(0) == 1,
+                    },
+                )
+            })
+            .collect();
+        let cached = group_cached_tables(tables, columns);
+
         Ok(SchemaCache {
             database: database
                 .or(self.database.as_deref())
                 .map(ToString::to_string),
-            schemas: vec!["dbo".into()],
+            schemas,
             tables: cached,
             version: 1,
             partial: false,
@@ -455,6 +507,9 @@ impl DbSession for MssqlSession {
         limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
         let start = Instant::now();
+        if may_change_structure(sql) {
+            self.structure_cache.clear();
+        }
         let mut client = self.client.lock().await;
         let max_rows = limits.max_rows.map(|m| m as usize);
 
@@ -568,6 +623,7 @@ impl DbSession for MssqlSession {
         if self.read_only {
             return Err(DbError::ReadOnly);
         }
+        self.structure_cache.clear();
         let mut client = self.client.lock().await;
         client
             .simple_query("BEGIN TRANSACTION")
@@ -659,26 +715,27 @@ impl DbSession for MssqlSession {
             request.keyset_cursor.as_ref(),
             SqlDialect::Mssql,
         );
+        // `max_rows` = LIMIT + 1: stopping early would leave unread rows that
+        // tiberius must drain before the next request on this single connection.
         let mut results = self
             .execute_statement(
                 &sql,
                 cancel.clone(),
                 FetchLimits {
-                    max_rows: Some(request.limit),
+                    max_rows: Some(fetch_limit),
                 },
             )
             .await?;
-        let mut page = results.pop().unwrap_or(QueryResult {
-            columns: vec![],
-            rows: vec![],
-            rows_affected: None,
-            total_rows: None,
-            total_rows_estimated: false,
-            elapsed_ms: 0,
-            has_more: false,
-            message: None,
-            result_id: None,
-        });
+        let mut page = results.pop().unwrap_or_else(empty_query_result);
+        trim_page_sentinel(&mut page, request.limit);
+
+        // PK / FK annotations make the grid editable (they were never set for MSSQL).
+        if let Ok(structure) = self
+            .cached_table_structure(request.schema.as_deref(), &request.table)
+            .await
+        {
+            annotate_columns(&mut page.columns, &structure, true);
+        }
 
         let effective_mode = match request.count_mode {
             CountMode::None if request.include_total_count => CountMode::Estimated,

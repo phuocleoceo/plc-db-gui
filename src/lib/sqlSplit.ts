@@ -9,6 +9,14 @@ export interface StatementRange {
   startLine: number;
 }
 
+const ORACLE_PLSQL_START =
+  /^(BEGIN|DECLARE)\b|^CREATE\s+(OR\s+REPLACE\s+)?((NON)?EDITIONABLE\s+|EDITIONING\s+)?(PROCEDURE|FUNCTION|PACKAGE|TRIGGER|TYPE|LIBRARY|JAVA)\b/i;
+
+/** Oracle PL/SQL blocks keep their inner `;` (mirrors `plc-db-sql` splitter). */
+function isOraclePlsqlStart(rest: string): boolean {
+  return ORACLE_PLSQL_START.test(rest.slice(0, 160));
+}
+
 function isCommentOnly(text: string): boolean {
   const lines = text
     .split("\n")
@@ -28,6 +36,8 @@ export function splitSqlRanges(script: string, engine: DatabaseEngine): Statemen
   const isPostgres = engine === "postgres";
   const isMySql = engine === "mySql";
   const isMssql = engine === "mssql";
+  const isOracle = engine === "oracle";
+  let inPlsqlBlock = false;
 
   let i = 0;
   let stmtStart = 0;
@@ -52,7 +62,23 @@ export function splitSqlRanges(script: string, engine: DatabaseEngine): Statemen
   while (i < len) {
     const ch = script[i];
 
-    if (ch === ";") {
+    // Oracle SQL*Plus terminator: a line holding only `/`
+    if (isOracle && (i === 0 || script[i - 1] === "\n")) {
+      const nl = script.indexOf("\n", i);
+      const lineEnd = nl === -1 ? len : nl;
+      if (script.slice(i, lineEnd).trim() === "/") {
+        if (hasNonWs) pushSlice(stmtStart, i, stmtStartLine);
+        i = Math.min(lineEnd + 1, len);
+        line += 1;
+        stmtStart = i;
+        stmtStartLine = line;
+        hasNonWs = false;
+        inPlsqlBlock = false;
+        continue;
+      }
+    }
+
+    if (ch === ";" && !inPlsqlBlock) {
       pushSlice(stmtStart, i, stmtStartLine);
       i += 1;
       stmtStart = i;
@@ -65,6 +91,7 @@ export function splitSqlRanges(script: string, engine: DatabaseEngine): Statemen
       stmtStart = i;
       stmtStartLine = line;
       hasNonWs = true;
+      if (isOracle) inPlsqlBlock = isOraclePlsqlStart(script.slice(i));
     }
 
     // Line comment `--`

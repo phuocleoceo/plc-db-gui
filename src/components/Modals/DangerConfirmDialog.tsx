@@ -79,7 +79,7 @@ export function DangerConfirmDialog() {
               <Database className="h-3.5 w-3.5 text-muted" />
               <span>{dangerConfirm.connectionName ?? "Active connection"}</span>
               {dangerConfirm.databaseName && (
-                <span className="font-mono text-[11px] text-muted">
+                <span className="text-[11px] text-muted">
                   / {dangerConfirm.databaseName}
                 </span>
               )}
@@ -123,7 +123,6 @@ export function DangerConfirmDialog() {
               value={typedObject}
               onChange={(e) => setTypedObject(e.target.value)}
               placeholder={requiredTarget}
-              className="font-mono"
               autoComplete="off"
               spellCheck={false}
             />

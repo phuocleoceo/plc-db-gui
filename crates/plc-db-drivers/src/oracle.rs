@@ -1,0 +1,1452 @@
+//! Oracle driver built on `oracle-rs` (pure-Rust thin protocol: no Instant Client).
+//!
+//! Transactions: Oracle keeps DML pending until COMMIT / ROLLBACK. Unless the
+//! connection enables auto-commit, the session tracks uncommitted work and exposes
+//! it through `transaction_state`, `commit` and `rollback`.
+//!
+//! Performance:
+//! - rows are fetched in large batches (`fetch_more`) instead of the 100-row
+//!   default round-trips; grid pages read exactly `limit + 1` rows;
+//! - catalog queries use bind variables, so their SQL text never changes and the
+//!   statement cache reuses the parsed server cursor;
+//! - table structure is cached (60 s) for grid annotations; counts use optimizer
+//!   statistics (`NUM_ROWS`) instead of `COUNT(*)` on every page.
+//!
+//! `oracle-rs` never sends cursor-close messages, so every distinct SQL text leaves
+//! a cursor open server-side (ORA-01000 after `open_cursors`, default 300). The
+//! session counts distinct statements and transparently reconnects — replaying the
+//! user's `ALTER SESSION` statements — once no transaction is pending.
+
+use crate::tls::ensure_crypto_provider;
+use crate::{
+    annotate_columns, build_cell_inspector_payload, empty_query_result, group_cached_tables,
+    trim_page_sentinel, StructureCache,
+};
+use async_trait::async_trait;
+use oracle_rs::types::LobValue;
+use oracle_rs::{ColumnInfo, Config, Connection, OracleType, Row, TlsConfig, TlsMode, Value};
+use plc_db_core::{
+    CachedColumnMeta, CellInspectorPayload, ColumnDef, ColumnMeta, ConnectionConfig,
+    ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult,
+    DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef, PrimaryKeyDef,
+    QueryResult, SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind,
+    TableStructure, TableSummary, TransactionState, TruncatedKind, UniqueConstraintDef,
+};
+use plc_db_sql::{
+    build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset,
+    is_oracle_plsql_block, SqlDialect,
+};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+
+/// Rows per `fetch_more` round-trip (the protocol default is 100).
+const FETCH_BATCH: usize = 2_000;
+/// Reconnect (when no transaction is pending) after this many distinct SQL texts,
+/// well below Oracle's default `open_cursors` = 300.
+const CURSOR_RECYCLE_THRESHOLD: usize = 200;
+/// Parsed statements kept per connection (catalog + recent user queries).
+const STATEMENT_CACHE_SIZE: usize = 50;
+
+pub struct OracleDriver;
+
+#[async_trait]
+impl DbDriver for OracleDriver {
+    fn engine(&self) -> DatabaseEngine {
+        DatabaseEngine::Oracle
+    }
+
+    async fn connect(&self, config: &ConnectionConfig) -> DbResult<Arc<dyn DbSession>> {
+        let conn = open_connection(config).await?;
+        let current_schema = query_current_schema(&conn).await.unwrap_or_else(|_| {
+            config
+                .username
+                .clone()
+                .unwrap_or_default()
+                .to_ascii_uppercase()
+        });
+        Ok(Arc::new(OracleSession {
+            conn: RwLock::new(Arc::new(conn)),
+            config: config.clone(),
+            read_only: config.read_only,
+            auto_commit: config.auto_commit,
+            tx: Mutex::new(SessionTracker::default()),
+            current_schema: Mutex::new(current_schema),
+            structure_cache: StructureCache::default(),
+        }))
+    }
+
+    async fn test_connection(&self, config: &ConnectionConfig) -> DbResult<ConnectionTestResult> {
+        let start = Instant::now();
+        let session = self.connect(config).await?;
+        let version = session.server_version().await?;
+        Ok(ConnectionTestResult {
+            success: true,
+            server_version: Some(version),
+            latency_ms: start.elapsed().as_millis() as u64,
+            message: "Successfully connected to Oracle".into(),
+        })
+    }
+}
+
+async fn open_connection(config: &ConnectionConfig) -> DbResult<Connection> {
+    let host = config.effective_host().trim();
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    let port = config.effective_port();
+    let service = config
+        .database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            DbError::InvalidConfig("Oracle requires a service name (or SID) in Database".into())
+        })?;
+    let user = config.username.clone().unwrap_or_default();
+    let password = config.password.clone().unwrap_or_default();
+
+    let mut cfg = if config.oracle_use_sid {
+        Config::with_sid(host, port, service, user, password)
+    } else {
+        Config::new(host, port, service, user, password)
+    }
+    .with_statement_cache_size(STATEMENT_CACHE_SIZE)
+    .connect_timeout(Duration::from_secs(20));
+
+    if !matches!(config.ssl.mode, SslMode::Disable) {
+        // `oracle-rs` builds its rustls config from the process-default provider;
+        // with several providers compiled in, one must be installed explicitly.
+        ensure_crypto_provider()?;
+        let mut tls = TlsConfig::new();
+        if config.ssl.accept_invalid_certs {
+            tls = tls.danger_accept_invalid_certs();
+        }
+        cfg = cfg.tls(TlsMode::Require).tls_config(tls);
+    }
+
+    let conn = Connection::connect_with_config(cfg)
+        .await
+        .map_err(|e| DbError::ConnectionFailed(format!("Oracle connect failed: {e}")))?;
+    // ISO date formats: text typed into DATE / TIMESTAMP cells (and implicit
+    // conversions in user SQL) no longer depend on the server's NLS defaults
+    // (often `DD-MON-RR`). Replayed user `ALTER SESSION`s run after this.
+    conn.execute(NLS_ISO_SESSION, &[]).await.map_err(map_err)?;
+    Ok(conn)
+}
+
+const NLS_ISO_SESSION: &str = "ALTER SESSION SET \
+     NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' \
+     NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6' \
+     NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM'";
+
+async fn query_current_schema(conn: &Connection) -> DbResult<String> {
+    let res = conn
+        .query(
+            "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL",
+            &[],
+        )
+        .await
+        .map_err(map_err)?;
+    res.rows
+        .first()
+        .and_then(|r| r.get(0))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .ok_or_else(|| DbError::Internal("CURRENT_SCHEMA unavailable".into()))
+}
+
+fn map_err(err: oracle_rs::Error) -> DbError {
+    DbError::QueryFailed {
+        message: err.to_string(),
+        line: None,
+        col: None,
+        detail: None,
+    }
+}
+
+/// Per-session transaction + cursor bookkeeping.
+#[derive(Default)]
+struct SessionTracker {
+    pending: bool,
+    pending_statements: u32,
+    /// Hashes of distinct SQL texts parsed on the current connection.
+    distinct_sql: HashSet<u64>,
+    /// `ALTER SESSION …` statements to replay after a reconnect.
+    session_setup: Vec<String>,
+}
+
+pub struct OracleSession {
+    /// Held (read) for the duration of every operation; a recycle takes the write
+    /// lock, so it waits for in-flight work and never swaps a busy connection.
+    conn: RwLock<Arc<Connection>>,
+    config: ConnectionConfig,
+    read_only: bool,
+    auto_commit: bool,
+    tx: Mutex<SessionTracker>,
+    current_schema: Mutex<String>,
+    structure_cache: StructureCache,
+}
+
+/// What a statement does to the transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StmtKind {
+    Query,
+    /// `SELECT … FOR UPDATE` takes row locks: a transaction is open until COMMIT.
+    QueryForUpdate,
+    Dml,
+    /// DDL commits implicitly (before and after) in Oracle.
+    Ddl,
+    PlSql,
+    Commit,
+    Rollback,
+    AlterSession,
+    Other,
+}
+
+/// Skips leading whitespace and `--` / `/* */` comments (oracle-rs classifies a
+/// statement by its first word, so a leading comment would turn a SELECT into DML).
+fn strip_leading_comments(sql: &str) -> &str {
+    let mut s = sql.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest.find('\n').map_or("", |p| &rest[p + 1..]).trim_start();
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.find("*/").map_or("", |p| &rest[p + 2..]).trim_start();
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Normalizes a statement for the server and classifies it.
+fn prepare_statement(sql: &str) -> (String, StmtKind) {
+    let body = strip_leading_comments(sql).trim_end();
+    let plsql = is_oracle_plsql_block(body);
+    // A trailing `;` is a client terminator for SQL (ORA-00911 if sent), but part
+    // of the code for PL/SQL blocks (`… END;`).
+    let text = if plsql {
+        body.to_string()
+    } else {
+        body.trim_end_matches(';').trim_end().to_string()
+    };
+    let upper = text.to_ascii_uppercase();
+    let mut words = upper
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty());
+    let first = words.next().unwrap_or("");
+    let second = words.next().unwrap_or("");
+    let kind = if plsql {
+        // CREATE PROCEDURE / PACKAGE … is DDL (implicit commit); anonymous blocks may
+        // change data.
+        if first == "CREATE" {
+            StmtKind::Ddl
+        } else {
+            StmtKind::PlSql
+        }
+    } else {
+        match first {
+            "SELECT" | "WITH" if upper.contains("FOR UPDATE") => StmtKind::QueryForUpdate,
+            "SELECT" | "WITH" => StmtKind::Query,
+            "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "LOCK" => StmtKind::Dml,
+            "CREATE" | "ALTER" if second == "SESSION" => StmtKind::AlterSession,
+            "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "GRANT" | "REVOKE"
+            | "COMMENT" | "ANALYZE" | "AUDIT" | "NOAUDIT" | "PURGE" | "FLASHBACK" => StmtKind::Ddl,
+            "CALL" | "EXEC" | "EXECUTE" => StmtKind::PlSql,
+            "COMMIT" => StmtKind::Commit,
+            // `ROLLBACK TO [SAVEPOINT] x` keeps the transaction open.
+            "ROLLBACK" if !upper.contains(" TO ") => StmtKind::Rollback,
+            _ => StmtKind::Other,
+        }
+    };
+    (text, kind)
+}
+
+fn hash_sql(sql: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    sql.hash(&mut h);
+    h.finish()
+}
+
+fn column_meta(col: &ColumnInfo) -> ColumnMeta {
+    ColumnMeta {
+        name: col.name.clone(),
+        data_type: oracle_type_name(col),
+        nullable: col.nullable,
+        is_primary_key: false,
+        fk_ref_table: None,
+        fk_ref_column: None,
+    }
+}
+
+fn oracle_type_name(col: &ColumnInfo) -> String {
+    match col.oracle_type {
+        OracleType::Varchar => "VARCHAR2",
+        OracleType::Char => "CHAR",
+        OracleType::Number => "NUMBER",
+        OracleType::BinaryInteger => "BINARY_INTEGER",
+        OracleType::BinaryFloat => "BINARY_FLOAT",
+        OracleType::BinaryDouble => "BINARY_DOUBLE",
+        OracleType::Date => "DATE",
+        OracleType::Timestamp => "TIMESTAMP",
+        OracleType::TimestampTz => "TIMESTAMP WITH TIME ZONE",
+        OracleType::TimestampLtz => "TIMESTAMP WITH LOCAL TIME ZONE",
+        OracleType::Raw => "RAW",
+        OracleType::Clob => "CLOB",
+        OracleType::Blob => "BLOB",
+        OracleType::Json => "JSON",
+        OracleType::Rowid | OracleType::Urowid => "ROWID",
+        OracleType::Boolean => "BOOLEAN",
+        OracleType::Vector => "VECTOR",
+        _ => "OTHER",
+    }
+    .to_string()
+}
+
+fn pad2(v: u8) -> String {
+    format!("{v:02}")
+}
+
+/// Converts an Oracle value to a grid value (large text / binary as previews).
+fn to_db_value(val: &Value, col: &ColumnInfo) -> DbValue {
+    match val {
+        Value::Null => DbValue::Null,
+        Value::String(s) => DbValue::Text(s.clone()).into_grid_preview(),
+        Value::Bytes(b) => DbValue::bytes(b).into_grid_preview(),
+        Value::Integer(i) => DbValue::int64(*i),
+        Value::Float(f) => DbValue::Float64(*f),
+        Value::Number(n) => {
+            let s = n.as_str();
+            if !s.contains(['.', 'e', 'E']) && s.parse::<i64>().is_ok() {
+                DbValue::Int64(s.to_string())
+            } else {
+                DbValue::Decimal(s.to_string())
+            }
+        }
+        // Oracle DATE carries a time of day.
+        Value::Date(d) => DbValue::Timestamp(format!(
+            "{:04}-{}-{} {}:{}:{}",
+            d.year,
+            pad2(d.month),
+            pad2(d.day),
+            pad2(d.hour),
+            pad2(d.minute),
+            pad2(d.second)
+        )),
+        Value::Timestamp(t) => {
+            let mut s = format!(
+                "{:04}-{}-{} {}:{}:{}",
+                t.year,
+                pad2(t.month),
+                pad2(t.day),
+                pad2(t.hour),
+                pad2(t.minute),
+                pad2(t.second)
+            );
+            if t.microsecond > 0 {
+                s.push_str(&format!(".{:06}", t.microsecond));
+            }
+            if t.has_timezone() {
+                let sign = if t.tz_hour_offset < 0 || t.tz_minute_offset < 0 {
+                    '-'
+                } else {
+                    '+'
+                };
+                s.push_str(&format!(
+                    " {sign}{:02}:{:02}",
+                    t.tz_hour_offset.unsigned_abs(),
+                    t.tz_minute_offset.unsigned_abs()
+                ));
+            }
+            DbValue::Timestamp(s)
+        }
+        Value::RowId(r) => DbValue::Text(format!("{r}")),
+        Value::Boolean(b) => DbValue::Bool(*b),
+        Value::Json(j) => DbValue::Json(j.to_string()).into_grid_preview(),
+        Value::Lob(lob) => lob_to_db_value(lob, col),
+        Value::Vector(v) => DbValue::Text(format!("{v:?}")).into_grid_preview(),
+        Value::Cursor(_) => DbValue::Text("(REF CURSOR)".into()),
+        Value::Collection(c) => DbValue::Text(format!("{c:?}")).into_grid_preview(),
+    }
+}
+
+fn is_binary_lob(col: &ColumnInfo) -> bool {
+    matches!(col.oracle_type, OracleType::Blob | OracleType::Bfile)
+}
+
+fn lob_to_db_value(lob: &LobValue, col: &ColumnInfo) -> DbValue {
+    match lob {
+        LobValue::Null => DbValue::Null,
+        LobValue::Empty if is_binary_lob(col) => DbValue::bytes(&[]),
+        LobValue::Empty => DbValue::Text(String::new()),
+        LobValue::Inline(bytes) if is_binary_lob(col) => DbValue::bytes(bytes).into_grid_preview(),
+        LobValue::Inline(bytes) => {
+            DbValue::Text(String::from_utf8_lossy(bytes).into_owned()).into_grid_preview()
+        }
+        // Not fetched inline: shown as a preview; Cell Inspector reads the full value.
+        LobValue::Locator(_) => DbValue::Truncated {
+            kind: if is_binary_lob(col) {
+                TruncatedKind::Bytes
+            } else {
+                TruncatedKind::Text
+            },
+            preview: format!("({}) — open in Cell Inspector", oracle_type_name(col)),
+            total_bytes: 0,
+        },
+    }
+}
+
+/// Builds `VARCHAR2(100)`, `NUMBER(10,2)`, … from ALL_TAB_COLUMNS fields.
+fn format_column_type(
+    data_type: &str,
+    char_length: Option<i64>,
+    data_length: Option<i64>,
+    precision: Option<i64>,
+    scale: Option<i64>,
+) -> String {
+    match data_type {
+        "VARCHAR2" | "NVARCHAR2" | "CHAR" | "NCHAR" => {
+            let len = char_length.filter(|l| *l > 0).or(data_length);
+            len.map_or(data_type.to_string(), |l| format!("{data_type}({l})"))
+        }
+        "RAW" => data_length.map_or(data_type.to_string(), |l| format!("RAW({l})")),
+        "NUMBER" => match (precision, scale) {
+            (Some(p), Some(s)) if s > 0 => format!("NUMBER({p},{s})"),
+            (Some(p), _) => format!("NUMBER({p})"),
+            (None, Some(0)) => "INTEGER".into(),
+            _ => "NUMBER".into(),
+        },
+        other => other.to_string(),
+    }
+}
+
+fn str_at(row: &Row, idx: usize) -> String {
+    row.get(idx)
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            other => {
+                to_db_value(other, &ColumnInfo::new("", OracleType::Varchar)).to_display_string()
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn opt_str_at(row: &Row, idx: usize) -> Option<String> {
+    Some(str_at(row, idx)).filter(|s| !s.is_empty())
+}
+
+fn int_at(row: &Row, idx: usize) -> Option<i64> {
+    match row.get(idx)? {
+        Value::Integer(i) => Some(*i),
+        Value::Float(f) => Some(*f as i64),
+        Value::Number(n) => n.as_str().parse::<f64>().ok().map(|f| f as i64),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn param(s: &str) -> Value {
+    Value::String(s.to_string())
+}
+
+struct FetchedRows {
+    columns: Vec<ColumnInfo>,
+    rows: Vec<Row>,
+    has_more: bool,
+}
+
+/// Runs a query, then pulls further rows in large batches until `max_rows + 1`
+/// rows are known (or the cursor is exhausted). Cancellation is honoured between
+/// round-trips — never mid-request, which would desynchronise the protocol.
+async fn fetch_rows(
+    conn: &Connection,
+    sql: &str,
+    params: &[Value],
+    max_rows: Option<usize>,
+    cancel: Option<&CancellationToken>,
+) -> DbResult<FetchedRows> {
+    let first = conn.query(sql, params).await.map_err(map_err)?;
+    let columns = first.columns;
+    let mut rows = first.rows;
+    let mut server_more = first.has_more_rows;
+    let cursor_id = first.cursor_id;
+
+    while server_more {
+        if max_rows.is_some_and(|m| rows.len() > m) {
+            break;
+        }
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DbError::Cancelled);
+        }
+        let want = max_rows.map_or(FETCH_BATCH, |m| (m + 1 - rows.len()).clamp(1, FETCH_BATCH));
+        let more = conn
+            .fetch_more(cursor_id, &columns, want as u32)
+            .await
+            .map_err(map_err)?;
+        server_more = more.has_more_rows && !more.rows.is_empty();
+        rows.extend(more.rows);
+    }
+
+    let mut has_more = server_more;
+    if let Some(m) = max_rows {
+        if rows.len() > m {
+            rows.truncate(m);
+            has_more = true;
+        }
+    }
+    Ok(FetchedRows {
+        columns,
+        rows,
+        has_more,
+    })
+}
+
+impl OracleSession {
+    fn resolve_schema(&self, schema: Option<&str>) -> String {
+        schema
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                self.current_schema
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default()
+            })
+    }
+
+    fn note_sql(&self, sql: &str) {
+        if let Ok(mut t) = self.tx.lock() {
+            t.distinct_sql.insert(hash_sql(sql));
+        }
+    }
+
+    fn mark_pending(&self, statements: u32) {
+        if let Ok(mut t) = self.tx.lock() {
+            t.pending = true;
+            t.pending_statements = t.pending_statements.saturating_add(statements);
+        }
+    }
+
+    fn clear_pending(&self) {
+        if let Ok(mut t) = self.tx.lock() {
+            t.pending = false;
+            t.pending_statements = 0;
+        }
+    }
+
+    /// Reconnects once too many distinct cursors may be open server-side, but only
+    /// while no transaction is pending (a reconnect would discard it).
+    async fn maybe_recycle(&self) -> DbResult<()> {
+        let setup = {
+            let t = self
+                .tx
+                .lock()
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+            if t.pending || t.distinct_sql.len() < CURSOR_RECYCLE_THRESHOLD {
+                return Ok(());
+            }
+            t.session_setup.clone()
+        };
+        let fresh = open_connection(&self.config).await?;
+        for stmt in &setup {
+            // Best effort: restore CURRENT_SCHEMA / NLS settings the user changed.
+            let _ = fresh.execute(stmt, &[]).await;
+        }
+        let old = {
+            let mut guard = self.conn.write().await;
+            std::mem::replace(&mut *guard, Arc::new(fresh))
+        };
+        // Logging off frees every cursor the old session still held.
+        let _ = old.close().await;
+        if let Ok(mut t) = self.tx.lock() {
+            t.distinct_sql.clear();
+        }
+        Ok(())
+    }
+
+    async fn cached_table_structure(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> DbResult<TableStructure> {
+        let owner = self.resolve_schema(schema);
+        if let Some(hit) = self.structure_cache.get(&owner, table) {
+            return Ok(hit);
+        }
+        let structure = self.get_table_structure(Some(&owner), table).await?;
+        self.structure_cache.put(&owner, table, &structure);
+        Ok(structure)
+    }
+
+    /// Reads a LOB locator fully (Cell Inspector / DDL).
+    async fn read_lob_value(
+        &self,
+        conn: &Connection,
+        val: &Value,
+        col: &ColumnInfo,
+    ) -> DbResult<DbValue> {
+        if let Value::Lob(LobValue::Locator(loc)) = val {
+            return if is_binary_lob(col) {
+                let bytes = conn.read_blob(loc).await.map_err(map_err)?;
+                Ok(DbValue::bytes(&bytes))
+            } else {
+                Ok(DbValue::Text(conn.read_clob(loc).await.map_err(map_err)?))
+            };
+        }
+        Ok(match to_db_value(val, col) {
+            DbValue::Truncated { .. } => match val {
+                Value::String(s) => DbValue::Text(s.clone()),
+                Value::Bytes(b) => DbValue::bytes(b),
+                Value::Json(j) => DbValue::Json(j.to_string()),
+                Value::Lob(LobValue::Inline(b)) if is_binary_lob(col) => DbValue::bytes(b),
+                Value::Lob(LobValue::Inline(b)) => {
+                    DbValue::Text(String::from_utf8_lossy(b).into_owned())
+                }
+                _ => DbValue::Null,
+            },
+            other => other,
+        })
+    }
+
+    async fn run_statement(
+        &self,
+        sql: &str,
+        cancel: &CancellationToken,
+        limits: FetchLimits,
+    ) -> DbResult<QueryResult> {
+        let start = Instant::now();
+        let (text, kind) = prepare_statement(sql);
+        if text.is_empty() {
+            return Ok(empty_query_result());
+        }
+        let conn = self.conn.read().await;
+        self.note_sql(&text);
+
+        let message = match kind {
+            StmtKind::Query | StmtKind::QueryForUpdate => {
+                let fetched = fetch_rows(
+                    &conn,
+                    &text,
+                    &[],
+                    limits.max_rows.map(|m| m as usize),
+                    Some(cancel),
+                )
+                .await?;
+                if kind == StmtKind::QueryForUpdate && !self.auto_commit {
+                    self.mark_pending(1);
+                }
+                let rows = fetched
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        r.values()
+                            .iter()
+                            .zip(&fetched.columns)
+                            .map(|(v, c)| to_db_value(v, c))
+                            .collect()
+                    })
+                    .collect();
+                return Ok(QueryResult {
+                    columns: fetched.columns.iter().map(column_meta).collect(),
+                    rows,
+                    rows_affected: None,
+                    total_rows: None,
+                    total_rows_estimated: false,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    has_more: fetched.has_more,
+                    message: None,
+                    result_id: None,
+                });
+            }
+            StmtKind::Commit => {
+                conn.commit().await.map_err(map_err)?;
+                self.clear_pending();
+                "Commit complete".to_string()
+            }
+            StmtKind::Rollback => {
+                conn.rollback().await.map_err(map_err)?;
+                self.clear_pending();
+                "Rollback complete".to_string()
+            }
+            _ => {
+                let res = conn.execute(&text, &[]).await.map_err(map_err)?;
+                let affected = res.rows_affected;
+                match kind {
+                    StmtKind::Ddl => {
+                        // DDL commits implicitly, including earlier pending DML.
+                        self.clear_pending();
+                        self.structure_cache.clear();
+                    }
+                    StmtKind::AlterSession => {
+                        if let Ok(mut t) = self.tx.lock() {
+                            t.session_setup.push(text.clone());
+                        }
+                        if text.to_ascii_uppercase().contains("CURRENT_SCHEMA") {
+                            if let Ok(schema) = query_current_schema(&conn).await {
+                                if let Ok(mut cur) = self.current_schema.lock() {
+                                    *cur = schema;
+                                }
+                            }
+                        }
+                    }
+                    _ if self.auto_commit => {
+                        conn.commit().await.map_err(map_err)?;
+                    }
+                    _ => self.mark_pending(1),
+                }
+                match kind {
+                    StmtKind::Dml => format!("{affected} row(s) affected"),
+                    StmtKind::Ddl | StmtKind::AlterSession => "Statement executed".into(),
+                    _ => "PL/SQL procedure successfully completed".into(),
+                }
+            }
+        };
+
+        let affected = if matches!(kind, StmtKind::Dml) {
+            message
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+        } else {
+            None
+        };
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![],
+            rows_affected: affected.or(Some(0)),
+            total_rows: None,
+            total_rows_estimated: false,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            has_more: false,
+            message: Some(message),
+            result_id: None,
+        })
+    }
+
+    async fn bulk_columns(&self, owner: &str) -> DbResult<Vec<(String, String, CachedColumnMeta)>> {
+        let conn = self.conn.read().await;
+        let fetched = fetch_rows(
+            &conn,
+            "SELECT c.OWNER, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, \
+                    CASE WHEN pk.COLUMN_NAME IS NULL THEN 0 ELSE 1 END \
+             FROM ALL_TAB_COLUMNS c \
+             LEFT JOIN ( \
+                 SELECT cc.OWNER, cc.TABLE_NAME, cc.COLUMN_NAME \
+                 FROM ALL_CONSTRAINTS k \
+                 JOIN ALL_CONS_COLUMNS cc \
+                   ON cc.OWNER = k.OWNER AND cc.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+                 WHERE k.CONSTRAINT_TYPE = 'P' AND k.OWNER = :1 \
+             ) pk ON pk.OWNER = c.OWNER AND pk.TABLE_NAME = c.TABLE_NAME \
+                 AND pk.COLUMN_NAME = c.COLUMN_NAME \
+             WHERE c.OWNER = :2 \
+             ORDER BY c.TABLE_NAME, c.COLUMN_ID",
+            &[param(owner), param(owner)],
+            None,
+            None,
+        )
+        .await?;
+        Ok(fetched
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    str_at(r, 0),
+                    str_at(r, 1),
+                    CachedColumnMeta {
+                        name: str_at(r, 2),
+                        data_type: str_at(r, 3),
+                        is_primary_key: int_at(r, 4) == Some(1),
+                    },
+                )
+            })
+            .collect())
+    }
+}
+
+#[async_trait]
+impl DbSession for OracleSession {
+    fn engine(&self) -> DatabaseEngine {
+        DatabaseEngine::Oracle
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    async fn ping(&self) -> DbResult<()> {
+        let conn = self.conn.read().await;
+        conn.ping()
+            .await
+            .map_err(|e| DbError::ConnectionFailed(e.to_string()))
+    }
+
+    async fn server_version(&self) -> DbResult<String> {
+        let conn = self.conn.read().await;
+        let info = conn.server_info().await;
+        let label = if info.banner.trim().is_empty() {
+            format!("Oracle {}", info.version)
+        } else {
+            info.banner.lines().next().unwrap_or_default().to_string()
+        };
+        Ok(label)
+    }
+
+    async fn list_databases(&self) -> DbResult<Vec<DatabaseInfo>> {
+        Ok(vec![DatabaseInfo {
+            name: self
+                .config
+                .database
+                .clone()
+                .unwrap_or_else(|| "ORACLE".into()),
+            size_bytes: None,
+            is_default: true,
+        }])
+    }
+
+    async fn list_schemas(&self, _database: Option<&str>) -> DbResult<Vec<SchemaInfo>> {
+        let conn = self.conn.read().await;
+        // ORACLE_MAINTAINED (12c+) hides SYS, SYSTEM, XDB, … ; fall back on 11g.
+        let rows = match conn
+            .query(
+                "SELECT USERNAME FROM ALL_USERS WHERE ORACLE_MAINTAINED = 'N' ORDER BY USERNAME",
+                &[],
+            )
+            .await
+        {
+            Ok(res) => res.rows,
+            Err(_) => {
+                conn.query("SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME", &[])
+                    .await
+                    .map_err(map_err)?
+                    .rows
+            }
+        };
+        let current = self.resolve_schema(None);
+        let mut names: Vec<String> = rows.iter().map(|r| str_at(r, 0)).collect();
+        // Current schema first: the tree preloads and expands the first schema.
+        names.retain(|n| n != &current);
+        names.insert(0, current);
+        Ok(names
+            .into_iter()
+            .map(|name| SchemaInfo {
+                name,
+                database: None,
+            })
+            .collect())
+    }
+
+    async fn list_tables(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+    ) -> DbResult<Vec<TableSummary>> {
+        let owner = self.resolve_schema(schema);
+        let conn = self.conn.read().await;
+        let fetched = fetch_rows(
+            &conn,
+            "SELECT TABLE_NAME, 'T', NUM_ROWS FROM ALL_TABLES \
+             WHERE OWNER = :1 AND NESTED = 'NO' AND SECONDARY = 'N' AND DROPPED = 'NO' \
+             UNION ALL \
+             SELECT VIEW_NAME, 'V', NULL FROM ALL_VIEWS WHERE OWNER = :2 \
+             ORDER BY 1",
+            &[param(&owner), param(&owner)],
+            None,
+            None,
+        )
+        .await?;
+        Ok(fetched
+            .rows
+            .iter()
+            .map(|r| TableSummary {
+                schema: Some(owner.clone()),
+                name: str_at(r, 0),
+                kind: if str_at(r, 1) == "V" {
+                    TableKind::View
+                } else {
+                    TableKind::Table
+                },
+                row_count_estimate: int_at(r, 2).and_then(|n| u64::try_from(n).ok()),
+                comment: None,
+            })
+            .collect())
+    }
+
+    async fn get_table_structure(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> DbResult<TableStructure> {
+        let owner = self.resolve_schema(schema);
+        let conn = self.conn.read().await;
+        let binds = [param(&owner), param(table)];
+
+        let cols = fetch_rows(
+            &conn,
+            "SELECT COLUMN_NAME, DATA_TYPE, CHAR_LENGTH, DATA_LENGTH, DATA_PRECISION, \
+                    DATA_SCALE, NULLABLE, COLUMN_ID \
+             FROM ALL_TAB_COLUMNS WHERE OWNER = :1 AND TABLE_NAME = :2 ORDER BY COLUMN_ID",
+            &binds,
+            None,
+            None,
+        )
+        .await?;
+        // PK / FK / UNIQUE in one round-trip.
+        let cons = fetch_rows(
+            &conn,
+            "SELECT c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, cc.COLUMN_NAME, r.OWNER, \
+                    r.TABLE_NAME, rc.COLUMN_NAME, c.DELETE_RULE \
+             FROM ALL_CONSTRAINTS c \
+             JOIN ALL_CONS_COLUMNS cc \
+               ON cc.OWNER = c.OWNER AND cc.CONSTRAINT_NAME = c.CONSTRAINT_NAME \
+             LEFT JOIN ALL_CONSTRAINTS r \
+               ON r.OWNER = c.R_OWNER AND r.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME \
+             LEFT JOIN ALL_CONS_COLUMNS rc \
+               ON rc.OWNER = r.OWNER AND rc.CONSTRAINT_NAME = r.CONSTRAINT_NAME \
+              AND rc.POSITION = cc.POSITION \
+             WHERE c.OWNER = :1 AND c.TABLE_NAME = :2 AND c.CONSTRAINT_TYPE IN ('P', 'R', 'U') \
+             ORDER BY c.CONSTRAINT_NAME, cc.POSITION",
+            &binds,
+            None,
+            None,
+        )
+        .await?;
+        let idx = fetch_rows(
+            &conn,
+            "SELECT i.INDEX_NAME, i.UNIQUENESS, i.INDEX_TYPE, ic.COLUMN_NAME \
+             FROM ALL_INDEXES i \
+             JOIN ALL_IND_COLUMNS ic ON ic.INDEX_OWNER = i.OWNER AND ic.INDEX_NAME = i.INDEX_NAME \
+             WHERE i.TABLE_OWNER = :1 AND i.TABLE_NAME = :2 \
+             ORDER BY i.INDEX_NAME, ic.COLUMN_POSITION",
+            &binds,
+            None,
+            None,
+        )
+        .await?;
+        drop(conn);
+
+        let mut pk: Option<PrimaryKeyDef> = None;
+        let mut fks: BTreeMap<String, ForeignKeyDef> = BTreeMap::new();
+        let mut uniques: BTreeMap<String, UniqueConstraintDef> = BTreeMap::new();
+        for r in &cons.rows {
+            let name = str_at(r, 0);
+            let col = str_at(r, 2);
+            match str_at(r, 1).as_str() {
+                "P" => pk
+                    .get_or_insert_with(|| PrimaryKeyDef {
+                        name: Some(name.clone()),
+                        columns: vec![],
+                    })
+                    .columns
+                    .push(col),
+                "R" => {
+                    let fk = fks.entry(name.clone()).or_insert_with(|| ForeignKeyDef {
+                        name,
+                        columns: vec![],
+                        ref_schema: opt_str_at(r, 3),
+                        ref_table: str_at(r, 4),
+                        ref_columns: vec![],
+                        on_update: None,
+                        on_delete: opt_str_at(r, 6),
+                    });
+                    fk.columns.push(col);
+                    fk.ref_columns.push(str_at(r, 5));
+                }
+                _ => uniques
+                    .entry(name.clone())
+                    .or_insert_with(|| UniqueConstraintDef {
+                        name,
+                        columns: vec![],
+                    })
+                    .columns
+                    .push(col),
+            }
+        }
+        let pk_cols: HashSet<String> = pk
+            .as_ref()
+            .map(|p| p.columns.iter().cloned().collect())
+            .unwrap_or_default();
+
+        let columns = cols
+            .rows
+            .iter()
+            .map(|r| {
+                let name = str_at(r, 0);
+                ColumnDef {
+                    is_primary_key: pk_cols.contains(&name),
+                    data_type: format_column_type(
+                        &str_at(r, 1),
+                        int_at(r, 2),
+                        int_at(r, 3),
+                        int_at(r, 4),
+                        int_at(r, 5),
+                    ),
+                    nullable: str_at(r, 6) != "N",
+                    // DATA_DEFAULT is a LONG column, which the thin driver cannot read.
+                    default_value: None,
+                    is_auto_increment: false,
+                    comment: None,
+                    ordinal_position: int_at(r, 7).unwrap_or(0) as u32,
+                    name,
+                }
+            })
+            .collect();
+
+        let mut indexes: BTreeMap<String, IndexDef> = BTreeMap::new();
+        for r in &idx.rows {
+            let name = str_at(r, 0);
+            indexes
+                .entry(name.clone())
+                .or_insert_with(|| IndexDef {
+                    is_primary: pk.as_ref().and_then(|p| p.name.as_deref()) == Some(&name),
+                    is_unique: str_at(r, 1) == "UNIQUE",
+                    index_type: opt_str_at(r, 2),
+                    columns: vec![],
+                    name,
+                })
+                .columns
+                .push(str_at(r, 3));
+        }
+
+        Ok(TableStructure {
+            schema: Some(owner),
+            name: table.to_string(),
+            kind: TableKind::Table,
+            columns,
+            primary_key: pk,
+            foreign_keys: fks.into_values().collect(),
+            indexes: indexes.into_values().collect(),
+            unique_constraints: uniques.into_values().collect(),
+            triggers: vec![],
+            comment: None,
+        })
+    }
+
+    async fn get_ddl(
+        &self,
+        object_type: &str,
+        schema: Option<&str>,
+        name: &str,
+    ) -> DbResult<String> {
+        let owner = self.resolve_schema(schema);
+        let kind = if object_type.eq_ignore_ascii_case("view") {
+            "VIEW"
+        } else {
+            "TABLE"
+        };
+        let conn = self.conn.read().await;
+        let fetched = fetch_rows(
+            &conn,
+            "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM DUAL",
+            &[param(kind), param(name), param(&owner)],
+            Some(1),
+            None,
+        )
+        .await?;
+        let (Some(row), Some(col)) = (fetched.rows.first(), fetched.columns.first()) else {
+            return Ok("-- DDL unavailable".into());
+        };
+        let val = row.get(0).cloned().unwrap_or(Value::Null);
+        Ok(self
+            .read_lob_value(&conn, &val, col)
+            .await?
+            .to_display_string()
+            .trim()
+            .to_string())
+    }
+
+    async fn build_schema_cache(&self, _database: Option<&str>) -> DbResult<SchemaCache> {
+        // Current schema only: two bulk queries instead of one lookup per table.
+        let owner = self.resolve_schema(None);
+        let tables = self.list_tables(None, Some(&owner)).await?;
+        let columns = self.bulk_columns(&owner).await?;
+        Ok(SchemaCache {
+            database: self.config.database.clone(),
+            schemas: vec![owner],
+            tables: group_cached_tables(tables, columns),
+            version: 1,
+            partial: false,
+            error: None,
+            table_hashes: HashMap::new(),
+        })
+    }
+
+    async fn execute_statement(
+        &self,
+        sql: &str,
+        cancel: CancellationToken,
+        limits: FetchLimits,
+    ) -> DbResult<Vec<QueryResult>> {
+        if cancel.is_cancelled() {
+            return Err(DbError::Cancelled);
+        }
+        self.maybe_recycle().await?;
+        self.run_statement(sql, &cancel, limits)
+            .await
+            .map(|r| vec![r])
+    }
+
+    /// Grid changesets / imports. In manual-commit mode the changes join the
+    /// pending transaction (COMMIT / ROLLBACK from the UI); a failure rolls back
+    /// only this batch, via a savepoint, keeping earlier pending work intact.
+    async fn execute_transaction(
+        &self,
+        statements: &[String],
+        cancel: CancellationToken,
+    ) -> DbResult<u64> {
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
+        self.maybe_recycle().await?;
+        let conn = self.conn.read().await;
+        conn.savepoint("PLC_BATCH").await.map_err(map_err)?;
+        let mut total = 0u64;
+        for stmt in statements {
+            if cancel.is_cancelled() {
+                let _ = conn.rollback_to_savepoint("PLC_BATCH").await;
+                return Err(DbError::Cancelled);
+            }
+            let (text, _) = prepare_statement(stmt);
+            self.note_sql(&text);
+            match conn.execute(&text, &[]).await {
+                Ok(res) => total += res.rows_affected,
+                Err(err) => {
+                    let _ = conn.rollback_to_savepoint("PLC_BATCH").await;
+                    return Err(map_err(err));
+                }
+            }
+        }
+        if self.auto_commit {
+            conn.commit().await.map_err(map_err)?;
+        } else {
+            self.mark_pending(statements.len() as u32);
+        }
+        Ok(total)
+    }
+
+    async fn bulk_import_rows(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        columns: &[String],
+        rows: &[Vec<DbValue>],
+        _use_transaction: bool,
+        cancel: CancellationToken,
+    ) -> DbResult<u64> {
+        if rows.is_empty() || columns.is_empty() {
+            return Ok(0);
+        }
+        let dialect = SqlDialect::Oracle;
+        let target = dialect.quote_table(schema, table);
+        let cols: Vec<String> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
+        let into = format!("INTO {target} ({}) VALUES ", cols.join(", "));
+        // Multi-row INSERT ALL (Oracle has no multi-row VALUES before 23ai).
+        let statements: Vec<String> = rows
+            .chunks(200)
+            .map(|chunk| {
+                let parts: Vec<String> = chunk
+                    .iter()
+                    .map(|r| {
+                        let vals: Vec<String> =
+                            r.iter().map(|v| dialect.format_literal(v)).collect();
+                        format!("{into}({})", vals.join(", "))
+                    })
+                    .collect();
+                format!("INSERT ALL {} SELECT 1 FROM DUAL", parts.join(" "))
+            })
+            .collect();
+        self.execute_transaction(&statements, cancel).await
+    }
+
+    async fn query_table_page(
+        &self,
+        request: &TableDataRequest,
+        where_clause: Option<&str>,
+        _order_by_clause: Option<&str>,
+        cancel: CancellationToken,
+    ) -> DbResult<QueryResult> {
+        let fetch_limit = request.limit.saturating_add(1);
+        let sql = build_select_page_sql_with_keyset(
+            request.schema.as_deref(),
+            &request.table,
+            where_clause,
+            &request.sorts,
+            fetch_limit,
+            request.offset,
+            request.keyset_cursor.as_ref(),
+            SqlDialect::Oracle,
+        );
+        let mut page = self
+            .execute_statement(
+                &sql,
+                cancel.clone(),
+                FetchLimits {
+                    max_rows: Some(fetch_limit),
+                },
+            )
+            .await?
+            .pop()
+            .unwrap_or_else(empty_query_result);
+        trim_page_sentinel(&mut page, request.limit);
+
+        if let Ok(structure) = self
+            .cached_table_structure(request.schema.as_deref(), &request.table)
+            .await
+        {
+            annotate_columns(&mut page.columns, &structure, true);
+        }
+
+        let wants_count = match request.count_mode {
+            CountMode::None => request.include_total_count,
+            _ => true,
+        };
+        if wants_count {
+            if let Ok(cnt) = self
+                .count_table_rows(
+                    request.schema.as_deref(),
+                    &request.table,
+                    where_clause,
+                    request.count_mode == CountMode::Exact,
+                    3_000,
+                    cancel,
+                )
+                .await
+            {
+                page.total_rows = cnt.count;
+                page.total_rows_estimated = cnt.estimated;
+            }
+        }
+        Ok(page)
+    }
+
+    async fn count_table_rows(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        where_clause: Option<&str>,
+        exact: bool,
+        timeout_ms: u64,
+        _cancel: CancellationToken,
+    ) -> DbResult<TableCountResult> {
+        let start = Instant::now();
+        let has_filter = where_clause.is_some_and(|w| !w.trim().is_empty());
+        let owner = self.resolve_schema(schema);
+
+        if !exact {
+            if has_filter {
+                // No cheap estimate for a filtered set; the UI offers an exact count.
+                return Ok(TableCountResult {
+                    count: None,
+                    estimated: true,
+                    timed_out: false,
+                    elapsed_ms: 0,
+                });
+            }
+            if let Some(est_sql) =
+                build_estimated_count_sql(Some(&owner), table, SqlDialect::Oracle)
+            {
+                let conn = self.conn.read().await;
+                if let Ok(res) = conn.query(&est_sql, &[]).await {
+                    if let Some(n) = res.rows.first().and_then(|r| int_at(r, 0)) {
+                        if n >= 0 {
+                            return Ok(TableCountResult {
+                                count: Some(n as u64),
+                                estimated: true,
+                                timed_out: false,
+                                elapsed_ms: start.elapsed().as_millis() as u64,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact COUNT(*) on a dedicated short-lived connection: Oracle has no
+        // per-statement timeout, and abandoning a request mid-flight would
+        // desynchronise this session's connection. Dropping the side connection
+        // on timeout ends that server session instead.
+        let count_sql = build_count_sql(Some(&owner), table, where_clause, SqlDialect::Oracle);
+        let timeout = Duration::from_millis(timeout_ms.clamp(200, 30_000));
+        let side = tokio::time::timeout(timeout, async {
+            let conn = open_connection(&self.config).await?;
+            let res = conn.query(&count_sql, &[]).await.map_err(map_err)?;
+            let _ = conn.close().await;
+            Ok::<_, DbError>(res.rows.first().and_then(|r| int_at(r, 0)))
+        })
+        .await;
+        match side {
+            Ok(Ok(n)) => Ok(TableCountResult {
+                count: n.map(|v| v.max(0) as u64),
+                estimated: false,
+                timed_out: false,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Ok(TableCountResult {
+                count: None,
+                estimated: false,
+                timed_out: true,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            }),
+        }
+    }
+
+    async fn fetch_full_cell(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        column: &str,
+        primary_key: &BTreeMap<String, DbValue>,
+    ) -> DbResult<CellInspectorPayload> {
+        let dialect = SqlDialect::Oracle;
+        let where_parts: Vec<String> = primary_key
+            .iter()
+            .map(|(k, v)| format!("{} = {}", dialect.quote_ident(k), dialect.format_literal(v)))
+            .collect();
+        let sql = format!(
+            "SELECT {} FROM {} WHERE {} FETCH FIRST 1 ROWS ONLY",
+            dialect.quote_ident(column),
+            dialect.quote_table(schema, table),
+            where_parts.join(" AND ")
+        );
+        let conn = self.conn.read().await;
+        self.note_sql(&sql);
+        let fetched = fetch_rows(&conn, &sql, &[], Some(1), None).await?;
+        let val = match (fetched.rows.first(), fetched.columns.first()) {
+            (Some(row), Some(col)) => {
+                let raw = row.get(0).cloned().unwrap_or(Value::Null);
+                self.read_lob_value(&conn, &raw, col).await?
+            }
+            _ => DbValue::Null,
+        };
+        Ok(build_cell_inspector_payload(column, val))
+    }
+
+    async fn explain(&self, sql: &str, _cancel: CancellationToken) -> DbResult<ExplainResult> {
+        let start = Instant::now();
+        let (text, _) = prepare_statement(sql);
+        let statement_id = format!("PLC{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let conn = self.conn.read().await;
+        conn.execute(
+            &format!("EXPLAIN PLAN SET STATEMENT_ID = '{statement_id}' FOR {text}"),
+            &[],
+        )
+        .await
+        .map_err(map_err)?;
+        let fetched = fetch_rows(
+            &conn,
+            "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, :1, 'TYPICAL'))",
+            &[param(&statement_id)],
+            None,
+            None,
+        )
+        .await?;
+        let plan = fetched
+            .rows
+            .iter()
+            .map(|r| str_at(r, 0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(ExplainResult {
+            format: "text".into(),
+            plan,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    fn transaction_state(&self) -> TransactionState {
+        let (pending, pending_statements) = self
+            .tx
+            .lock()
+            .map(|t| (t.pending, t.pending_statements))
+            .unwrap_or_default();
+        TransactionState {
+            manual: !self.auto_commit,
+            pending,
+            pending_statements,
+        }
+    }
+
+    async fn commit(&self) -> DbResult<()> {
+        {
+            let conn = self.conn.read().await;
+            conn.commit().await.map_err(map_err)?;
+        }
+        self.clear_pending();
+        self.maybe_recycle().await
+    }
+
+    async fn rollback(&self) -> DbResult<()> {
+        {
+            let conn = self.conn.read().await;
+            conn.rollback().await.map_err(map_err)?;
+        }
+        self.clear_pending();
+        self.maybe_recycle().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_statements_for_transaction_tracking() {
+        assert_eq!(prepare_statement("select 1 from dual;").1, StmtKind::Query);
+        assert_eq!(
+            prepare_statement("-- note\n/* x */ SELECT * FROM t FOR UPDATE").1,
+            StmtKind::QueryForUpdate
+        );
+        assert_eq!(prepare_statement("update t set a = 1").1, StmtKind::Dml);
+        assert_eq!(
+            prepare_statement("ALTER TABLE t ADD c NUMBER").1,
+            StmtKind::Ddl
+        );
+        assert_eq!(
+            prepare_statement("alter session set current_schema = HR").1,
+            StmtKind::AlterSession
+        );
+        assert_eq!(prepare_statement("COMMIT").1, StmtKind::Commit);
+        assert_eq!(prepare_statement("rollback").1, StmtKind::Rollback);
+        assert_eq!(
+            prepare_statement("ROLLBACK TO SAVEPOINT a").1,
+            StmtKind::Other
+        );
+        assert_eq!(prepare_statement("BEGIN NULL; END;").1, StmtKind::PlSql);
+        assert_eq!(
+            prepare_statement("CREATE OR REPLACE PROCEDURE p IS BEGIN NULL; END;").1,
+            StmtKind::Ddl
+        );
+    }
+
+    #[test]
+    fn keeps_plsql_terminator_but_strips_sql_semicolon() {
+        assert_eq!(
+            prepare_statement("SELECT 1 FROM dual ;").0,
+            "SELECT 1 FROM dual"
+        );
+        assert_eq!(prepare_statement("BEGIN NULL; END;").0, "BEGIN NULL; END;");
+    }
+
+    #[test]
+    fn formats_declared_column_types() {
+        assert_eq!(
+            format_column_type("VARCHAR2", Some(50), Some(200), None, None),
+            "VARCHAR2(50)"
+        );
+        assert_eq!(
+            format_column_type("NUMBER", None, Some(22), Some(10), Some(2)),
+            "NUMBER(10,2)"
+        );
+        assert_eq!(
+            format_column_type("NUMBER", None, Some(22), None, Some(0)),
+            "INTEGER"
+        );
+        assert_eq!(
+            format_column_type("DATE", None, Some(7), None, None),
+            "DATE"
+        );
+    }
+}

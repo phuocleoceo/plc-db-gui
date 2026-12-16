@@ -1,7 +1,10 @@
 use crate::{
     connection::{ConnectionConfig, ConnectionTestResult, DatabaseEngine},
     error::{DbError, DbResult},
-    query::{ExplainResult, FetchLimits, QueryResult, TableCountResult, TableDataRequest},
+    query::{
+        ExplainResult, FetchLimits, QueryResult, TableCountResult, TableDataRequest,
+        TransactionState,
+    },
     schema::{
         DatabaseInfo, MongoCollectionInfo, MongoDocumentsPage, MongoQueryRequest, RedisKeyDetail,
         RedisKeyInfo, RedisValuePayload, RoutineDef, SchemaCache, SchemaInfo, TableStructure,
@@ -162,6 +165,32 @@ pub trait DbSession: Send + Sync {
     }
 
     async fn explain(&self, sql: &str, cancel: CancellationToken) -> DbResult<ExplainResult>;
+
+    // -----------------------------------------------------------------------
+    // Manual transaction control (engines like Oracle that do not auto-commit)
+    // -----------------------------------------------------------------------
+
+    /// Whether this session keeps DML pending until `commit` / `rollback`, and
+    /// whether uncommitted work currently exists.
+    fn transaction_state(&self) -> TransactionState {
+        TransactionState::default()
+    }
+
+    /// Commits the pending transaction.
+    async fn commit(&self) -> DbResult<()> {
+        Err(DbError::Unsupported {
+            engine: self.engine().display_name().into(),
+            operation: "manual COMMIT".into(),
+        })
+    }
+
+    /// Rolls back the pending transaction.
+    async fn rollback(&self) -> DbResult<()> {
+        Err(DbError::Unsupported {
+            engine: self.engine().display_name().into(),
+            operation: "manual ROLLBACK".into(),
+        })
+    }
 
     // -----------------------------------------------------------------------
     // Redis-specific optional operations (Phase 4)

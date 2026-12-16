@@ -142,7 +142,7 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
                   {!readOnly && <th className="border-b border-border px-2.5 py-1.5">Actions</th>}
                 </tr>
               </thead>
-              <tbody className="font-mono">
+              <tbody>
                 {structure?.columns.map((col) => (
                   <tr key={col.name} className="border-b border-border/60 hover:bg-surface-muted/40">
                     <td className="px-2.5 py-1.5 text-muted">{col.ordinalPosition}</td>
@@ -187,7 +187,7 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
                     value={newColName}
                     onChange={(e) => setNewColName(e.target.value)}
                     placeholder="created_at"
-                    className="w-44 font-mono"
+                    className="w-44"
                   />
                 </label>
                 <label className="space-y-1">
@@ -196,7 +196,7 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
                     value={newColType}
                     onChange={(e) => setNewColType(e.target.value)}
                     placeholder="VARCHAR(255)"
-                    className="w-40 font-mono"
+                    className="w-40"
                   />
                 </label>
                 <label className="space-y-1">
@@ -205,7 +205,7 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
                     value={newColDefault}
                     onChange={(e) => setNewColDefault(e.target.value)}
                     placeholder="NULL"
-                    className="w-32 font-mono"
+                    className="w-32"
                   />
                 </label>
                 <div className="flex items-center gap-1.5 pb-1">
@@ -231,7 +231,7 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
                 <th className="border-b border-border px-2.5 py-1.5">Type</th>
               </tr>
             </thead>
-            <tbody className="font-mono">
+            <tbody>
               {structure?.indexes.map((idx) => (
                 <tr key={idx.name} className="border-b border-border/60">
                   <td className="px-2.5 py-1.5 font-semibold">{idx.name}</td>
@@ -254,7 +254,7 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
                 <th className="border-b border-border px-2.5 py-1.5">On Delete / Update</th>
               </tr>
             </thead>
-            <tbody className="font-mono">
+            <tbody>
               {structure?.foreignKeys.map((fk) => (
                 <tr key={fk.name} className="border-b border-border/60">
                   <td className="px-2.5 py-1.5 font-semibold">{fk.name}</td>

@@ -10,7 +10,7 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { Badge, Button, Input, Textarea } from "../components/ui/primitives";
 import {
@@ -40,7 +40,7 @@ function KeyTreeItem({
       <div
         onClick={() => onSelectKey(node.fullPath)}
         style={{ paddingLeft: `${depth * 14 + 8}px` }}
-        className={`flex cursor-pointer items-center gap-1.5 rounded py-1 pr-2 text-xs font-mono ${
+        className={`flex cursor-pointer items-center gap-1.5 rounded py-1 pr-2 text-xs ${
           selectedKey === node.fullPath
             ? "bg-primary/15 text-primary font-semibold"
             : "hover:bg-surface-muted text-foreground"
@@ -94,10 +94,25 @@ export function RedisView({ tab }: { tab: WorkspaceTab }) {
   const [cmdInput, setCmdInput] = useState("PING");
   const [consoleLog, setConsoleLog] = useState<string[]>([]);
 
+  const [scanning, setScanning] = useState(false);
+  // Read the pattern through a ref so typing in the box does not re-trigger a
+  // full SCAN per keystroke; scans run on mount, Enter and the refresh button.
+  const patternRef = useRef(pattern);
+  patternRef.current = pattern;
+  const scanSeq = useRef(0);
+
   const scanKeys = useCallback(async () => {
-    const nodes = await api.redisScanKeyTree(tab.sessionId, pattern || "*", 500);
-    setTree(nodes);
-  }, [tab.sessionId, pattern]);
+    const seq = ++scanSeq.current;
+    setScanning(true);
+    try {
+      const nodes = await api.redisScanKeyTree(tab.sessionId, patternRef.current || "*", 500);
+      if (seq === scanSeq.current) setTree(nodes);
+    } catch (err) {
+      if (seq === scanSeq.current) setStatusMessage(`Redis scan failed: ${String(err)}`);
+    } finally {
+      if (seq === scanSeq.current) setScanning(false);
+    }
+  }, [tab.sessionId, setStatusMessage]);
 
   useEffect(() => {
     void scanKeys();
@@ -182,10 +197,9 @@ export function RedisView({ tab }: { tab: WorkspaceTab }) {
                   if (e.key === "Enter") void scanKeys();
                 }}
                 placeholder="Pattern (e.g. user:*)"
-                className="font-mono"
               />
-              <Button variant="outline" size="xs" onClick={() => void scanKeys()}>
-                <RefreshCw className="h-3.5 w-3.5" />
+              <Button variant="outline" size="xs" onClick={() => void scanKeys()} disabled={scanning}>
+                <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
               </Button>
             </div>
             <div className="flex-1 overflow-y-auto p-1">
@@ -213,7 +227,7 @@ export function RedisView({ tab }: { tab: WorkspaceTab }) {
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
                     <div className="flex items-center gap-2">
                       <Badge variant="dev">{detail.info.keyType}</Badge>
-                      <span className="font-mono font-semibold text-foreground">
+                      <span className="font-semibold text-foreground">
                         {detail.info.key}
                       </span>
                     </div>
@@ -225,7 +239,7 @@ export function RedisView({ tab }: { tab: WorkspaceTab }) {
                         <Input
                           value={ttlDraft}
                           onChange={(e) => setTtlDraft(e.target.value)}
-                          className="h-6 w-20 font-mono"
+                          className="h-6 w-20 tabular-nums"
                         />
                       </div>
                       <Button variant="primary" size="xs" onClick={handleSaveKey}>

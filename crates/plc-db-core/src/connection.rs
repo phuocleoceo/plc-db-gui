@@ -10,6 +10,7 @@ pub enum DatabaseEngine {
     MySql,
     Sqlite,
     Mssql,
+    Oracle,
     Redis,
     MongoDb,
     DuckDb,
@@ -23,6 +24,7 @@ impl DatabaseEngine {
             Self::MySql => Some(3306),
             Self::Sqlite | Self::DuckDb => None,
             Self::Mssql => Some(1433),
+            Self::Oracle => Some(1521),
             Self::Redis => Some(6379),
             Self::MongoDb => Some(27017),
             Self::ClickHouse => Some(8123),
@@ -36,9 +38,16 @@ impl DatabaseEngine {
                 | Self::MySql
                 | Self::Sqlite
                 | Self::Mssql
+                | Self::Oracle
                 | Self::DuckDb
                 | Self::ClickHouse
         )
+    }
+
+    /// Engines whose sessions keep DML pending until an explicit COMMIT / ROLLBACK
+    /// (unless the connection enables auto-commit).
+    pub fn has_manual_transactions(self) -> bool {
+        matches!(self, Self::Oracle)
     }
 
     pub fn is_file_based(self) -> bool {
@@ -51,6 +60,7 @@ impl DatabaseEngine {
             Self::MySql => "MySQL / MariaDB",
             Self::Sqlite => "SQLite",
             Self::Mssql => "SQL Server (MSSQL)",
+            Self::Oracle => "Oracle",
             Self::Redis => "Redis",
             Self::MongoDb => "MongoDB",
             Self::DuckDb => "DuckDB",
@@ -172,6 +182,13 @@ pub struct ConnectionConfig {
     pub read_only: bool,
     /// Redis logical DB index (0..15).
     pub redis_db: Option<i64>,
+    /// Oracle: `database` holds a SID instead of a service name.
+    #[serde(default)]
+    pub oracle_use_sid: bool,
+    /// Engines with manual transaction control (Oracle): commit after every
+    /// statement instead of leaving work pending until an explicit COMMIT.
+    #[serde(default)]
+    pub auto_commit: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -295,6 +312,7 @@ pub fn parse_connection_uri(raw: &str) -> DbResult<ParsedConnectionUri> {
         "postgres" | "postgresql" => DatabaseEngine::Postgres,
         "mysql" | "mariadb" => DatabaseEngine::MySql,
         "mssql" | "sqlserver" => DatabaseEngine::Mssql,
+        "oracle" => DatabaseEngine::Oracle,
         "redis" | "rediss" => DatabaseEngine::Redis,
         "mongodb" | "mongodb+srv" => DatabaseEngine::MongoDb,
         "clickhouse" => DatabaseEngine::ClickHouse,

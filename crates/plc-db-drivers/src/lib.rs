@@ -6,6 +6,8 @@ pub mod mongo;
 pub mod mssql;
 #[cfg(feature = "mysql")]
 pub mod mysql;
+#[cfg(feature = "oracle")]
+pub mod oracle;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 #[cfg(feature = "redis")]
@@ -15,9 +17,122 @@ pub mod sqlite;
 
 pub(crate) mod tls;
 
-use plc_db_core::{CellInspectorPayload, DatabaseEngine, DbDriver, DbError, DbResult, DbValue};
+use plc_db_core::{
+    CachedColumnMeta, CachedTableMeta, CellInspectorPayload, ColumnMeta, DatabaseEngine, DbDriver,
+    DbError, DbResult, DbValue, QueryResult, TableStructure, TableSummary,
+};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a cached table structure is trusted for grid annotations (PK / FK / nullability).
+const STRUCTURE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Short-lived per-table structure cache shared by the SQL drivers, so paging,
+/// sorting and filtering a grid does not re-run catalog lookups on every page.
+/// Drivers clear it whenever they run a statement that may change structure.
+#[derive(Default)]
+pub(crate) struct StructureCache {
+    entries: Mutex<HashMap<(String, String), (Instant, TableStructure)>>,
+}
+
+impl StructureCache {
+    pub(crate) fn get(&self, schema: &str, table: &str) -> Option<TableStructure> {
+        let entries = self.entries.lock().ok()?;
+        let (at, structure) = entries.get(&(schema.to_string(), table.to_string()))?;
+        (at.elapsed() < STRUCTURE_CACHE_TTL).then(|| structure.clone())
+    }
+
+    pub(crate) fn put(&self, schema: &str, table: &str, structure: &TableStructure) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.insert(
+                (schema.to_string(), table.to_string()),
+                (Instant::now(), structure.clone()),
+            );
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.clear();
+        }
+    }
+}
+
+/// Copies PK / FK / nullability (and, when `declared_types` is set, the declared
+/// column type) from a table structure onto result-set columns.
+pub(crate) fn annotate_columns(
+    columns: &mut [ColumnMeta],
+    structure: &TableStructure,
+    declared_types: bool,
+) {
+    for col_meta in columns {
+        if let Some(def) = structure.columns.iter().find(|c| c.name == col_meta.name) {
+            if declared_types {
+                col_meta.data_type = def.data_type.clone();
+            }
+            col_meta.nullable = def.nullable;
+            col_meta.is_primary_key = def.is_primary_key;
+        }
+        if let Some(fk) = structure
+            .foreign_keys
+            .iter()
+            .find(|fk| fk.columns.iter().any(|c| c == &col_meta.name))
+        {
+            col_meta.fk_ref_table = Some(fk.ref_table.clone());
+            col_meta.fk_ref_column = fk.ref_columns.first().cloned();
+        }
+    }
+}
+
+/// Grid pages are fetched with `LIMIT limit + 1`; the extra sentinel row only tells
+/// whether another page exists. Read it as a normal row (stopping early via
+/// `max_rows` would cancel / kill a query that has already finished), then trim here.
+pub(crate) fn trim_page_sentinel(page: &mut QueryResult, limit: u32) {
+    let limit = limit as usize;
+    if page.rows.len() > limit {
+        page.rows.truncate(limit);
+        page.has_more = true;
+    }
+}
+
+/// Builds schema-cache entries from a table list plus ONE bulk column query
+/// (`(schema, table, column)` rows), instead of one structure lookup per table.
+pub(crate) fn group_cached_tables(
+    tables: Vec<TableSummary>,
+    columns: Vec<(String, String, CachedColumnMeta)>,
+) -> Vec<CachedTableMeta> {
+    let mut by_table: HashMap<(String, String), Vec<CachedColumnMeta>> = HashMap::new();
+    for (schema, table, col) in columns {
+        by_table.entry((schema, table)).or_default().push(col);
+    }
+    tables
+        .into_iter()
+        .map(|t| {
+            let key = (t.schema.clone().unwrap_or_default(), t.name.clone());
+            CachedTableMeta {
+                columns: by_table.remove(&key).unwrap_or_default(),
+                schema: t.schema,
+                name: t.name,
+                kind: t.kind,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn empty_query_result() -> QueryResult {
+    QueryResult {
+        columns: vec![],
+        rows: vec![],
+        rows_affected: None,
+        total_rows: None,
+        total_rows_estimated: false,
+        elapsed_ms: 0,
+        has_more: false,
+        message: None,
+        result_id: None,
+    }
+}
 
 /// Registry of all statically compiled database engine drivers.
 pub struct DriverRegistry {
@@ -45,6 +160,9 @@ impl DriverRegistry {
 
         #[cfg(feature = "mssql")]
         drivers.insert(DatabaseEngine::Mssql, Arc::new(mssql::MssqlDriver));
+
+        #[cfg(feature = "oracle")]
+        drivers.insert(DatabaseEngine::Oracle, Arc::new(oracle::OracleDriver));
 
         #[cfg(feature = "redis")]
         drivers.insert(DatabaseEngine::Redis, Arc::new(redis::RedisDriver));

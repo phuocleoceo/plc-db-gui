@@ -277,7 +277,14 @@ pub async fn disconnect_session(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), ErrorPayload> {
-    state.sessions.write().await.remove(&session_id);
+    let removed = state.sessions.write().await.remove(&session_id);
+    // Uncommitted Oracle work is discarded explicitly (the UI asks first) rather
+    // than relying on server-side behaviour when the socket closes.
+    if let Some(entry) = removed {
+        if entry.user_session.transaction_state().pending {
+            let _ = entry.user_session.rollback().await;
+        }
+    }
     state.result_store.release_session(&session_id).await;
     state.ssh_tunnels.close_tunnel(&session_id).await;
     Ok(())

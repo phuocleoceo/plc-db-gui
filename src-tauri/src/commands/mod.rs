@@ -5,3 +5,4 @@ pub mod io;
 pub mod metadata;
 pub mod query;
 pub mod schema;
+pub mod transaction;

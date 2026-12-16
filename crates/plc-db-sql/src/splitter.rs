@@ -21,6 +21,9 @@ pub struct SqlStatementSpan {
 /// - Block comments (`/* ... */`, including nested block comments for PostgreSQL)
 /// - PostgreSQL dollar-quoted strings (`$$ ... $$` and `$tag$ ... $tag$`)
 /// - MySQL `DELIMITER` directives (`DELIMITER //`)
+/// - Oracle PL/SQL blocks (`BEGIN`, `DECLARE`, `CREATE [OR REPLACE] PROCEDURE|FUNCTION|
+///   PACKAGE|TRIGGER|TYPE …`) whose inner `;` do not end the statement; like SQL*Plus,
+///   a line holding only `/` ends a block (or any Oracle statement)
 pub fn split_sql_statements(script: &str, dialect: SqlDialect) -> Vec<SqlStatementSpan> {
     let bytes = script.as_bytes();
     let len = bytes.len();
@@ -34,8 +37,39 @@ pub fn split_sql_statements(script: &str, dialect: SqlDialect) -> Vec<SqlStateme
     let mut stmt_start_line = 1u32;
     let mut stmt_start_col = 1u32;
     let mut has_non_ws = false;
+    // Oracle: inside a PL/SQL block, `;` is part of the code (block ends at a `/` line)
+    let mut in_plsql_block = false;
 
     while i < len {
+        // Oracle SQL*Plus terminator: a line containing only `/`
+        if dialect == SqlDialect::Oracle && (i == 0 || bytes[i - 1] == b'\n') {
+            let line_end = bytes[i..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .map_or(len, |p| i + p);
+            if script[i..line_end].trim() == "/" {
+                let trimmed = script[stmt_start..i].trim();
+                if has_non_ws && !trimmed.is_empty() {
+                    results.push(SqlStatementSpan {
+                        sql: trimmed.to_string(),
+                        start_offset: stmt_start as u32,
+                        end_offset: i as u32,
+                        start_line: stmt_start_line,
+                        start_col: stmt_start_col,
+                    });
+                }
+                i = (line_end + 1).min(len);
+                line += 1;
+                col = 1;
+                stmt_start = i;
+                stmt_start_line = line;
+                stmt_start_col = col;
+                has_non_ws = false;
+                in_plsql_block = false;
+                continue;
+            }
+        }
+
         // Handle MySQL DELIMITER directive at line start
         if dialect == SqlDialect::MySql && !has_non_ws {
             if let Some(rest) = script[i..]
@@ -61,7 +95,9 @@ pub fn split_sql_statements(script: &str, dialect: SqlDialect) -> Vec<SqlStateme
         }
 
         // Check if current position matches the active delimiter
-        if script[i..].starts_with(&delimiter) {
+        // Byte-level compare: `i` advances byte by byte, so slicing `script[i..]`
+        // could land inside a multi-byte UTF-8 character and panic.
+        if !in_plsql_block && bytes[i..].starts_with(delimiter.as_bytes()) {
             let raw = &script[stmt_start..i];
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -97,6 +133,9 @@ pub fn split_sql_statements(script: &str, dialect: SqlDialect) -> Vec<SqlStateme
             stmt_start_line = line;
             stmt_start_col = col;
             has_non_ws = true;
+            if dialect == SqlDialect::Oracle {
+                in_plsql_block = is_oracle_plsql_start(&bytes[i..]);
+            }
         }
 
         // Line comment: `--`
@@ -302,6 +341,40 @@ pub fn split_sql_statements(script: &str, dialect: SqlDialect) -> Vec<SqlStateme
     results
 }
 
+/// Whether an Oracle statement is a PL/SQL block / stored-code definition, whose
+/// trailing `;` (after `END`) belongs to the code and must be sent to the server.
+pub fn is_oracle_plsql_block(sql: &str) -> bool {
+    is_oracle_plsql_start(sql.trim_start().as_bytes())
+}
+
+/// Whether an Oracle statement starting here is a PL/SQL block (its `;` are code).
+fn is_oracle_plsql_start(input: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&input[..input.len().min(160)]).to_ascii_uppercase();
+    let mut words = head
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty());
+    match words.next() {
+        Some("BEGIN" | "DECLARE") => true,
+        Some("CREATE") => {
+            let mut next = words.next();
+            if next == Some("OR") {
+                words.next(); // REPLACE
+                next = words.next();
+            }
+            if matches!(next, Some("EDITIONABLE" | "NONEDITIONABLE" | "EDITIONING")) {
+                next = words.next();
+            }
+            matches!(
+                next,
+                Some(
+                    "PROCEDURE" | "FUNCTION" | "PACKAGE" | "TRIGGER" | "TYPE" | "LIBRARY" | "JAVA"
+                )
+            )
+        }
+        _ => false,
+    }
+}
+
 fn parse_dollar_tag(input: &str) -> Option<&str> {
     let bytes = input.as_bytes();
     if bytes.first().copied() != Some(b'$') {
@@ -400,5 +473,64 @@ mod tests {
         let sql = "SELECT 1;\nSELECT 2;\nSELECT 3;";
         let span = statement_at_cursor(sql, 12, SqlDialect::Sqlite).unwrap();
         assert_eq!(span.sql, "SELECT 2");
+    }
+}
+
+#[cfg(test)]
+mod oracle_and_utf8_tests {
+    use super::*;
+
+    fn sqls(script: &str, dialect: SqlDialect) -> Vec<String> {
+        split_sql_statements(script, dialect)
+            .into_iter()
+            .map(|s| s.sql)
+            .collect()
+    }
+
+    #[test]
+    fn non_ascii_text_outside_strings_does_not_panic() {
+        assert_eq!(
+            sqls(
+                "SELECT 1 AS tên; SELECT 2 -- ghi chú\n;",
+                SqlDialect::Postgres
+            ),
+            vec!["SELECT 1 AS tên", "SELECT 2 -- ghi chú"]
+        );
+    }
+
+    #[test]
+    fn oracle_plsql_block_keeps_inner_semicolons_until_slash() {
+        let script = "UPDATE t SET a = 1;\n\
+                      BEGIN\n  UPDATE t SET b = 2;\n  COMMIT;\nEND;\n/\n\
+                      CREATE OR REPLACE PROCEDURE p IS\nBEGIN\n  NULL;\nEND;\n/\n\
+                      SELECT * FROM dual";
+        assert_eq!(
+            sqls(script, SqlDialect::Oracle),
+            vec![
+                "UPDATE t SET a = 1",
+                "BEGIN\n  UPDATE t SET b = 2;\n  COMMIT;\nEND;",
+                "CREATE OR REPLACE PROCEDURE p IS\nBEGIN\n  NULL;\nEND;",
+                "SELECT * FROM dual",
+            ]
+        );
+    }
+
+    #[test]
+    fn oracle_slash_line_also_ends_plain_statements() {
+        assert_eq!(
+            sqls(
+                "SELECT 1 FROM dual\n/\nSELECT 2 FROM dual",
+                SqlDialect::Oracle
+            ),
+            vec!["SELECT 1 FROM dual", "SELECT 2 FROM dual"]
+        );
+    }
+
+    #[test]
+    fn division_operator_is_not_a_terminator() {
+        assert_eq!(
+            sqls("SELECT 4\n/ 2 FROM dual;", SqlDialect::Oracle),
+            vec!["SELECT 4\n/ 2 FROM dual"]
+        );
     }
 }

@@ -68,7 +68,7 @@ function ToastCard({
       <div className="min-w-0 flex-1 space-y-1">
         <div className="break-words font-medium text-foreground">{toast.title}</div>
         {toast.detail && (
-          <div className="max-h-24 overflow-auto break-words font-mono text-[11px] text-muted">
+          <div className="max-h-24 overflow-auto break-words text-[11px] text-muted">
             {toast.detail}
           </div>
         )}

@@ -13,6 +13,7 @@ import {
 import type { ActiveSessionInfo } from "../../lib/bindings";
 import { formatShortcut } from "../../lib/shortcuts";
 import { MAX_UI_ZOOM, MIN_UI_ZOOM, useUiStore } from "../../stores/useUiStore";
+import { TransactionControls } from "../Transaction/TransactionControls";
 import { Badge } from "../ui/primitives";
 
 interface StatusBarProps {
@@ -82,6 +83,7 @@ export function StatusBar({
                 <ShieldAlert className="h-3 w-3" /> Writable
               </span>
             ) : null}
+            <TransactionControls sessionId={activeSession.sessionId} compact />
             <span className="hidden md:inline text-border">|</span>
           </>
         )}
@@ -140,7 +142,7 @@ export function StatusBar({
             onClick={resetZoom}
             title={`Reset Zoom to 100% (${formatShortcut("0")})`}
             aria-label={`Reset UI Zoom, currently ${Math.round(uiZoom * 100)}%`}
-            className="min-w-[36px] rounded px-1 text-center font-mono text-[10px] hover:bg-surface-muted hover:text-foreground"
+            className="min-w-[36px] rounded px-1 text-center tabular-nums text-[10px] hover:bg-surface-muted hover:text-foreground"
           >
             {Math.round(uiZoom * 100)}%
           </button>
@@ -163,7 +165,7 @@ export function StatusBar({
           className="hidden sm:inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-surface-muted hover:text-foreground"
         >
           <Search className="h-3 w-3" />
-          <span className="font-mono text-[10px]">{formatShortcut("K")}</span>
+          <span className="text-[10px]">{formatShortcut("K")}</span>
         </button>
 
         <button

@@ -350,6 +350,10 @@ impl DbSession for RedisSession {
         let mut conn = self.conn.clone();
         let (mut cursor, mut collected): (u64, Vec<String>) = (0, Vec::new());
         let max_keys = count.max(50) as usize;
+        // COUNT is a per-call work hint, not a result limit. A selective MATCH
+        // returns few keys per call, so scan bigger slices to cut round-trips
+        // (DbGate uses 1000+ as well).
+        let scan_hint: u32 = if pattern == "*" { 1_000 } else { 10_000 };
 
         loop {
             let (next_cursor, batch): (u64, Vec<String>) = redis::cmd("SCAN")
@@ -357,7 +361,7 @@ impl DbSession for RedisSession {
                 .arg("MATCH")
                 .arg(pattern)
                 .arg("COUNT")
-                .arg(200)
+                .arg(scan_hint)
                 .query_async(&mut conn)
                 .await
                 .map_err(|e| DbError::QueryFailed {
@@ -375,14 +379,28 @@ impl DbSession for RedisSession {
         collected.truncate(max_keys);
         collected.sort();
 
+        // One pipelined round-trip for TYPE + TTL of every key, instead of 2 serial
+        // round-trips per key (500 keys over a 20 ms link was ~20 s).
+        let meta: Vec<RedisVal> = if collected.is_empty() {
+            Vec::new()
+        } else {
+            let mut pipe = redis::pipe();
+            for key in &collected {
+                pipe.cmd("TYPE").arg(key).cmd("TTL").arg(key);
+            }
+            pipe.query_async(&mut conn).await.unwrap_or_default()
+        };
+
         let mut infos = Vec::with_capacity(collected.len());
-        for key in collected {
-            let ktype: String = redis::cmd("TYPE")
-                .arg(&key)
-                .query_async(&mut conn)
-                .await
-                .unwrap_or_else(|_| "unknown".into());
-            let ttl: i64 = conn.ttl(&key).await.unwrap_or(-1);
+        for (idx, key) in collected.into_iter().enumerate() {
+            let ktype: String = meta
+                .get(idx * 2)
+                .and_then(|v| redis::from_redis_value(v).ok())
+                .unwrap_or_else(|| "unknown".into());
+            let ttl: i64 = meta
+                .get(idx * 2 + 1)
+                .and_then(|v| redis::from_redis_value(v).ok())
+                .unwrap_or(-1);
             let key_type = match ktype.as_str() {
                 "string" => RedisKeyType::String,
                 "hash" => RedisKeyType::Hash,

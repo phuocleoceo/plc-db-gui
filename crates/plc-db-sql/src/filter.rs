@@ -328,10 +328,7 @@ fn parse_rest_value(input: &mut &str) -> ModalResult<String> {
 fn format_scalar_value(val: &str, dialect: SqlDialect) -> String {
     if val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("false") {
         let is_true = val.eq_ignore_ascii_case("true");
-        return match dialect {
-            SqlDialect::Mssql | SqlDialect::Sqlite => if is_true { "1" } else { "0" }.into(),
-            _ => if is_true { "TRUE" } else { "FALSE" }.into(),
-        };
+        return dialect.bool_literal(is_true).into();
     }
     if val.parse::<i64>().is_ok() || val.parse::<f64>().is_ok() {
         return val.to_string();
@@ -350,9 +347,23 @@ pub fn compile_filter_expr(column: &str, expr: &FilterExpr, dialect: SqlDialect)
     let col = dialect.quote_ident(column);
     let like_col = match dialect {
         SqlDialect::Postgres => format!("CAST({col} AS TEXT)"),
+        _ if dialect.needs_upper_for_ilike() => format!("UPPER({col})"),
         _ => col.clone(),
     };
     let like_op = dialect.ilike_op();
+    // Case-insensitive pattern literal (+ ESCAPE clause where the engine needs one).
+    let like_pat = |pattern: String| {
+        let pattern = if dialect.needs_upper_for_ilike() {
+            pattern.to_uppercase()
+        } else {
+            pattern
+        };
+        format!(
+            "{}{}",
+            dialect.quote_string(&pattern),
+            dialect.like_escape_clause()
+        )
+    };
 
     match expr {
         FilterExpr::IsNull => format!("{col} IS NULL"),
@@ -365,19 +376,19 @@ pub fn compile_filter_expr(column: &str, expr: &FilterExpr, dialect: SqlDialect)
         FilterExpr::Lte(v) => format!("{col} <= {}", format_scalar_value(v, dialect)),
         FilterExpr::Contains(v) => format!(
             "{like_col} {like_op} {}",
-            dialect.quote_string(&format!("%{}%", escape_like_pattern(v)))
+            like_pat(format!("%{}%", escape_like_pattern(v)))
         ),
         FilterExpr::NotContains(v) => format!(
             "{like_col} NOT {like_op} {}",
-            dialect.quote_string(&format!("%{}%", escape_like_pattern(v)))
+            like_pat(format!("%{}%", escape_like_pattern(v)))
         ),
         FilterExpr::StartsWith(v) => format!(
             "{like_col} {like_op} {}",
-            dialect.quote_string(&format!("{}%", escape_like_pattern(v)))
+            like_pat(format!("{}%", escape_like_pattern(v)))
         ),
         FilterExpr::EndsWith(v) => format!(
             "{like_col} {like_op} {}",
-            dialect.quote_string(&format!("%{}", escape_like_pattern(v)))
+            like_pat(format!("%{}", escape_like_pattern(v)))
         ),
         FilterExpr::In(vals) => {
             let formatted: Vec<String> = vals
