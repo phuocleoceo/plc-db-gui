@@ -6,8 +6,14 @@ use plc_db_ssh::SshTunnelManager;
 use plc_db_storage::{HybridVault, LocalStore, SecretVault};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
+
+/// After the second (metadata) connection fails, metadata calls share the user
+/// session for this long before a new connect attempt: every tree expand, DDL
+/// or autocomplete call used to pay a full connect (or connect timeout) again.
+const META_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 
 /// Metadata about an active open database session.
 ///
@@ -23,6 +29,11 @@ pub struct ActiveSessionEntry {
     pub resolved_config: ConnectionConfig,
     pub user_session: Arc<dyn DbSession>,
     pub meta_session: Option<Arc<dyn DbSession>>,
+    /// Serialises lazy creation of `meta_session`, so concurrent first calls
+    /// open one connection instead of racing to open several.
+    pub meta_connect_lock: Arc<Mutex<()>>,
+    /// When the last attempt to open `meta_session` failed (see `META_RETRY_BACKOFF`).
+    pub meta_failed_at: Option<Instant>,
     pub schema_cache: Option<SchemaCache>,
     pub schema_version: u64,
     pub server_version: Option<String>,
@@ -108,7 +119,7 @@ impl AppState {
     /// Lazily establishes a second connection for networked engines; local embedded engines
     /// (SQLite, DuckDB) reuse `user_session` (which already runs on `spawn_blocking`).
     pub async fn get_meta_session(&self, session_id: &str) -> DbResult<Arc<dyn DbSession>> {
-        let (existing_meta, resolved_cfg, user_session) = {
+        let (existing_meta, resolved_cfg, user_session, connect_lock, failed_at) = {
             let guard = self.sessions.read().await;
             let entry = guard
                 .get(session_id)
@@ -117,6 +128,8 @@ impl AppState {
                 entry.meta_session.clone(),
                 entry.resolved_config.clone(),
                 Arc::clone(&entry.user_session),
+                Arc::clone(&entry.meta_connect_lock),
+                entry.meta_failed_at,
             )
         };
 
@@ -124,33 +137,59 @@ impl AppState {
             return Ok(meta);
         }
 
-        // Local embedded engines share the file handle
+        // Engines whose session already multiplexes concurrent calls share it:
+        // SQLite / DuckDB (file handle on `spawn_blocking`) and MongoDB (the
+        // client is a connection pool, so a second client only adds sockets).
         if matches!(
             resolved_cfg.engine,
-            DatabaseEngine::Sqlite | DatabaseEngine::DuckDb
+            DatabaseEngine::Sqlite | DatabaseEngine::DuckDb | DatabaseEngine::MongoDb
         ) {
             return Ok(user_session);
+        }
+
+        if failed_at.is_some_and(|t| t.elapsed() < META_RETRY_BACKOFF) {
+            return Ok(user_session);
+        }
+
+        // One connect at a time per session; whoever waited re-checks the entry.
+        let _connecting = connect_lock.lock().await;
+        {
+            let guard = self.sessions.read().await;
+            if let Some(entry) = guard.get(session_id) {
+                if let Some(meta) = &entry.meta_session {
+                    return Ok(Arc::clone(meta));
+                }
+                if entry
+                    .meta_failed_at
+                    .is_some_and(|t| t.elapsed() < META_RETRY_BACKOFF)
+                {
+                    return Ok(user_session);
+                }
+            }
         }
 
         // Lazily open a second connection for metadata queries so long user queries
         // never block Object Tree or autocomplete
         let driver = self.drivers.get(resolved_cfg.engine)?;
-        let meta = match driver.connect(&resolved_cfg).await {
-            Ok(m) => m,
-            Err(_) => {
-                // Fallback to user_session if server rejects a second connection (e.g. max_connections=1)
-                return Ok(user_session);
-            }
-        };
+        let connected = driver.connect(&resolved_cfg).await;
 
         let mut guard = self.sessions.write().await;
-        if let Some(entry) = guard.get_mut(session_id) {
-            if let Some(already) = &entry.meta_session {
-                return Ok(Arc::clone(already));
+        let Some(entry) = guard.get_mut(session_id) else {
+            return connected;
+        };
+        match connected {
+            Ok(meta) => {
+                entry.meta_failed_at = None;
+                entry.meta_session = Some(Arc::clone(&meta));
+                Ok(meta)
             }
-            entry.meta_session = Some(Arc::clone(&meta));
+            Err(_) => {
+                // The server may refuse a second connection (e.g. max_connections=1):
+                // share the user session and retry after the backoff.
+                entry.meta_failed_at = Some(Instant::now());
+                Ok(user_session)
+            }
         }
-        Ok(meta)
     }
 
     pub async fn get_session_config(&self, session_id: &str) -> DbResult<ConnectionConfig> {

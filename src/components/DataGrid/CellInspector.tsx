@@ -1,5 +1,5 @@
 import { Check, Copy, Loader2, Save, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, type CellInspectorPayload, type DbValue } from "../../lib/bindings";
 import { formatBytes, formatDbValue } from "../../lib/format";
 import { Badge, Button, Textarea } from "../ui/primitives";
@@ -67,17 +67,20 @@ export function CellInspector({
     }
   }, [target, sessionId, schema, table]);
 
-  if (!target) return null;
-
-  const activeValue = fullPayload?.value ?? target.value;
-  let prettyJson = fullPayload?.prettyJson ?? null;
-  if (!prettyJson && (activeValue.type === "json" || activeValue.type === "text")) {
+  const activeValue = fullPayload?.value ?? target?.value ?? null;
+  // Only parse/pretty-print when the JSON view is shown, and once per value (not per render).
+  const prettyJson = useMemo(() => {
+    if (viewMode !== "json" || !activeValue) return null;
+    if (fullPayload?.prettyJson) return fullPayload.prettyJson;
+    if (activeValue.type !== "json" && activeValue.type !== "text") return null;
     try {
-      prettyJson = JSON.stringify(JSON.parse(activeValue.value), null, 2);
+      return JSON.stringify(JSON.parse(activeValue.value), null, 2);
     } catch {
-      prettyJson = null;
+      return null;
     }
-  }
+  }, [viewMode, activeValue, fullPayload]);
+
+  if (!target || !activeValue) return null;
 
   const handleCopy = async () => {
     const content = viewMode === "json" && prettyJson ? prettyJson : draft;

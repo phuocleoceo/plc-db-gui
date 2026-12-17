@@ -45,6 +45,10 @@ pub enum CountMode {
 #[serde(rename_all = "camelCase")]
 pub struct FetchLimits {
     pub max_rows: Option<u32>,
+    /// Return complete cell values instead of grid previews (export paths).
+    /// Off by default: the grid shows large text / binary cells as previews.
+    #[serde(default)]
+    pub full_values: bool,
 }
 
 /// Keyset pagination cursor for fast deep paging on PK/unique-sorted tables (U-11).

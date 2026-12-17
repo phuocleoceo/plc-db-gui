@@ -18,7 +18,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "../../lib/cn";
 import { formatShortcut } from "../../lib/shortcuts";
@@ -56,7 +56,8 @@ function getTabIcon(kind: WorkspaceTab["kind"]) {
   }
 }
 
-export function TabBar({ onRequestCloseTab }: TabBarProps) {
+/** Memoized: props are stable, so parent (AppShell) re-renders skip it. */
+export const TabBar = memo(function TabBar({ onRequestCloseTab }: TabBarProps) {
   const tabBarRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -736,4 +737,4 @@ export function TabBar({ onRequestCloseTab }: TabBarProps) {
         )}
     </>
   );
-}
+});

@@ -100,6 +100,86 @@ pub fn build_select_page_sql_with_keyset(
     sql
 }
 
+/// Oracle grid page with bind variables (`:1`, `:2`, … in textual order) for the
+/// row-limiting clause and for integer / text keyset values.
+///
+/// Every page of a table then shares ONE SQL text (per filter / sort), so Oracle
+/// soft-parses it and the client statement cache reuses the open cursor, instead
+/// of a hard parse + a new server cursor for every `OFFSET n` literal.
+/// Returns the SQL and the bind values in placeholder order.
+#[allow(clippy::too_many_arguments)]
+pub fn build_oracle_select_page_sql_bound(
+    schema: Option<&str>,
+    table: &str,
+    where_clause: Option<&str>,
+    sorts: &[ColumnSort],
+    limit: u32,
+    offset: u64,
+    keyset: Option<&KeysetCursor>,
+) -> (String, Vec<DbValue>) {
+    let dialect = SqlDialect::Oracle;
+    let mut binds: Vec<DbValue> = Vec::new();
+    let mut bind = |v: &DbValue| -> String {
+        match v {
+            DbValue::Int64(s) if s.parse::<i64>().is_ok() => {}
+            DbValue::Text(_) | DbValue::Uuid(_) => {}
+            // Dates / decimals / … keep the NLS-independent literal form.
+            other => return dialect.format_literal(other),
+        }
+        binds.push(v.clone());
+        format!(":{}", binds.len())
+    };
+
+    let mut sql = format!("SELECT * FROM {}", dialect.quote_table(schema, table));
+    let mut predicates: Vec<String> = Vec::new();
+    if let Some(w) = where_clause.filter(|s| !s.trim().is_empty()) {
+        predicates.push(format!("({w})"));
+    }
+
+    let keyset = keyset.filter(|k| {
+        !k.columns.is_empty()
+            && k.columns.len() == k.values.len()
+            && !k.values.iter().any(DbValue::is_null)
+    });
+    if let Some(cursor) = keyset {
+        let op = match cursor.direction {
+            SortDirection::Asc => ">",
+            SortDirection::Desc => "<",
+        };
+        // Lexicographical expansion (no tuple comparison in Oracle).
+        let mut branches = Vec::with_capacity(cursor.columns.len());
+        for i in 0..cursor.columns.len() {
+            let mut conj = Vec::with_capacity(i + 1);
+            for j in 0..i {
+                let col = dialect.quote_ident(&cursor.columns[j]);
+                conj.push(format!("{col} = {}", bind(&cursor.values[j])));
+            }
+            let col = dialect.quote_ident(&cursor.columns[i]);
+            conj.push(format!("{col} {op} {}", bind(&cursor.values[i])));
+            branches.push(format!("({})", conj.join(" AND ")));
+        }
+        predicates.push(format!("({})", branches.join(" OR ")));
+    }
+
+    if !predicates.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&predicates.join(" AND "));
+    }
+    if let Some(order) = build_order_by_clause(sorts, dialect) {
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&order);
+    }
+    let effective_offset = if keyset.is_some() { 0 } else { offset };
+    binds.push(DbValue::uint64(effective_offset));
+    binds.push(DbValue::uint64(u64::from(limit)));
+    sql.push_str(&format!(
+        " OFFSET :{} ROWS FETCH NEXT :{} ROWS ONLY",
+        binds.len() - 1,
+        binds.len()
+    ));
+    (sql, binds)
+}
+
 fn build_keyset_predicate(cursor: &KeysetCursor, dialect: SqlDialect) -> Option<String> {
     if cursor.columns.is_empty() || cursor.columns.len() != cursor.values.len() {
         return None;
@@ -207,15 +287,19 @@ pub fn build_estimated_count_sql(
                 ))
             }
         }
+        // `sys.partitions` only needs metadata visibility (`sys.dm_db_partition_stats`
+        // requires VIEW DATABASE STATE and silently fell back to an exact COUNT).
+        // QUOTENAME keeps names containing dots / brackets resolvable by OBJECT_ID.
         SqlDialect::Mssql => {
-            let full = match schema.filter(|s| !s.is_empty()) {
-                Some(s) => format!("{s}.{table}"),
-                None => format!("dbo.{table}"),
-            };
-            let full_lit = dialect.quote_string(&full);
+            let sch_lit = format!(
+                "N{}",
+                dialect.quote_string(schema.filter(|s| !s.is_empty()).unwrap_or("dbo"))
+            );
+            let tbl_lit = format!("N{tbl_lit}");
             Some(format!(
-                "SELECT CAST(SUM(row_count) AS BIGINT) FROM sys.dm_db_partition_stats \
-                 WHERE object_id = OBJECT_ID({full_lit}) AND index_id IN (0, 1)"
+                "SELECT CAST(SUM(p.rows) AS BIGINT) FROM sys.partitions p \
+                 WHERE p.object_id = OBJECT_ID(QUOTENAME({sch_lit}) + N'.' + QUOTENAME({tbl_lit})) \
+                 AND p.index_id IN (0, 1)"
             ))
         }
         // Optimizer statistics (NULL until the table has been analyzed -> -1).
@@ -672,6 +756,60 @@ mod oracle_tests {
         };
         let pred = build_keyset_predicate(&cursor, SqlDialect::Oracle).unwrap();
         assert_eq!(pred, "(\"A\" > 1) OR (\"A\" = 1 AND \"B\" > 2)");
+    }
+
+    #[test]
+    fn oracle_bound_page_sql_is_stable_across_pages() {
+        let (p1, b1) =
+            build_oracle_select_page_sql_bound(Some("HR"), "EMP", None, &[], 101, 0, None);
+        let (p2, b2) =
+            build_oracle_select_page_sql_bound(Some("HR"), "EMP", None, &[], 101, 300, None);
+        assert_eq!(p1, p2);
+        assert_eq!(
+            p1,
+            "SELECT * FROM \"HR\".\"EMP\" OFFSET :1 ROWS FETCH NEXT :2 ROWS ONLY"
+        );
+        assert_eq!(b1, vec![DbValue::uint64(0), DbValue::uint64(101)]);
+        assert_eq!(b2, vec![DbValue::uint64(300), DbValue::uint64(101)]);
+    }
+
+    #[test]
+    fn oracle_bound_keyset_binds_simple_values_in_order() {
+        let cursor = KeysetCursor {
+            columns: vec!["A".into(), "B".into()],
+            values: vec![DbValue::int64(1), DbValue::Date("2024-01-02".into())],
+            direction: SortDirection::Desc,
+        };
+        let (sql, binds) = build_oracle_select_page_sql_bound(
+            None,
+            "T",
+            Some("\"X\" = 1"),
+            &[],
+            51,
+            500,
+            Some(&cursor),
+        );
+        assert_eq!(
+            sql,
+            "SELECT * FROM \"T\" WHERE (\"X\" = 1) AND ((\"A\" < :1) OR (\"A\" = :2 AND \"B\" < DATE '2024-01-02')) \
+             OFFSET :3 ROWS FETCH NEXT :4 ROWS ONLY"
+        );
+        assert_eq!(
+            binds,
+            vec![
+                DbValue::int64(1),
+                DbValue::int64(1),
+                DbValue::uint64(0),
+                DbValue::uint64(51)
+            ]
+        );
+    }
+
+    #[test]
+    fn mssql_estimate_uses_sys_partitions_with_quotename() {
+        let sql = build_estimated_count_sql(Some("sales"), "o'rders", SqlDialect::Mssql).unwrap();
+        assert!(sql.contains("FROM sys.partitions p"));
+        assert!(sql.contains("OBJECT_ID(QUOTENAME(N'sales') + N'.' + QUOTENAME(N'o''rders'))"));
     }
 
     #[test]

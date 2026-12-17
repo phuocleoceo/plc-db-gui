@@ -242,6 +242,11 @@ pub enum RedisValuePayload {
 pub struct RedisKeyDetail {
     pub info: RedisKeyInfo,
     pub value: RedisValuePayload,
+    /// Set when `value` is only part of the key (large collection / string) or
+    /// was not valid UTF-8: saving it back would destroy data, so the UI keeps
+    /// the editor read-only and shows this reason.
+    #[serde(default)]
+    pub read_only_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -263,6 +268,18 @@ pub struct MongoQueryRequest {
     pub sort_json: Option<String>,
     pub limit: u64,
     pub skip: u64,
+    /// Count matching documents alongside the page. Paging through the same
+    /// filter re-uses the first count, so the UI only asks for it once.
+    #[serde(default = "default_true")]
+    pub with_count: bool,
+    /// Shorten long strings, binaries and arrays for list display. The UI
+    /// re-reads a document in full (by `_id`) before editing or copying it.
+    #[serde(default)]
+    pub preview: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]

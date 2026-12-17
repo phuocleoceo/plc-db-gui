@@ -10,18 +10,18 @@ use plc_db_core::{
     ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
     DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
     PrimaryKeyDef, QueryResult, RoutineDef, SchemaCache, SchemaInfo, SslMode, TableCountResult,
-    TableDataRequest, TableKind, TableStructure, TableSummary, TriggerDef,
+    TableDataRequest, TableKind, TableStructure, TableSummary, TriggerDef, TruncatedKind,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
 };
-use postgres_types::Type as PgType;
+use postgres_types::{FromSql, Kind, ToSql, Type as PgType};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_postgres::error::ErrorPosition;
-use tokio_postgres::{CancelToken, Client, NoTls, Row};
+use tokio_postgres::{CancelToken, Client, NoTls, Row, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -199,115 +199,589 @@ fn char_pos_to_line_col(src: &str, char_index: usize) -> (Option<u32>, Option<u3
     (Some(line), Some(col))
 }
 
-fn decode_pg_value(row: &Row, idx: usize, truncate_large: bool) -> DbValue {
-    let col_type = row.columns()[idx].type_();
-    let val = match *col_type {
-        PgType::BOOL => row
-            .try_get::<_, Option<bool>>(idx)
-            .ok()
-            .flatten()
-            .map(DbValue::Bool)
-            .unwrap_or(DbValue::Null),
-        PgType::INT2 => row
-            .try_get::<_, Option<i16>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| DbValue::int64(i64::from(v)))
-            .unwrap_or(DbValue::Null),
-        PgType::INT4 => row
-            .try_get::<_, Option<i32>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| DbValue::int64(i64::from(v)))
-            .unwrap_or(DbValue::Null),
-        PgType::INT8 => row
-            .try_get::<_, Option<i64>>(idx)
-            .ok()
-            .flatten()
-            .map(DbValue::int64)
-            .unwrap_or(DbValue::Null),
-        PgType::FLOAT4 => row
-            .try_get::<_, Option<f32>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| DbValue::Float64(f64::from(v)))
-            .unwrap_or(DbValue::Null),
-        PgType::FLOAT8 => row
-            .try_get::<_, Option<f64>>(idx)
-            .ok()
-            .flatten()
-            .map(DbValue::Float64)
-            .unwrap_or(DbValue::Null),
-        PgType::UUID => row
-            .try_get::<_, Option<Uuid>>(idx)
-            .ok()
-            .flatten()
-            .map(|u| DbValue::Uuid(u.to_string()))
-            .unwrap_or(DbValue::Null),
-        PgType::JSON | PgType::JSONB => row
-            .try_get::<_, Option<serde_json::Value>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| DbValue::Json(v.to_string()))
-            .unwrap_or(DbValue::Null),
-        PgType::BYTEA => row
-            .try_get::<_, Option<Vec<u8>>>(idx)
-            .ok()
-            .flatten()
-            .map(|b| DbValue::bytes(&b))
-            .unwrap_or(DbValue::Null),
-        PgType::DATE => row
-            .try_get::<_, Option<NaiveDate>>(idx)
-            .ok()
-            .flatten()
-            .map(|d| DbValue::Date(d.to_string()))
-            .unwrap_or(DbValue::Null),
-        PgType::TIME => row
-            .try_get::<_, Option<NaiveTime>>(idx)
-            .ok()
-            .flatten()
-            .map(|t| DbValue::Time(t.to_string()))
-            .unwrap_or(DbValue::Null),
-        PgType::TIMESTAMP => row
-            .try_get::<_, Option<NaiveDateTime>>(idx)
-            .ok()
-            .flatten()
-            .map(|t| DbValue::Timestamp(t.format("%Y-%m-%d %H:%M:%S%.f").to_string()))
-            .unwrap_or(DbValue::Null),
-        PgType::TIMESTAMPTZ => row
-            .try_get::<_, Option<DateTime<Utc>>>(idx)
-            .ok()
-            .flatten()
-            .map(|t| DbValue::Timestamp(t.to_rfc3339()))
-            .unwrap_or(DbValue::Null),
-        PgType::TEXT | PgType::VARCHAR | PgType::BPCHAR | PgType::NAME => row
-            .try_get::<_, Option<String>>(idx)
-            .ok()
-            .flatten()
-            .map(DbValue::Text)
-            .unwrap_or(DbValue::Null),
-        _ => {
-            // Fallback for NUMERIC, enums, custom domains, arrays, etc.
-            if let Ok(Some(s)) = row.try_get::<_, Option<String>>(idx) {
-                if *col_type == PgType::NUMERIC {
-                    DbValue::Decimal(s)
-                } else {
-                    DbValue::Text(s)
-                }
-            } else {
-                DbValue::Null
-            }
+/// Borrowed wire bytes of a column. Accepts every type, so a column the typed
+/// decoders below don't know never silently turns into NULL — and text / bytea
+/// / json payloads are read without an intermediate owned copy.
+struct RawValue<'a>(&'a [u8]);
+
+impl<'a> FromSql<'a> for RawValue<'a> {
+    fn from_sql(_: &PgType, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        Ok(Self(raw))
+    }
+
+    fn accepts(_: &PgType) -> bool {
+        true
+    }
+}
+
+/// Decodes one column of a binary-format row. `grid` builds lightweight
+/// previews for large text / json / bytea cells; `false` keeps full values
+/// (cell inspector, export).
+fn decode_pg_value(row: &Row, idx: usize, grid: bool) -> DbValue {
+    let ty = row.columns()[idx].type_();
+    match row.try_get::<_, Option<RawValue<'_>>>(idx) {
+        Ok(Some(RawValue(raw))) => decode_pg_raw(ty, raw, grid),
+        _ => DbValue::Null,
+    }
+}
+
+fn from_sql_opt<'a, T: FromSql<'a>>(ty: &PgType, raw: &'a [u8]) -> Option<T> {
+    T::from_sql(ty, raw).ok()
+}
+
+fn be_i32(raw: &[u8]) -> Option<i32> {
+    Some(i32::from_be_bytes(raw.get(..4)?.try_into().ok()?))
+}
+
+fn be_i64(raw: &[u8]) -> Option<i64> {
+    Some(i64::from_be_bytes(raw.get(..8)?.try_into().ok()?))
+}
+
+fn text_value(s: &str, grid: bool) -> DbValue {
+    if grid {
+        DbValue::text_for_grid(s)
+    } else {
+        DbValue::Text(s.to_owned())
+    }
+}
+
+fn json_value(s: &str, grid: bool) -> DbValue {
+    if !grid {
+        return DbValue::Json(s.to_owned());
+    }
+    match DbValue::text_for_grid(s) {
+        DbValue::Text(t) => DbValue::Json(t),
+        DbValue::Truncated {
+            preview,
+            total_bytes,
+            ..
+        } => DbValue::Truncated {
+            kind: TruncatedKind::Json,
+            preview,
+            total_bytes,
+        },
+        other => other,
+    }
+}
+
+/// jsonb / jsonpath / ltree binary format: a 1-byte version (1) + text.
+fn versioned_text(raw: &[u8]) -> Option<&str> {
+    match raw.split_first() {
+        Some((1, rest)) => std::str::from_utf8(rest).ok(),
+        _ => None,
+    }
+}
+
+fn decode_pg_raw(ty: &PgType, raw: &[u8], grid: bool) -> DbValue {
+    let utf8 = || std::str::from_utf8(raw).ok();
+    let decoded = match *ty {
+        PgType::BOOL => from_sql_opt::<bool>(ty, raw).map(DbValue::Bool),
+        PgType::INT2 => from_sql_opt::<i16>(ty, raw).map(|v| DbValue::int64(v.into())),
+        PgType::INT4 => from_sql_opt::<i32>(ty, raw).map(|v| DbValue::int64(v.into())),
+        PgType::INT8 => from_sql_opt::<i64>(ty, raw).map(DbValue::int64),
+        PgType::OID
+        | PgType::XID
+        | PgType::CID
+        | PgType::REGPROC
+        | PgType::REGCLASS
+        | PgType::REGTYPE
+        | PgType::REGNAMESPACE
+        | PgType::REGROLE => be_i32(raw).map(|v| DbValue::uint64(u64::from(v as u32))),
+        PgType::FLOAT4 => from_sql_opt::<f32>(ty, raw).map(|v| DbValue::Float64(f64::from(v))),
+        PgType::FLOAT8 => from_sql_opt::<f64>(ty, raw).map(DbValue::Float64),
+        PgType::NUMERIC => decode_pg_numeric(raw).map(DbValue::Decimal),
+        PgType::MONEY => be_i64(raw).map(|cents| DbValue::Text(format_pg_money(cents))),
+        PgType::UUID => from_sql_opt::<Uuid>(ty, raw).map(|u| DbValue::Uuid(u.to_string())),
+        PgType::JSON => utf8().map(|s| json_value(s, grid)),
+        PgType::JSONB => versioned_text(raw).map(|s| json_value(s, grid)),
+        PgType::JSONPATH => versioned_text(raw).map(|s| text_value(s, grid)),
+        PgType::BYTEA => Some(if grid {
+            DbValue::bytes_for_grid(raw)
+        } else {
+            DbValue::bytes(raw)
+        }),
+        PgType::DATE => match be_i32(raw) {
+            Some(i32::MAX) => Some(DbValue::Date("infinity".into())),
+            Some(i32::MIN) => Some(DbValue::Date("-infinity".into())),
+            _ => from_sql_opt::<NaiveDate>(ty, raw).map(|d| DbValue::Date(d.to_string())),
+        },
+        PgType::TIME => from_sql_opt::<NaiveTime>(ty, raw).map(|t| DbValue::Time(t.to_string())),
+        PgType::TIMETZ => decode_pg_timetz(raw).map(DbValue::Time),
+        PgType::TIMESTAMP => match be_i64(raw) {
+            Some(i64::MAX) => Some(DbValue::Timestamp("infinity".into())),
+            Some(i64::MIN) => Some(DbValue::Timestamp("-infinity".into())),
+            _ => from_sql_opt::<NaiveDateTime>(ty, raw)
+                .map(|t| DbValue::Timestamp(t.format("%Y-%m-%d %H:%M:%S%.f").to_string())),
+        },
+        PgType::TIMESTAMPTZ => match be_i64(raw) {
+            Some(i64::MAX) => Some(DbValue::Timestamp("infinity".into())),
+            Some(i64::MIN) => Some(DbValue::Timestamp("-infinity".into())),
+            _ => from_sql_opt::<DateTime<Utc>>(ty, raw).map(|t| DbValue::Timestamp(t.to_rfc3339())),
+        },
+        PgType::INTERVAL => decode_pg_interval(raw).map(DbValue::Text),
+        PgType::INET | PgType::CIDR => decode_pg_inet(raw).map(DbValue::Text),
+        PgType::MACADDR | PgType::MACADDR8 if raw.len() == 6 || raw.len() == 8 => {
+            let parts: Vec<String> = raw.iter().map(|b| format!("{b:02x}")).collect();
+            Some(DbValue::Text(parts.join(":")))
         }
+        // "char" (single byte internal type)
+        PgType::CHAR => raw
+            .first()
+            .map(|b| DbValue::Text(char::from(*b).to_string()))
+            .or(Some(DbValue::Text(String::new()))),
+        PgType::BIT | PgType::VARBIT => decode_pg_bits(raw).map(DbValue::Text),
+        PgType::POINT if raw.len() == 16 => {
+            let x = f64::from_be_bytes(raw[..8].try_into().unwrap_or_default());
+            let y = f64::from_be_bytes(raw[8..].try_into().unwrap_or_default());
+            Some(DbValue::Text(format!("({x},{y})")))
+        }
+        PgType::TEXT
+        | PgType::VARCHAR
+        | PgType::BPCHAR
+        | PgType::NAME
+        | PgType::XML
+        | PgType::UNKNOWN => utf8().map(|s| text_value(s, grid)),
+        _ => match ty.kind() {
+            // Enum labels are sent as plain text in binary format too.
+            Kind::Enum(_) => utf8().map(|s| text_value(s, grid)),
+            Kind::Domain(base) => Some(decode_pg_raw(base, raw, grid)),
+            Kind::Array(elem) => decode_pg_array(elem, raw).map(|s| text_value(&s, grid)),
+            Kind::Composite(fields) => {
+                decode_pg_composite(fields, raw).map(|s| text_value(&s, grid))
+            }
+            _ => None,
+        },
+    };
+    decoded.unwrap_or_else(|| unknown_pg_value(ty, raw, grid))
+}
+
+/// Last resort for types without a decoder (ranges, hstore, tsvector, PostGIS,
+/// …): text-like payloads (citext, ltree, most extension types) are shown as
+/// text; anything binary becomes a readable placeholder instead of NULL.
+fn unknown_pg_value(ty: &PgType, raw: &[u8], grid: bool) -> DbValue {
+    if matches!(ty.name(), "ltree" | "lquery" | "ltxtquery") {
+        if let Some(s) = versioned_text(raw) {
+            return text_value(s, grid);
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(raw) {
+        if !s
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+        {
+            return text_value(s, grid);
+        }
+    }
+    const SHOWN: usize = 32;
+    let ellipsis = if raw.len() > SHOWN { "…" } else { "" };
+    DbValue::Text(format!(
+        "<{} {} bytes: 0x{}{ellipsis}>",
+        ty.name(),
+        raw.len(),
+        hex::encode(&raw[..raw.len().min(SHOWN)])
+    ))
+}
+
+/// NUMERIC binary format: ndigits, weight, sign, dscale (all 16-bit) followed
+/// by `ndigits` base-10000 digits; value = Σ digit[i] · 10000^(weight − i).
+fn decode_pg_numeric(raw: &[u8]) -> Option<String> {
+    use std::fmt::Write as _;
+    let header =
+        |i: usize| -> Option<u16> { Some(u16::from_be_bytes(raw.get(i..i + 2)?.try_into().ok()?)) };
+    let ndigits = usize::from(header(0)?);
+    let weight = i32::from(header(2)? as i16);
+    let sign = header(4)?;
+    let dscale = usize::from(header(6)?);
+    match sign {
+        0x0000 | 0x4000 => {}
+        0xC000 => return Some("NaN".into()),
+        0xD000 => return Some("Infinity".into()),
+        0xF000 => return Some("-Infinity".into()),
+        _ => return None,
+    }
+    if ndigits > i16::MAX as usize || dscale > 0x3FFF {
+        return None;
+    }
+    let body = raw.get(8..8 + ndigits * 2)?;
+    let digits: Vec<u16> = body
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_be_bytes(*c))
+        .collect();
+    if digits.iter().any(|d| *d >= 10_000) {
+        return None;
+    }
+    let digit_at = |i: i32| -> u16 {
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| digits.get(i).copied())
+            .unwrap_or(0)
     };
 
-    if truncate_large {
-        val.into_grid_preview()
+    let int_groups = usize::try_from(weight + 1).unwrap_or(0);
+    let mut out = String::with_capacity(int_groups * 4 + dscale + 3);
+    if sign == 0x4000 {
+        out.push('-');
+    }
+    if weight < 0 {
+        out.push('0');
     } else {
-        val
+        for i in 0..=weight {
+            let d = digit_at(i);
+            if i == 0 {
+                let _ = write!(out, "{d}");
+            } else {
+                let _ = write!(out, "{d:04}");
+            }
+        }
+    }
+    if dscale > 0 {
+        out.push('.');
+        let start = out.len();
+        let mut i = weight + 1;
+        while out.len() - start < dscale {
+            let _ = write!(out, "{:04}", digit_at(i));
+            i += 1;
+        }
+        out.truncate(start + dscale);
+    }
+    Some(out)
+}
+
+/// MONEY is an int64 count of the smallest currency unit; the scale depends on
+/// `lc_monetary`, which is two decimals for virtually every locale.
+fn format_pg_money(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let abs = cents.unsigned_abs();
+    format!("{sign}{}.{:02}", abs / 100, abs % 100)
+}
+
+/// `HH:MM:SS[.ffffff]` from a non-negative microsecond count (hours may exceed 24).
+fn format_pg_clock(micros: u64) -> String {
+    let secs = micros / 1_000_000;
+    let frac = micros % 1_000_000;
+    let mut out = format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
+    );
+    if frac != 0 {
+        let f = format!("{frac:06}");
+        out.push('.');
+        out.push_str(f.trim_end_matches('0'));
+    }
+    out
+}
+
+/// INTERVAL binary: i64 microseconds, i32 days, i32 months. Rendered in
+/// PostgreSQL's default `postgres` IntervalStyle.
+fn decode_pg_interval(raw: &[u8]) -> Option<String> {
+    if raw.len() != 16 {
+        return None;
+    }
+    let micros = be_i64(raw)?;
+    let days = be_i32(&raw[8..])?;
+    let months = be_i32(&raw[12..])?;
+    let mut parts: Vec<String> = Vec::new();
+    let mut seen_negative = false;
+    for (n, unit) in [(months / 12, "year"), (months % 12, "mon"), (days, "day")] {
+        if n == 0 {
+            continue;
+        }
+        let plus = if seen_negative && n > 0 { "+" } else { "" };
+        let plural = if n == 1 { "" } else { "s" };
+        parts.push(format!("{plus}{n} {unit}{plural}"));
+        seen_negative |= n < 0;
+    }
+    if micros != 0 || parts.is_empty() {
+        let sign = if micros < 0 {
+            "-"
+        } else if seen_negative {
+            "+"
+        } else {
+            ""
+        };
+        parts.push(format!("{sign}{}", format_pg_clock(micros.unsigned_abs())));
+    }
+    Some(parts.join(" "))
+}
+
+/// TIMETZ binary: i64 microseconds since midnight + i32 zone offset in seconds
+/// *west* of UTC.
+fn decode_pg_timetz(raw: &[u8]) -> Option<String> {
+    if raw.len() != 12 {
+        return None;
+    }
+    let micros = u64::try_from(be_i64(raw)?).ok()?;
+    let east = -i64::from(be_i32(&raw[8..])?);
+    let sign = if east < 0 { '-' } else { '+' };
+    let abs = east.unsigned_abs();
+    let mut zone = format!("{sign}{:02}", abs / 3600);
+    if abs % 3600 != 0 {
+        zone.push_str(&format!(":{:02}", (abs / 60) % 60));
+        if abs % 60 != 0 {
+            zone.push_str(&format!(":{:02}", abs % 60));
+        }
+    }
+    Some(format!("{}{zone}", format_pg_clock(micros)))
+}
+
+/// INET / CIDR binary: family (2 = v4, 3 = v6), bits, is_cidr, nbytes, address.
+fn decode_pg_inet(raw: &[u8]) -> Option<String> {
+    let (&[family, bits, is_cidr, nb], addr) = raw.split_first_chunk::<4>()?;
+    if addr.len() != usize::from(nb) {
+        return None;
+    }
+    let (ip, max_bits): (std::net::IpAddr, u8) = match family {
+        2 => (<[u8; 4]>::try_from(addr).ok()?.into(), 32),
+        3 => (<[u8; 16]>::try_from(addr).ok()?.into(), 128),
+        _ => return None,
+    };
+    Some(if is_cidr != 0 || bits != max_bits {
+        format!("{ip}/{bits}")
+    } else {
+        ip.to_string()
+    })
+}
+
+/// BIT / VARBIT binary: i32 bit length + packed bits (MSB first).
+fn decode_pg_bits(raw: &[u8]) -> Option<String> {
+    let len = usize::try_from(be_i32(raw)?).ok()?;
+    let bytes = &raw[4..];
+    if bytes.len() < len.div_ceil(8) {
+        return None;
+    }
+    Some(
+        (0..len)
+            .map(|i| {
+                if bytes[i / 8] & (0x80 >> (i % 8)) != 0 {
+                    '1'
+                } else {
+                    '0'
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Cursor over the length-prefixed binary layouts of arrays and records.
+struct PgWire<'a>(&'a [u8]);
+
+impl<'a> PgWire<'a> {
+    fn i32(&mut self) -> Option<i32> {
+        let v = be_i32(self.0)?;
+        self.0 = &self.0[4..];
+        Some(v)
+    }
+
+    /// `Some(None)` = SQL NULL element.
+    fn field(&mut self) -> Option<Option<&'a [u8]>> {
+        let len = self.i32()?;
+        if len < 0 {
+            return Some(None);
+        }
+        let len = len as usize;
+        let data = self.0.get(..len)?;
+        self.0 = &self.0[len..];
+        Some(Some(data))
+    }
+}
+
+/// Text form of a nested element, as PostgreSQL would print it inside an
+/// array / record literal (bytea uses the `\x` hex form).
+fn pg_element_text(ty: &PgType, raw: &[u8]) -> String {
+    let base = match ty.kind() {
+        Kind::Domain(base) => base,
+        _ => ty,
+    };
+    if *base == PgType::BYTEA {
+        return format!("\\x{}", hex::encode(raw));
+    }
+    match decode_pg_raw(ty, raw, false) {
+        DbValue::Bool(b) => if b { "t" } else { "f" }.to_string(),
+        other => other.to_display_string(),
+    }
+}
+
+fn push_quoted(out: &mut String, s: &str, specials: &[char], double_escape: bool) {
+    let needs_quotes = s.is_empty()
+        || s.chars()
+            .any(|c| c.is_ascii_whitespace() || c == '"' || c == '\\' || specials.contains(&c));
+    if !needs_quotes {
+        out.push_str(s);
+        return;
+    }
+    out.push('"');
+    for c in s.chars() {
+        if c == '"' || c == '\\' {
+            out.push(if double_escape { c } else { '\\' });
+        }
+        out.push(c);
+    }
+    out.push('"');
+}
+
+/// Array binary: ndim, has_null flag, element oid, (len, lower bound) per
+/// dimension, then length-prefixed elements. Rendered as a PostgreSQL array
+/// literal (`{1,2,NULL}`) so the cell can be edited and written back as text.
+fn decode_pg_array(elem: &PgType, raw: &[u8]) -> Option<String> {
+    let mut wire = PgWire(raw);
+    let ndim = usize::try_from(wire.i32()?).ok()?;
+    let _has_nulls = wire.i32()?;
+    let _elem_oid = wire.i32()?;
+    if ndim == 0 {
+        return Some("{}".into());
+    }
+    if ndim > 6 {
+        return None;
+    }
+    let mut dims = Vec::with_capacity(ndim);
+    for _ in 0..ndim {
+        let len = usize::try_from(wire.i32()?).ok()?;
+        let lower = wire.i32()?;
+        dims.push((len, lower));
+    }
+    let mut out = String::new();
+    if dims.iter().any(|&(_, lower)| lower != 1) {
+        for &(len, lower) in &dims {
+            out.push_str(&format!("[{lower}:{}]", i64::from(lower) + len as i64 - 1));
+        }
+        out.push('=');
+    }
+    write_pg_array_level(&mut wire, elem, &dims, &mut out)?;
+    Some(out)
+}
+
+fn write_pg_array_level(
+    wire: &mut PgWire<'_>,
+    elem: &PgType,
+    dims: &[(usize, i32)],
+    out: &mut String,
+) -> Option<()> {
+    let (&(len, _), inner) = dims.split_first()?;
+    out.push('{');
+    for i in 0..len {
+        if i > 0 {
+            out.push(',');
+        }
+        if inner.is_empty() {
+            match wire.field()? {
+                None => out.push_str("NULL"),
+                Some(bytes) => {
+                    let text = pg_element_text(elem, bytes);
+                    if text.eq_ignore_ascii_case("NULL") {
+                        out.push('"');
+                        out.push_str(&text);
+                        out.push('"');
+                    } else {
+                        push_quoted(out, &text, &['{', '}', ','], false);
+                    }
+                }
+            }
+        } else {
+            write_pg_array_level(wire, elem, inner, out)?;
+        }
+    }
+    out.push('}');
+    Some(())
+}
+
+/// Composite (row type) binary: field count, then (oid, length, bytes) per
+/// field. Rendered as a record literal: `(1,"a b",)`.
+fn decode_pg_composite(fields: &[postgres_types::Field], raw: &[u8]) -> Option<String> {
+    let mut wire = PgWire(raw);
+    let count = usize::try_from(wire.i32()?).ok()?;
+    let mut out = String::from("(");
+    for i in 0..count {
+        if i > 0 {
+            out.push(',');
+        }
+        let _oid = wire.i32()?;
+        if let Some(bytes) = wire.field()? {
+            let text = match fields.get(i) {
+                Some(field) => pg_element_text(field.type_(), bytes),
+                None => String::from_utf8_lossy(bytes).into_owned(),
+            };
+            push_quoted(&mut out, &text, &['(', ')', ','], true);
+        }
+    }
+    out.push(')');
+    Some(out)
+}
+
+/// Catalog query text constants (bound with `$1` = schema, `$2` = table as `name`).
+const PG_PK_SQL: &str = "SELECT a.attname, ic.relname \
+     FROM pg_catalog.pg_index i \
+     JOIN pg_catalog.pg_class c ON c.oid = i.indrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \
+     CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
+     JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+     WHERE i.indisprimary AND n.nspname = $1 AND c.relname = $2 \
+     ORDER BY k.ord";
+
+const PG_COLUMNS_SQL: &str =
+    "SELECT column_name, data_type, is_nullable, column_default, ordinal_position \
+     FROM information_schema.columns \
+     WHERE table_schema = $1 AND table_name = $2 \
+     ORDER BY ordinal_position";
+
+/// One row per FK column pair, straight from `pg_constraint` (the
+/// information_schema version joins `constraint_column_usage`, which is slow on
+/// big catalogs and yields n² rows for composite keys).
+const PG_FK_SQL: &str = "SELECT con.conname, a.attname, rn.nspname, rc.relname, ra.attname, \
+            con.confupdtype::text, con.confdeltype::text \
+     FROM pg_catalog.pg_constraint con \
+     CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(attnum, refnum, ord) \
+     JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
+     JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid \
+     JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace \
+     JOIN pg_catalog.pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = k.refnum \
+     WHERE con.contype = 'f' \
+       AND con.conrelid = (SELECT c.oid FROM pg_catalog.pg_class c \
+                           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                           WHERE n.nspname = $1 AND c.relname = $2) \
+     ORDER BY con.conname, k.ord";
+
+const PG_INDEXES_SQL: &str =
+    "SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = $1 AND tablename = $2";
+
+fn pg_fk_action(code: &str) -> Option<String> {
+    match code {
+        "r" => Some("RESTRICT".into()),
+        "c" => Some("CASCADE".into()),
+        "n" => Some("SET NULL".into()),
+        "d" => Some("SET DEFAULT".into()),
+        // 'a' = NO ACTION (the default) — omitted to keep generated DDL clean.
+        _ => None,
+    }
+}
+
+fn pg_relkind_to_table_kind(relkind: &str) -> TableKind {
+    match relkind {
+        "v" => TableKind::View,
+        "m" => TableKind::MaterializedView,
+        _ => TableKind::Table,
     }
 }
 
 impl PostgresSession {
+    /// Catalog query in ONE round trip: `query_typed` sends Parse/Bind/Execute
+    /// in a single batch, whereas `query(&str, …)` prepares first (2 RTT).
+    /// Concurrent calls are pipelined over the shared connection.
+    async fn catalog(
+        &self,
+        sql: &str,
+        params: &[(&(dyn ToSql + Sync), PgType)],
+    ) -> DbResult<Vec<Row>> {
+        self.client
+            .query_typed(sql, params)
+            .await
+            .map_err(pg_error_to_db_error)
+    }
+
     async fn send_cancel(&self) {
         cancel_with(&self.cancel_token, self.tls_config.clone()).await;
     }
@@ -369,22 +843,26 @@ impl DbSession for PostgresSession {
     async fn server_version(&self) -> DbResult<String> {
         let row = self
             .client
-            .query_one("SELECT version()", &[])
+            .query_typed_one("SELECT version()", &[])
             .await
             .map_err(pg_error_to_db_error)?;
         Ok(row.get(0))
     }
 
     async fn list_databases(&self) -> DbResult<Vec<DatabaseInfo>> {
+        // pg_database_size() walks the database directory and raises an error
+        // without CONNECT privilege (which used to fail the whole list): only
+        // size the databases we may connect to.
         let rows = self
-            .client
-            .query(
-                "SELECT datname, pg_database_size(datname)::bigint, datname = current_database() \
-                 FROM pg_database WHERE datistemplate = false ORDER BY datname",
+            .catalog(
+                "SELECT datname, \
+                        CASE WHEN has_database_privilege(oid, 'CONNECT') \
+                             THEN pg_database_size(oid) END, \
+                        datname = current_database() \
+                 FROM pg_catalog.pg_database WHERE NOT datistemplate ORDER BY datname",
                 &[],
             )
-            .await
-            .map_err(pg_error_to_db_error)?;
+            .await?;
         Ok(rows
             .into_iter()
             .map(|r| DatabaseInfo {
@@ -397,15 +875,13 @@ impl DbSession for PostgresSession {
 
     async fn list_schemas(&self, _database: Option<&str>) -> DbResult<Vec<SchemaInfo>> {
         let rows = self
-            .client
-            .query(
-                "SELECT schema_name FROM information_schema.schemata \
+            .catalog(
+                "SELECT schema_name::text FROM information_schema.schemata \
                  WHERE schema_name NOT LIKE 'pg_%' AND schema_name <> 'information_schema' \
                  ORDER BY schema_name",
                 &[],
             )
-            .await
-            .map_err(pg_error_to_db_error)?;
+            .await?;
         Ok(rows
             .into_iter()
             .map(|r| SchemaInfo {
@@ -421,33 +897,33 @@ impl DbSession for PostgresSession {
         schema: Option<&str>,
     ) -> DbResult<Vec<TableSummary>> {
         let target_schema = schema.unwrap_or("public");
+        // pg_class instead of information_schema.tables: no per-row privilege
+        // checks, includes materialized views, and gives a free row estimate.
         let rows = self
-            .client
-            .query(
-                "SELECT table_schema, table_name, table_type \
-                 FROM information_schema.tables \
-                 WHERE table_schema = $1 \
-                 ORDER BY table_type, table_name",
-                &[&target_schema],
+            .catalog(
+                "SELECT n.nspname, c.relname, c.relkind::text, \
+                        CASE WHEN c.relkind IN ('r', 'p', 'm') AND c.reltuples >= 0 \
+                             THEN c.reltuples::bigint END, \
+                        obj_description(c.oid, 'pg_class') \
+                 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
+                 ORDER BY CASE c.relkind WHEN 'f' THEN 1 WHEN 'v' THEN 2 WHEN 'm' THEN 3 ELSE 0 END, \
+                          c.relname",
+                &[(&target_schema, PgType::NAME)],
             )
-            .await
-            .map_err(pg_error_to_db_error)?;
+            .await?;
 
         Ok(rows
             .into_iter()
             .map(|r| {
-                let kind_str: String = r.get(2);
-                let kind = if kind_str.contains("VIEW") {
-                    TableKind::View
-                } else {
-                    TableKind::Table
-                };
+                let relkind: String = r.get(2);
                 TableSummary {
                     schema: Some(r.get(0)),
                     name: r.get(1),
-                    kind,
-                    row_count_estimate: None,
-                    comment: None,
+                    kind: pg_relkind_to_table_kind(&relkind),
+                    row_count_estimate: r.get::<_, Option<i64>>(3).map(|v| v.max(0) as u64),
+                    comment: r.get::<_, Option<String>>(4).filter(|c| !c.is_empty()),
                 }
             })
             .collect())
@@ -460,14 +936,13 @@ impl DbSession for PostgresSession {
     ) -> DbResult<Vec<TriggerDef>> {
         let target_schema = schema.unwrap_or("public");
         let rows = self
-            .client
-            .query(
-                "SELECT trigger_name, event_object_table, action_timing, event_manipulation, action_statement \
+            .catalog(
+                "SELECT trigger_name::text, event_object_table::text, action_timing::text, \
+                        event_manipulation::text, action_statement::text \
                  FROM information_schema.triggers WHERE trigger_schema = $1 ORDER BY trigger_name",
-                &[&target_schema],
+                &[(&target_schema, PgType::TEXT)],
             )
-            .await
-            .map_err(pg_error_to_db_error)?;
+            .await?;
 
         Ok(rows
             .into_iter()
@@ -488,14 +963,12 @@ impl DbSession for PostgresSession {
     ) -> DbResult<Vec<RoutineDef>> {
         let target_schema = schema.unwrap_or("public");
         let rows = self
-            .client
-            .query(
-                "SELECT routine_schema, routine_name, routine_type, data_type \
+            .catalog(
+                "SELECT routine_schema::text, routine_name::text, routine_type::text, data_type::text \
                  FROM information_schema.routines WHERE routine_schema = $1 ORDER BY routine_name",
-                &[&target_schema],
+                &[(&target_schema, PgType::TEXT)],
             )
-            .await
-            .map_err(pg_error_to_db_error)?;
+            .await?;
 
         Ok(rows
             .into_iter()
@@ -514,35 +987,31 @@ impl DbSession for PostgresSession {
         table: &str,
     ) -> DbResult<TableStructure> {
         let target_schema = schema.unwrap_or("public");
+        let name_params: [(&(dyn ToSql + Sync), PgType); 2] =
+            [(&target_schema, PgType::NAME), (&table, PgType::NAME)];
+        let text_params: [(&(dyn ToSql + Sync), PgType); 2] =
+            [(&target_schema, PgType::TEXT), (&table, PgType::TEXT)];
 
-        // Primary key columns
-        let pk_rows = self
-            .client
-            .query(
-                "SELECT a.attname \
-                 FROM pg_index i \
-                 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
-                 JOIN pg_class c ON c.oid = i.indrelid \
-                 JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE i.indisprimary AND n.nspname = $1 AND c.relname = $2",
-                &[&target_schema, &table],
-            )
-            .await
-            .map_err(pg_error_to_db_error)?;
-        let pk_cols: Vec<String> = pk_rows.into_iter().map(|r| r.get(0)).collect();
+        // All four lookups are independent: issue them together so
+        // tokio-postgres pipelines them on the connection (1 RTT total instead
+        // of 4 × prepare + execute).
+        let (pk_rows, col_rows, fk_rows, idx_rows) = tokio::try_join!(
+            self.catalog(PG_PK_SQL, &name_params),
+            self.catalog(PG_COLUMNS_SQL, &text_params),
+            self.catalog(PG_FK_SQL, &name_params),
+            self.catalog(PG_INDEXES_SQL, &name_params),
+        )?;
 
-        // Columns
-        let col_rows = self
-            .client
-            .query(
-                "SELECT column_name, data_type, is_nullable, column_default, ordinal_position \
-                 FROM information_schema.columns \
-                 WHERE table_schema = $1 AND table_name = $2 \
-                 ORDER BY ordinal_position",
-                &[&target_schema, &table],
-            )
-            .await
-            .map_err(pg_error_to_db_error)?;
+        let mut pk_name: Option<String> = None;
+        let pk_cols: Vec<String> = pk_rows
+            .into_iter()
+            .map(|r| {
+                if pk_name.is_none() {
+                    pk_name = r.get(1);
+                }
+                r.get(0)
+            })
+            .collect();
 
         let columns: Vec<ColumnDef> = col_rows
             .into_iter()
@@ -568,44 +1037,33 @@ impl DbSession for PostgresSession {
             })
             .collect();
 
-        // Foreign keys
-        let fk_rows = self
-            .client
-            .query(
-                "SELECT tc.constraint_name, kcu.column_name, ccu.table_schema, ccu.table_name, ccu.column_name \
-                 FROM information_schema.table_constraints tc \
-                 JOIN information_schema.key_column_usage kcu \
-                   ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema \
-                 JOIN information_schema.constraint_column_usage ccu \
-                   ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema \
-                 WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1 AND tc.table_name = $2",
-                &[&target_schema, &table],
-            )
-            .await
-            .map_err(pg_error_to_db_error)?;
-
-        let foreign_keys: Vec<ForeignKeyDef> = fk_rows
-            .into_iter()
-            .map(|r| ForeignKeyDef {
-                name: r.get(0),
-                columns: vec![r.get(1)],
-                ref_schema: Some(r.get(2)),
-                ref_table: r.get(3),
-                ref_columns: vec![r.get(4)],
-                on_update: None,
-                on_delete: None,
-            })
-            .collect();
-
-        // Indexes
-        let idx_rows = self
-            .client
-            .query(
-                "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename = $2",
-                &[&target_schema, &table],
-            )
-            .await
-            .map_err(pg_error_to_db_error)?;
+        // Rows arrive ordered by constraint name then key position: fold the
+        // column pairs of each constraint into one definition.
+        let mut foreign_keys: Vec<ForeignKeyDef> = Vec::new();
+        for r in fk_rows {
+            let name: String = r.get(0);
+            let column: String = r.get(1);
+            let ref_column: String = r.get(4);
+            match foreign_keys.last_mut() {
+                Some(fk) if fk.name == name => {
+                    fk.columns.push(column);
+                    fk.ref_columns.push(ref_column);
+                }
+                _ => {
+                    let on_update: String = r.get(5);
+                    let on_delete: String = r.get(6);
+                    foreign_keys.push(ForeignKeyDef {
+                        name,
+                        columns: vec![column],
+                        ref_schema: Some(r.get(2)),
+                        ref_table: r.get(3),
+                        ref_columns: vec![ref_column],
+                        on_update: pg_fk_action(&on_update),
+                        on_delete: pg_fk_action(&on_delete),
+                    });
+                }
+            }
+        }
 
         let indexes: Vec<IndexDef> = idx_rows
             .into_iter()
@@ -613,7 +1071,7 @@ impl DbSession for PostgresSession {
                 let name: String = r.get(0);
                 let def: String = r.get(1);
                 IndexDef {
-                    is_primary: name.ends_with("_pkey"),
+                    is_primary: pk_name.as_deref() == Some(name.as_str()),
                     is_unique: def.contains("UNIQUE INDEX"),
                     name,
                     columns: vec![],
@@ -626,7 +1084,7 @@ impl DbSession for PostgresSession {
             None
         } else {
             Some(PrimaryKeyDef {
-                name: Some(format!("{table}_pkey")),
+                name: Some(pk_name.unwrap_or_else(|| format!("{table}_pkey"))),
                 columns: pk_cols,
             })
         };
@@ -685,57 +1143,58 @@ impl DbSession for PostgresSession {
     }
 
     async fn build_schema_cache(&self, database: Option<&str>) -> DbResult<SchemaCache> {
-        let schemas: Vec<String> = self
-            .list_schemas(database)
-            .await?
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
+        // Straight from pg_attribute ⨝ pg_class (information_schema.columns is a
+        // heavy view with per-row privilege checks). Schemas, columns and
+        // fingerprints are independent and pipelined on the connection.
+        let columns_fut = self.catalog(
+            "SELECT n.nspname, c.relname, c.relkind::text, a.attname, \
+                    pg_catalog.format_type(a.atttypid, a.atttypmod), \
+                    COALESCE(a.attnum = ANY(pk.indkey), false) \
+             FROM pg_catalog.pg_attribute a \
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             LEFT JOIN pg_catalog.pg_index pk ON pk.indrelid = c.oid AND pk.indisprimary \
+             WHERE a.attnum > 0 AND NOT a.attisdropped \
+               AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+               AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' \
+             ORDER BY n.nspname, c.relname, a.attnum",
+            &[],
+        );
+        let (schemas, rows, hashes) = tokio::join!(
+            self.list_schemas(database),
+            columns_fut,
+            self.schema_fingerprints(database),
+        );
+        let schemas: Vec<String> = schemas?.into_iter().map(|s| s.name).collect();
 
-        let rows = self
-            .client
-            .query(
-                "SELECT c.table_schema, c.table_name, c.column_name, c.data_type \
-                 FROM information_schema.columns c \
-                 WHERE c.table_schema NOT LIKE 'pg_%' AND c.table_schema <> 'information_schema' \
-                 ORDER BY c.table_schema, c.table_name, c.ordinal_position",
-                &[],
-            )
-            .await
-            .map_err(pg_error_to_db_error)?;
-
-        let mut grouped: BTreeMap<(String, String), Vec<CachedColumnMeta>> = BTreeMap::new();
-        for r in rows {
+        let mut grouped: BTreeMap<(String, String), (TableKind, Vec<CachedColumnMeta>)> =
+            BTreeMap::new();
+        for r in rows? {
             let schema: String = r.get(0);
             let table: String = r.get(1);
-            let col_name: String = r.get(2);
-            let data_type: String = r.get(3);
+            let relkind: String = r.get(2);
             grouped
                 .entry((schema, table))
-                .or_default()
+                .or_insert_with(|| (pg_relkind_to_table_kind(&relkind), Vec::new()))
+                .1
                 .push(CachedColumnMeta {
-                    name: col_name,
-                    data_type,
-                    is_primary_key: false,
+                    name: r.get(3),
+                    data_type: r.get(4),
+                    is_primary_key: r.get(5),
                 });
         }
 
         let tables = grouped
             .into_iter()
-            .map(|((schema, name), columns)| CachedTableMeta {
+            .map(|((schema, name), (kind, columns))| CachedTableMeta {
                 schema: Some(schema),
                 name,
-                kind: TableKind::Table,
+                kind,
                 columns,
             })
             .collect();
 
-        let table_hashes = self
-            .schema_fingerprints(database)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let table_hashes = hashes.ok().flatten().unwrap_or_default();
 
         Ok(SchemaCache {
             database: database.map(ToString::to_string),
@@ -754,8 +1213,7 @@ impl DbSession for PostgresSession {
     ) -> DbResult<Option<HashMap<String, String>>> {
         // Modeled after DbGate's tableModifications.js incremental catalog hash (U-10)
         let rows = self
-            .client
-            .query(
+            .catalog(
                 "SELECT n.nspname, c.relname, \
                         md5(COALESCE((SELECT string_agg(a.attname || ':' || pg_catalog.format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text, ',' ORDER BY a.attnum) \
                                       FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '')) \
@@ -769,8 +1227,7 @@ impl DbSession for PostgresSession {
                    AND n.nspname NOT LIKE 'pg_toast%'",
                 &[],
             )
-            .await
-            .map_err(pg_error_to_db_error)?;
+            .await?;
         let mut map = HashMap::with_capacity(rows.len());
         for r in rows {
             let schema: String = r.get(0);
@@ -828,6 +1285,8 @@ impl DbSession for PostgresSession {
 
                     // U-01: Stream rows via `query_raw` and stop immediately at `max_rows + 1`
                     let max_rows = limits.max_rows.map(|m| m as usize);
+                    // Export paths ask for complete values; the grid gets previews.
+                    let grid = !limits.full_values;
                     let mut rows: Vec<Vec<DbValue>> =
                         Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));
                     let mut has_more = false;
@@ -855,7 +1314,7 @@ impl DbSession for PostgresSession {
                                 }
                             }
                             let decoded: Vec<DbValue> = (0..columns.len())
-                                .map(|idx| decode_pg_value(&pg_row, idx, true))
+                                .map(|idx| decode_pg_value(&pg_row, idx, grid))
                                 .collect();
                             rows.push(decoded);
                         }
@@ -1061,6 +1520,7 @@ impl DbSession for PostgresSession {
                 cancel.clone(),
                 FetchLimits {
                     max_rows: Some(fetch_limit),
+                    ..Default::default()
                 },
             ),
             self.cached_table_structure(request.schema.as_deref(), &request.table),
@@ -1131,7 +1591,7 @@ impl DbSession for PostgresSession {
         // Fast catalog estimate via pg_class.reltuples when no WHERE filter is active (U-07)
         if !exact && !has_filter {
             if let Some(est_sql) = build_estimated_count_sql(schema, table, SqlDialect::Postgres) {
-                if let Ok(Some(row)) = self.client.query_opt(&est_sql, &[]).await {
+                if let Ok(Some(row)) = self.client.query_typed_opt(&est_sql, &[]).await {
                     let est: i64 = row.get(0);
                     if est >= 0 {
                         return Ok(TableCountResult {
@@ -1145,40 +1605,64 @@ impl DbSession for PostgresSession {
             }
         }
 
-        // Exact count guarded by `SET LOCAL statement_timeout` so large scans cannot stall the session
-        let watcher = self.spawn_cancel_listener(cancel);
+        // Exact count bounded by `SET LOCAL statement_timeout`. Both statements
+        // travel in ONE simple-query message, which PostgreSQL (10+) runs as an
+        // implicit transaction block: the timeout is scoped to this message, and
+        // on error/timeout the block is rolled back by the server itself. The old
+        // BEGIN / SET LOCAL / SELECT / COMMIT round trips let other requests on
+        // the shared client interleave — running inside that transaction, under
+        // the 3 s timeout, or in an aborted transaction after a failure.
         let count_sql = build_count_sql(schema, table, where_clause, SqlDialect::Postgres);
         let timeout_clamped = timeout_ms.clamp(200, 30_000);
-        let begin_ok = self.client.batch_execute("BEGIN").await.is_ok();
-        if begin_ok {
-            let _ = self
-                .client
-                .batch_execute(&format!(
-                    "SET LOCAL statement_timeout = '{timeout_clamped}ms'"
-                ))
-                .await;
-        }
-        let res = self.client.query_one(&count_sql, &[]).await;
-        if begin_ok {
-            let _ = self.client.batch_execute("COMMIT").await;
-        }
+        let watcher = self.spawn_cancel_listener(cancel.clone());
+        let outcome: Result<Option<i64>, tokio_postgres::Error> = if count_sql.contains(';') {
+            // A user filter containing ';' must never reach the simple-query
+            // protocol, where it would run as additional statements. The
+            // extended protocol rejects multiple commands; bound it client-side.
+            match tokio::time::timeout(
+                Duration::from_millis(timeout_clamped),
+                self.client.query_typed_one(&count_sql, &[]),
+            )
+            .await
+            {
+                Ok(res) => res.map(|row| row.get(0)),
+                Err(_) => {
+                    watcher.abort();
+                    self.send_cancel().await;
+                    return Ok(TableCountResult {
+                        count: None,
+                        estimated: false,
+                        timed_out: true,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                    });
+                }
+            }
+        } else {
+            let batch = format!("SET LOCAL statement_timeout = '{timeout_clamped}ms'; {count_sql}");
+            self.client.simple_query(&batch).await.map(|messages| {
+                messages.iter().find_map(|m| match m {
+                    SimpleQueryMessage::Row(row) => row.get(0).and_then(|v| v.parse().ok()),
+                    _ => None,
+                })
+            })
+        };
         watcher.abort();
 
-        match res {
-            Ok(row) => {
-                let total: i64 = row.get(0);
-                Ok(TableCountResult {
-                    count: Some(total.max(0) as u64),
-                    estimated: false,
-                    timed_out: false,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                })
-            }
+        match outcome {
+            Ok(total) => Ok(TableCountResult {
+                count: total.map(|t| t.max(0) as u64),
+                estimated: false,
+                timed_out: false,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            }),
             Err(err) => {
                 if err
                     .as_db_error()
                     .is_some_and(|d| d.code().code() == "57014")
                 {
+                    if cancel.is_cancelled() {
+                        return Err(DbError::Cancelled);
+                    }
                     Ok(TableCountResult {
                         count: None,
                         estimated: false,
@@ -1212,7 +1696,7 @@ impl DbSession for PostgresSession {
         );
         let row = self
             .client
-            .query_opt(&sql, &[])
+            .query_typed_opt(&sql, &[])
             .await
             .map_err(pg_error_to_db_error)?;
         let val = row
@@ -1241,5 +1725,151 @@ impl DbSession for PostgresSession {
             plan,
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    /// Encodes a NUMERIC in PostgreSQL's binary wire format.
+    fn numeric(weight: i16, sign: u16, dscale: u16, digits: &[u16]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(digits.len() as i16).to_be_bytes());
+        out.extend_from_slice(&weight.to_be_bytes());
+        out.extend_from_slice(&sign.to_be_bytes());
+        out.extend_from_slice(&dscale.to_be_bytes());
+        for d in digits {
+            out.extend_from_slice(&d.to_be_bytes());
+        }
+        out
+    }
+
+    fn dec(weight: i16, sign: u16, dscale: u16, digits: &[u16]) -> String {
+        decode_pg_numeric(&numeric(weight, sign, dscale, digits)).expect("valid numeric")
+    }
+
+    #[test]
+    fn numeric_zero() {
+        assert_eq!(dec(0, 0, 0, &[]), "0");
+        assert_eq!(dec(0, 0, 2, &[]), "0.00");
+    }
+
+    #[test]
+    fn numeric_integers() {
+        assert_eq!(dec(0, 0, 0, &[42]), "42");
+        assert_eq!(dec(1, 0, 0, &[1]), "10000");
+        assert_eq!(dec(1, 0, 0, &[1, 5]), "10005");
+    }
+
+    #[test]
+    fn numeric_negative_and_fractional() {
+        assert_eq!(dec(0, 0x4000, 1, &[12, 5000]), "-12.5");
+        assert_eq!(dec(-1, 0x4000, 1, &[5000]), "-0.5");
+        assert_eq!(dec(0, 0, 4, &[3, 1415]), "3.1415");
+        assert_eq!(dec(-1, 0, 4, &[1]), "0.0001");
+        assert_eq!(dec(-2, 0, 8, &[1]), "0.00000001");
+        assert_eq!(dec(0, 0, 6, &[1, 2300]), "1.230000");
+    }
+
+    #[test]
+    fn numeric_special_values() {
+        assert_eq!(dec(0, 0xC000, 0, &[]), "NaN");
+        assert_eq!(dec(0, 0xD000, 0, &[]), "Infinity");
+        assert_eq!(dec(0, 0xF000, 0, &[]), "-Infinity");
+        assert!(decode_pg_numeric(&[0, 1]).is_none());
+        assert!(decode_pg_numeric(&numeric(0, 0, 0, &[10_000])).is_none());
+    }
+
+    #[test]
+    fn numeric_large() {
+        assert_eq!(
+            dec(4, 0, 0, &[1234, 5678, 9012, 3456, 7890]),
+            "12345678901234567890"
+        );
+        assert_eq!(
+            dec(2, 0x4000, 6, &[98, 7654, 3210, 1234, 5600]),
+            "-9876543210.123456"
+        );
+    }
+
+    #[test]
+    fn interval_postgres_style() {
+        let enc = |micros: i64, days: i32, months: i32| {
+            let mut v = micros.to_be_bytes().to_vec();
+            v.extend_from_slice(&days.to_be_bytes());
+            v.extend_from_slice(&months.to_be_bytes());
+            decode_pg_interval(&v).unwrap()
+        };
+        assert_eq!(enc(0, 0, 0), "00:00:00");
+        assert_eq!(
+            enc(4 * 3_600_000_000 + 5 * 60_000_000 + 6_500_000, 3, 14),
+            "1 year 2 mons 3 days 04:05:06.5"
+        );
+        assert_eq!(enc(0, 0, -14), "-1 years -2 mons");
+        assert_eq!(enc(7_200_000_000, -1, 0), "-1 days +02:00:00");
+    }
+
+    #[test]
+    fn inet_and_bits() {
+        assert_eq!(
+            decode_pg_inet(&[2, 32, 0, 4, 192, 168, 0, 1]).unwrap(),
+            "192.168.0.1"
+        );
+        assert_eq!(
+            decode_pg_inet(&[2, 24, 1, 4, 10, 0, 0, 0]).unwrap(),
+            "10.0.0.0/24"
+        );
+        assert_eq!(decode_pg_bits(&[0, 0, 0, 5, 0b1010_1000]).unwrap(), "10101");
+    }
+
+    #[test]
+    fn arrays_render_as_pg_literals() {
+        // int4[] {1,NULL,3}
+        let mut raw = Vec::new();
+        for v in [1i32, 1, 23, 3, 1] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        for item in [Some(1i32), None, Some(3)] {
+            match item {
+                Some(v) => {
+                    raw.extend_from_slice(&4i32.to_be_bytes());
+                    raw.extend_from_slice(&v.to_be_bytes());
+                }
+                None => raw.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+        }
+        assert_eq!(decode_pg_array(&PgType::INT4, &raw).unwrap(), "{1,NULL,3}");
+
+        // text[] {"a b",plain,"q\""}
+        let mut raw = Vec::new();
+        for v in [1i32, 0, 25, 3, 1] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        for s in ["a b", "plain", "q\""] {
+            raw.extend_from_slice(&(s.len() as i32).to_be_bytes());
+            raw.extend_from_slice(s.as_bytes());
+        }
+        assert_eq!(
+            decode_pg_array(&PgType::TEXT, &raw).unwrap(),
+            r#"{"a b",plain,"q\""}"#
+        );
+    }
+
+    #[test]
+    fn unknown_types_never_become_null() {
+        let jsonb = [1u8, b'{', b'}'];
+        assert_eq!(
+            decode_pg_raw(&PgType::JSONB, &jsonb, true),
+            DbValue::Json("{}".into())
+        );
+        assert_eq!(
+            decode_pg_raw(&PgType::NUMERIC, &numeric(0, 0, 2, &[7, 2500]), true),
+            DbValue::Decimal("7.25".into())
+        );
+        match decode_pg_raw(&PgType::TS_VECTOR, &[0, 0, 0, 1, 0], true) {
+            DbValue::Text(s) => assert!(s.starts_with("<tsvector 5 bytes")),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

@@ -46,6 +46,13 @@ import {
 import { useResultPages } from "./useResultPages";
 
 const ROW_NUM_COL_WIDTH = 48;
+// Module-level constants keep memoized cells/props referentially stable (U-08).
+const NULL_VALUE: DbValue = { type: "null" };
+const EMPTY_SORTS: ColumnSort[] = [];
+const EMPTY_PK_COLUMNS: string[] = [];
+const EMPTY_UPDATES: Record<string, { changes: Record<string, DbValue> }> = {};
+const EMPTY_DELETES: Record<string, unknown> = {};
+const EMPTY_INSERTS: RowInsert[] = [];
 const COPY_FORMAT_OPTIONS: { value: CopyFormat; label: string }[] = [
   { value: "tsv", label: "TSV (Spreadsheet)" },
   { value: "csv", label: "CSV" },
@@ -94,9 +101,10 @@ interface GridCellProps {
   editDraft: string;
   fkRefTable?: string | null;
   fkRefColumn?: string | null;
-  onDraftChange: (next: string) => void;
-  onCommitEdit: () => void;
-  onCancelEdit: () => void;
+  /** Edit handlers are only passed to the cell being edited. */
+  onDraftChange?: (next: string) => void;
+  onCommitEdit?: () => void;
+  onCancelEdit?: () => void;
   onForeignKeyJump?: (refTable: string, refColumn: string, value: DbValue) => void;
 }
 
@@ -150,16 +158,16 @@ const GridCell = React.memo(function GridCell({
         <input
           autoFocus
           value={editDraft}
-          onChange={(e) => onDraftChange(e.target.value)}
+          onChange={(e) => onDraftChange?.(e.target.value)}
           onBlur={onCommitEdit}
           onKeyDown={(e) => {
             e.stopPropagation();
             if (e.key === "Enter") {
               e.preventDefault();
-              onCommitEdit();
+              onCommitEdit?.();
             } else if (e.key === "Escape") {
               e.preventDefault();
-              onCancelEdit();
+              onCancelEdit?.();
             }
           }}
           className="h-full w-full bg-background px-1.5 tabular-nums text-xs text-foreground outline-2 outline-primary"
@@ -202,18 +210,19 @@ const GridCell = React.memo(function GridCell({
   );
 });
 
-export function DataGrid({
+/** Memoized so parent re-renders (e.g. typing in the SQL editor) don't re-render the grid. */
+export const DataGrid = React.memo(function DataGrid({
   tableName = "result",
   columns,
   rows,
   resultId,
   totalRowCount,
-  sorts = [],
+  sorts = EMPTY_SORTS,
   editable = false,
-  primaryKeyColumns = [],
-  updatesByPk = {},
-  deletesByPk = {},
-  insertedRows = [],
+  primaryKeyColumns = EMPTY_PK_COLUMNS,
+  updatesByPk = EMPTY_UPDATES,
+  deletesByPk = EMPTY_DELETES,
+  insertedRows = EMPTY_INSERTS,
   onToggleSort,
   onEditCell,
   onEditInsertedCell,
@@ -240,7 +249,12 @@ export function DataGrid({
   const totalDisplayRows = insertedRows.length + existingRowCount;
 
   // U-02: LRU windowed row cache over Rust ResultStore
-  const { getRow, ensureRowLoaded } = useResultPages(resultId, rows, existingRowCount);
+  const { getRow, ensureRangeLoaded } = useResultPages(
+    resultId,
+    rows,
+    existingRowCount,
+    columns.length,
+  );
 
   const [selection, setSelection] = useState<GridSelection>(EMPTY_SELECTION);
   const [editingCell, setEditingCell] = useState<{
@@ -249,6 +263,9 @@ export function DataGrid({
     draft: string;
     dirty: boolean;
   } | null>(null);
+  // Latest editing state for stable edit callbacks (keeps GridCell memo effective).
+  const editingCellRef = useRef(editingCell);
+  editingCellRef.current = editingCell;
   const [contextRowIdx, setContextRowIdx] = useState<number>(0);
 
   // U-08: Auto-measured column widths via canvas.measureText on first 20 rows, plus user overrides
@@ -278,6 +295,9 @@ export function DataGrid({
     [primaryKeyColumns, columns],
   );
 
+  // U-08: pkKey cache per row array so `serializePk` (JSON.stringify) runs once per row, not per render
+  const pkKeyCache = useMemo(() => new WeakMap<DbValue[], string>(), [pkIndices]);
+
   // Extract row cells + PK on demand for visible rows only (zero upfront O(N) model allocation!)
   const resolveRow = useCallback(
     (displayRowIdx: number) => {
@@ -288,7 +308,7 @@ export function DataGrid({
           displayIdx: displayRowIdx,
           existingIdx: -1,
           clientRowId: ins.clientRowId,
-          cells: columns.map((c) => ins.values[c.name] ?? ({ type: "null" } as DbValue)),
+          cells: columns.map((c) => ins.values[c.name] ?? NULL_VALUE),
           pk: undefined as Record<string, DbValue> | undefined,
           pkKey: undefined as string | undefined,
           loading: false,
@@ -313,9 +333,13 @@ export function DataGrid({
       if (pkIndices.length > 0) {
         pk = {};
         for (const item of pkIndices) {
-          pk[item.name] = cells[item.idx] ?? { type: "null" };
+          pk[item.name] = cells[item.idx] ?? NULL_VALUE;
         }
-        pkKey = serializePk(pk);
+        pkKey = pkKeyCache.get(cells);
+        if (pkKey === undefined) {
+          pkKey = serializePk(pk);
+          pkKeyCache.set(cells, pkKey);
+        }
       }
       return {
         kind: "existing" as const,
@@ -328,7 +352,7 @@ export function DataGrid({
         loading: false,
       };
     },
-    [insertedRows, columns, getRow, pkIndices],
+    [insertedRows, columns, getRow, pkIndices, pkKeyCache],
   );
 
   const rowVirtualizer = useVirtualizer({
@@ -363,9 +387,8 @@ export function DataGrid({
     if (!resultId || virtualRows.length === 0) return;
     const firstExisting = Math.max(0, virtualRows[0].index - insertedRows.length);
     const lastExisting = Math.max(0, virtualRows[virtualRows.length - 1].index - insertedRows.length);
-    ensureRowLoaded(firstExisting);
-    ensureRowLoaded(lastExisting);
-  }, [resultId, virtualRows, insertedRows.length, ensureRowLoaded]);
+    ensureRangeLoaded(firstExisting, lastExisting);
+  }, [resultId, virtualRows, insertedRows.length, existingRowCount, ensureRangeLoaded]);
 
   // Stop drag selection on window mouseup
   useEffect(() => {
@@ -376,15 +399,36 @@ export function DataGrid({
     return () => window.removeEventListener("mouseup", onUp);
   }, []);
 
+  // Column resize: coalesce mousemove into at most one width update per animation frame
+  const resizeRafRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (resizeRafRef.current !== null) cancelAnimationFrame(resizeRafRef.current);
+    },
+    [],
+  );
+
   const startResizeColumn = (colIdx: number, startX: number) => {
     const initialW = effectiveWidths[colIdx] ?? 150;
+    let pendingW: number | null = null;
+    const applyPending = () => {
+      resizeRafRef.current = null;
+      if (pendingW === null) return;
+      const w = pendingW;
+      pendingW = null;
+      setWidthOverrides((prev) => (prev[colIdx] === w ? prev : { ...prev, [colIdx]: w }));
+    };
     const onMove = (ev: MouseEvent) => {
-      const nextW = Math.max(64, Math.min(800, initialW + (ev.clientX - startX)));
-      setWidthOverrides((prev) => ({ ...prev, [colIdx]: nextW }));
+      pendingW = Math.max(64, Math.min(800, initialW + (ev.clientX - startX)));
+      if (resizeRafRef.current === null) {
+        resizeRafRef.current = requestAnimationFrame(applyPending);
+      }
     };
     const onUp = () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      if (resizeRafRef.current !== null) cancelAnimationFrame(resizeRafRef.current);
+      applyPending();
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
@@ -394,7 +438,7 @@ export function DataGrid({
     (displayRowIdx: number, colIdx: number): DbValue | undefined => {
       const model = resolveRow(displayRowIdx);
       if (!model.cells) return undefined;
-      const baseVal = model.cells[colIdx] ?? { type: "null" };
+      const baseVal = model.cells[colIdx] ?? NULL_VALUE;
       if (model.kind === "existing" && model.pkKey) {
         const colName = columns[colIdx]?.name;
         const patch = colName ? updatesByPk[model.pkKey]?.changes[colName] : undefined;
@@ -419,15 +463,31 @@ export function DataGrid({
     [resolveRow, columns, onEditInsertedCell, onEditCell],
   );
 
+  // Latest value helpers for the stable edit callbacks below
+  const editHelpersRef = useRef({ getDisplayCellValue, commitCellValue });
+  editHelpersRef.current = { getDisplayCellValue, commitCellValue };
+
   const commitInlineEdit = useCallback(() => {
-    if (!editingCell) return;
-    const { row, col, draft, dirty } = editingCell;
-    const currentVal = getDisplayCellValue(row, col);
+    const current = editingCellRef.current;
+    if (!current) return;
+    // Guard against a second commit (Enter followed by blur) before re-render
+    editingCellRef.current = null;
+    const { row, col, draft, dirty } = current;
+    const currentVal = editHelpersRef.current.getDisplayCellValue(row, col);
     setEditingCell(null);
     if (!dirty) return;
     const parsed = parseEditedCellValue(draft, currentVal, dirty);
-    commitCellValue(row, col, parsed);
-  }, [editingCell, getDisplayCellValue, commitCellValue]);
+    editHelpersRef.current.commitCellValue(row, col, parsed);
+  }, []);
+
+  const changeInlineDraft = useCallback((draft: string) => {
+    setEditingCell((prev) => (prev ? { ...prev, draft, dirty: true } : null));
+  }, []);
+
+  const cancelInlineEdit = useCallback(() => {
+    editingCellRef.current = null;
+    setEditingCell(null);
+  }, []);
 
   const beginEditCell = useCallback(
     (rowIdx: number, colIdx: number) => {
@@ -455,7 +515,7 @@ export function DataGrid({
     );
     for (const r of rowIndices) {
       for (const c of colIndices) {
-        commitCellValue(r, c, { type: "null" });
+        commitCellValue(r, c, NULL_VALUE);
       }
     }
   }, [editable, selection, totalDisplayRows, columns.length, commitCellValue]);
@@ -485,7 +545,7 @@ export function DataGrid({
             text = !val || val.type === "null" ? "NULL" : formatDbValue(val);
           } else {
             const selectedRows: DbValue[][] = rowIndices.map((ri) =>
-              columns.map((_, ci): DbValue => getDisplayCellValue(ri, ci) ?? { type: "null" }),
+              columns.map((_, ci): DbValue => getDisplayCellValue(ri, ci) ?? NULL_VALUE),
             );
             text = formatGridSelection(tableName, columns, selectedRows, colIndices, format);
           }
@@ -865,7 +925,7 @@ export function DataGrid({
                         virtualCols.map((vCol) => {
                           const colIdx = vCol.index;
                           const col = columns[colIdx];
-                          const baseVal = model.cells?.[colIdx] ?? { type: "null" };
+                          const baseVal = model.cells?.[colIdx] ?? NULL_VALUE;
                           const patch =
                             model.kind === "existing" && model.pkKey
                               ? updatesByPk[model.pkKey]?.changes[col.name]
@@ -893,13 +953,9 @@ export function DataGrid({
                               editDraft={isEditing ? editingCell.draft : ""}
                               fkRefTable={col.fkRefTable}
                               fkRefColumn={col.fkRefColumn}
-                              onDraftChange={(draft) =>
-                                setEditingCell((prev) =>
-                                  prev ? { ...prev, draft, dirty: true } : null,
-                                )
-                              }
-                              onCommitEdit={commitInlineEdit}
-                              onCancelEdit={() => setEditingCell(null)}
+                              onDraftChange={isEditing ? changeInlineDraft : undefined}
+                              onCommitEdit={isEditing ? commitInlineEdit : undefined}
+                              onCancelEdit={isEditing ? cancelInlineEdit : undefined}
                               onForeignKeyJump={onForeignKeyJump}
                             />
                           );
@@ -985,4 +1041,4 @@ export function DataGrid({
       </ContextMenu.Portal>
     </ContextMenu.Root>
   );
-}
+});

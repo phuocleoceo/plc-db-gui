@@ -8,27 +8,42 @@ use plc_db_core::{
     DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult, DbSession, DbValue, ExplainResult,
     FetchLimits, ForeignKeyDef, IndexDef, PrimaryKeyDef, QueryResult, SchemaCache, SchemaInfo,
     SslMode, TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary,
+    LARGE_CELL_PREVIEW_BYTES,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
 };
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tiberius::{
     AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem, QueryStream, Row,
 };
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 
 pub struct MssqlDriver;
 
+type TdsClient = Client<Compat<TcpStream>>;
+
 pub struct MssqlSession {
-    client: Mutex<Client<Compat<TcpStream>>>,
+    /// `None` after the connection was dropped on purpose (early stop / cancel /
+    /// count timeout); reopened lazily by [`MssqlSession::lock_client`].
+    client: Mutex<Option<TdsClient>>,
+    tds_config: Config,
     database: Option<String>,
     read_only: bool,
     structure_cache: StructureCache,
+    /// Database selected by the user (`USE x`), so a reconnect lands in the same place.
+    current_db: std::sync::Mutex<Option<String>>,
+    /// Last known `@@TRANCOUNT > 0` (probed after batches that may open / close one).
+    in_transaction: AtomicBool,
+    /// The batch history may have created connection-scoped state a reconnect would
+    /// silently lose (#temp tables, implicit transactions).
+    sticky_state: AtomicBool,
 }
 
 impl MssqlSession {
@@ -46,6 +61,87 @@ impl MssqlSession {
         self.structure_cache.put(schema_key, table, &structure);
         Ok(structure)
     }
+
+    /// Locks the session connection, reconnecting first if it was dropped.
+    async fn lock_client(&self) -> DbResult<MutexGuard<'_, Option<TdsClient>>> {
+        let mut guard = self.client.lock().await;
+        if guard.is_none() {
+            let mut cfg = self.tds_config.clone();
+            if let Some(db) = self.current_db.lock().ok().and_then(|g| g.clone()) {
+                cfg.database(db);
+            }
+            *guard = Some(open_client(cfg).await?);
+            self.in_transaction.store(false, Ordering::Relaxed);
+            self.sticky_state.store(false, Ordering::Relaxed);
+        }
+        Ok(guard)
+    }
+
+    /// Whether the connection may be thrown away instead of drained. tiberius 0.12
+    /// has no TDS Attention (cancel): after an early stop / dropped future the next
+    /// request first reads every remaining packet of the old result (GBs for a
+    /// `SELECT *` on a big table). Reconnecting is one handshake, but it would lose
+    /// an open transaction or #temp tables, so those sessions keep draining.
+    fn can_discard_connection(&self) -> bool {
+        !self.in_transaction.load(Ordering::Relaxed) && !self.sticky_state.load(Ordering::Relaxed)
+    }
+
+    /// Records connection-scoped state after a batch (see `sticky_state`).
+    async fn track_session_state(&self, client: &mut TdsClient, sql: &str, ok: bool) {
+        let upper = sql.to_ascii_uppercase();
+        if sql.contains('#') || upper.contains("IMPLICIT_TRANSACTIONS") {
+            self.sticky_state.store(true, Ordering::Relaxed);
+        }
+        let may_touch_tx =
+            upper.contains("TRAN") || upper.contains("COMMIT") || upper.contains("ROLLBACK");
+        if !(may_change_structure(sql) || may_touch_tx || upper.contains("USE ")) {
+            return;
+        }
+        if !ok {
+            // The batch failed part-way: assume a transaction may still be open
+            // until the next successful probe says otherwise.
+            if may_touch_tx {
+                self.in_transaction.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        let probe = async {
+            client
+                .simple_query("SELECT @@TRANCOUNT, DB_NAME()")
+                .await?
+                .into_first_result()
+                .await
+        };
+        match probe.await {
+            Ok(rows) => {
+                if let Some(row) = rows.first() {
+                    let trancount = row.get::<i32, _>(0).unwrap_or(0);
+                    self.in_transaction.store(trancount > 0, Ordering::Relaxed);
+                    if let (Some(db), Ok(mut cur)) = (row.get::<&str, _>(1), self.current_db.lock())
+                    {
+                        *cur = Some(db.to_string());
+                    }
+                }
+            }
+            Err(_) => self.in_transaction.store(may_touch_tx, Ordering::Relaxed),
+        }
+    }
+}
+
+async fn open_client(tds: Config) -> DbResult<TdsClient> {
+    let tcp = TcpStream::connect(tds.get_addr())
+        .await
+        .map_err(|e| DbError::ConnectionFailed(format!("MSSQL TCP connect failed: {e}")))?;
+    tcp.set_nodelay(true)?;
+    Client::connect(tds, tcp.compat_write())
+        .await
+        .map_err(|e| DbError::ConnectionFailed(format!("MSSQL TDS handshake failed: {e}")))
+}
+
+/// The live client behind a guard returned by [`MssqlSession::lock_client`].
+fn live(slot: &mut Option<TdsClient>) -> DbResult<&mut TdsClient> {
+    slot.as_mut()
+        .ok_or_else(|| DbError::ConnectionFailed("MSSQL connection is not open".into()))
 }
 
 /// Collects a multi-SELECT batch into exactly `count` result sets, keyed by each
@@ -97,20 +193,17 @@ impl DbDriver for MssqlDriver {
             tds.trust_cert();
         }
 
-        let tcp = TcpStream::connect(tds.get_addr())
-            .await
-            .map_err(|e| DbError::ConnectionFailed(format!("MSSQL TCP connect failed: {e}")))?;
-        tcp.set_nodelay(true)?;
-
-        let client = Client::connect(tds, tcp.compat_write())
-            .await
-            .map_err(|e| DbError::ConnectionFailed(format!("MSSQL TDS handshake failed: {e}")))?;
+        let client = open_client(tds.clone()).await?;
 
         Ok(Arc::new(MssqlSession {
-            client: Mutex::new(client),
+            client: Mutex::new(Some(client)),
+            tds_config: tds,
             database: config.database.clone(),
             read_only: config.read_only,
             structure_cache: StructureCache::default(),
+            current_db: std::sync::Mutex::new(config.database.clone()),
+            in_transaction: AtomicBool::new(false),
+            sticky_state: AtomicBool::new(false),
         }))
     }
 
@@ -140,42 +233,80 @@ fn map_tds_err(err: tiberius::error::Error) -> DbError {
     }
 }
 
-fn tds_col_to_db_value(col: &ColumnData<'_>) -> DbValue {
+/// Converts one owned TDS cell. `grid` turns large text / binary into a preview
+/// without copying (or base64-encoding) the whole payload first.
+fn tds_col_to_db_value(col: ColumnData<'static>, grid: bool) -> DbValue {
+    use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
+    use tiberius::FromSqlOwned;
+
+    fn text(s: Cow<'static, str>, grid: bool) -> DbValue {
+        if grid && s.len() > LARGE_CELL_PREVIEW_BYTES {
+            DbValue::text_for_grid(&s)
+        } else {
+            DbValue::Text(s.into_owned())
+        }
+    }
+
     match col {
-        ColumnData::U8(Some(v)) => DbValue::int64(i64::from(*v)),
-        ColumnData::I16(Some(v)) => DbValue::int64(i64::from(*v)),
-        ColumnData::I32(Some(v)) => DbValue::int64(i64::from(*v)),
-        ColumnData::I64(Some(v)) => DbValue::int64(*v),
-        ColumnData::F32(Some(v)) => DbValue::Float64(f64::from(*v)),
-        ColumnData::F64(Some(v)) => DbValue::Float64(*v),
-        ColumnData::Bit(Some(b)) => DbValue::Bool(*b),
-        ColumnData::String(Some(s)) => DbValue::Text(s.to_string()).into_grid_preview(),
+        ColumnData::U8(Some(v)) => DbValue::int64(i64::from(v)),
+        ColumnData::I16(Some(v)) => DbValue::int64(i64::from(v)),
+        ColumnData::I32(Some(v)) => DbValue::int64(i64::from(v)),
+        ColumnData::I64(Some(v)) => DbValue::int64(v),
+        ColumnData::F32(Some(v)) => DbValue::Float64(f64::from(v)),
+        ColumnData::F64(Some(v)) => DbValue::Float64(v),
+        ColumnData::Bit(Some(b)) => DbValue::Bool(b),
+        ColumnData::String(Some(s)) => text(s, grid),
         ColumnData::Guid(Some(g)) => DbValue::Uuid(g.to_string()),
-        ColumnData::Binary(Some(b)) => DbValue::bytes(b).into_grid_preview(),
+        ColumnData::Binary(Some(b)) if grid => DbValue::bytes_for_grid(&b),
+        ColumnData::Binary(Some(b)) => DbValue::bytes(&b),
         ColumnData::Numeric(Some(n)) => DbValue::Decimal(n.to_string()),
-        ColumnData::Xml(Some(x)) => DbValue::Text(x.to_string()).into_grid_preview(),
+        ColumnData::Xml(Some(x)) => text(Cow::Owned(x.into_owned().into_string()), grid),
+        // Date / time types (tiberius `chrono` + `tds73` features): these were all
+        // rendered as NULL before, which also made such rows uneditable.
+        c @ (ColumnData::DateTime(Some(_))
+        | ColumnData::SmallDateTime(Some(_))
+        | ColumnData::DateTime2(Some(_))) => NaiveDateTime::from_sql_owned(c)
+            .ok()
+            .flatten()
+            .map(|t| DbValue::Timestamp(t.format("%Y-%m-%d %H:%M:%S%.f").to_string()))
+            .unwrap_or(DbValue::Null),
+        c @ ColumnData::Date(Some(_)) => NaiveDate::from_sql_owned(c)
+            .ok()
+            .flatten()
+            .map(|d| DbValue::Date(d.format("%Y-%m-%d").to_string()))
+            .unwrap_or(DbValue::Null),
+        c @ ColumnData::Time(Some(_)) => NaiveTime::from_sql_owned(c)
+            .ok()
+            .flatten()
+            .map(|t| DbValue::Time(t.format("%H:%M:%S%.f").to_string()))
+            .unwrap_or(DbValue::Null),
+        c @ ColumnData::DateTimeOffset(Some(_)) => DateTime::<FixedOffset>::from_sql_owned(c)
+            .ok()
+            .flatten()
+            .map(|t| DbValue::Timestamp(t.format("%Y-%m-%d %H:%M:%S%.f %:z").to_string()))
+            .unwrap_or(DbValue::Null),
         _ => DbValue::Null,
     }
 }
 
-fn row_to_values(row: &Row) -> Vec<DbValue> {
-    (0..row.len())
-        .map(|i| {
-            row.try_get_data(i)
-                .map(tds_col_to_db_value)
-                .unwrap_or(DbValue::Null)
-        })
+/// Consumes a row (no per-cell `cells().nth(i)` scan, no second copy of strings).
+fn row_to_values(row: Row, grid: bool) -> Vec<DbValue> {
+    row.into_iter()
+        .map(|c| tds_col_to_db_value(c, grid))
         .collect()
 }
 
-trait RowDataExt {
-    fn try_get_data(&self, idx: usize) -> Option<&ColumnData<'_>>;
-}
-
-impl RowDataExt for Row {
-    fn try_get_data(&self, idx: usize) -> Option<&ColumnData<'_>> {
-        self.cells().nth(idx).map(|(_, data)| data)
-    }
+fn column_metas(cols: &[tiberius::Column]) -> Vec<ColumnMeta> {
+    cols.iter()
+        .map(|c| ColumnMeta {
+            name: c.name().to_string(),
+            data_type: format!("{:?}", c.column_type()),
+            nullable: true,
+            is_primary_key: false,
+            fk_ref_table: None,
+            fk_ref_column: None,
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -189,7 +320,8 @@ impl DbSession for MssqlSession {
     }
 
     async fn ping(&self) -> DbResult<()> {
-        let mut client = self.client.lock().await;
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
         client
             .simple_query("SELECT 1")
             .await
@@ -201,7 +333,8 @@ impl DbSession for MssqlSession {
     }
 
     async fn server_version(&self) -> DbResult<String> {
-        let mut client = self.client.lock().await;
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
         let rows = client
             .simple_query("SELECT @@VERSION")
             .await
@@ -221,7 +354,8 @@ impl DbSession for MssqlSession {
     }
 
     async fn list_databases(&self) -> DbResult<Vec<DatabaseInfo>> {
-        let mut client = self.client.lock().await;
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
         let rows = client
             .simple_query("SELECT name FROM sys.databases WHERE database_id > 4 ORDER BY name")
             .await
@@ -241,7 +375,8 @@ impl DbSession for MssqlSession {
     }
 
     async fn list_schemas(&self, _database: Option<&str>) -> DbResult<Vec<SchemaInfo>> {
-        let mut client = self.client.lock().await;
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
         let rows = client
             .simple_query(
                 "SELECT name FROM sys.schemas WHERE principal_id = 1 OR name = 'dbo' ORDER BY name",
@@ -267,7 +402,8 @@ impl DbSession for MssqlSession {
         schema: Option<&str>,
     ) -> DbResult<Vec<TableSummary>> {
         let target_schema = schema.unwrap_or("dbo");
-        let mut client = self.client.lock().await;
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
         let rows = client
             .query(
                 "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE \
@@ -307,7 +443,8 @@ impl DbSession for MssqlSession {
         table: &str,
     ) -> DbResult<TableStructure> {
         let target_schema = schema.unwrap_or("dbo");
-        let mut client = self.client.lock().await;
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
 
         // One batch = one round-trip for columns, PK, FKs and indexes
         // (the session has a single connection, so 4 sequential queries
@@ -425,7 +562,8 @@ impl DbSession for MssqlSession {
         // One batch (tables + every column with its PK flag) for all schemas,
         // instead of 4 queries per table over the single connection.
         let mut sets = {
-            let mut client = self.client.lock().await;
+            let mut guard = self.lock_client().await?;
+            let client = live(&mut guard)?;
             let stream = client
                 .simple_query(
                     "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES \
@@ -510,8 +648,13 @@ impl DbSession for MssqlSession {
         if may_change_structure(sql) {
             self.structure_cache.clear();
         }
-        let mut client = self.client.lock().await;
+        let mut guard = self.lock_client().await?;
+        let discardable = self.can_discard_connection();
+        let client = live(&mut guard)?;
         let max_rows = limits.max_rows.map(|m| m as usize);
+        let grid = !limits.full_values;
+        // Set when rows were left unread on the wire (early stop at `max_rows`).
+        let mut left_pending = false;
 
         let fut = async {
             // U-01: Stream QueryItems from tiberius and stop at max_rows + 1
@@ -538,43 +681,28 @@ impl DbSession for MssqlSession {
                             });
                             current_has_more = false;
                         }
-                        current_cols = Some(
-                            meta.columns()
-                                .iter()
-                                .map(|c| ColumnMeta {
-                                    name: c.name().to_string(),
-                                    data_type: format!("{:?}", c.column_type()),
-                                    nullable: true,
-                                    is_primary_key: false,
-                                    fk_ref_table: None,
-                                    fk_ref_column: None,
-                                })
-                                .collect(),
-                        );
+                        current_cols = Some(column_metas(meta.columns()));
                     }
                     QueryItem::Row(row) => {
                         if current_cols.is_none() {
-                            current_cols = Some(
-                                row.columns()
-                                    .iter()
-                                    .map(|c| ColumnMeta {
-                                        name: c.name().to_string(),
-                                        data_type: format!("{:?}", c.column_type()),
-                                        nullable: true,
-                                        is_primary_key: false,
-                                        fk_ref_table: None,
-                                        fk_ref_column: None,
-                                    })
-                                    .collect(),
-                            );
+                            current_cols = Some(column_metas(row.columns()));
                         }
                         if let Some(limit) = max_rows {
                             if current_rows.len() >= limit {
                                 current_has_more = true;
+                                if discardable {
+                                    // The connection is dropped below instead of
+                                    // draining the remaining rows.
+                                    left_pending = true;
+                                    break;
+                                }
+                                // Open transaction / #temp state: keep the
+                                // connection, so the rest must be read off the wire.
+                                while stream.try_next().await.map_err(map_tds_err)?.is_some() {}
                                 break;
                             }
                         }
-                        current_rows.push(row_to_values(&row));
+                        current_rows.push(row_to_values(row, grid));
                     }
                 }
             }
@@ -609,9 +737,28 @@ impl DbSession for MssqlSession {
             Ok::<Vec<QueryResult>, DbError>(out)
         };
 
-        tokio::select! {
-            _ = cancel.cancelled() => Err(DbError::Cancelled),
-            res = fut => res,
+        let res = tokio::select! {
+            _ = cancel.cancelled() => None,
+            res = fut => Some(res),
+        };
+        match res {
+            None => {
+                // Dropping the TCP connection is the only way to stop the server
+                // side with tiberius; otherwise the next request would wait for the
+                // cancelled query to finish and drain its whole result.
+                if discardable {
+                    *guard = None;
+                }
+                Err(DbError::Cancelled)
+            }
+            Some(res) => {
+                if left_pending {
+                    *guard = None;
+                } else if let Some(client) = guard.as_mut() {
+                    self.track_session_state(client, sql, res.is_ok()).await;
+                }
+                res
+            }
         }
     }
 
@@ -624,7 +771,8 @@ impl DbSession for MssqlSession {
             return Err(DbError::ReadOnly);
         }
         self.structure_cache.clear();
-        let mut client = self.client.lock().await;
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
         client
             .simple_query("BEGIN TRANSACTION")
             .await
@@ -687,7 +835,8 @@ impl DbSession for MssqlSession {
         if use_transaction {
             self.execute_transaction(&statements, cancel).await
         } else {
-            let mut client = self.client.lock().await;
+            let mut guard = self.lock_client().await?;
+            let client = live(&mut guard)?;
             let mut total = 0u64;
             for stmt in &statements {
                 let res = client.execute(stmt, &[]).await.map_err(map_tds_err)?;
@@ -715,14 +864,15 @@ impl DbSession for MssqlSession {
             request.keyset_cursor.as_ref(),
             SqlDialect::Mssql,
         );
-        // `max_rows` = LIMIT + 1: stopping early would leave unread rows that
-        // tiberius must drain before the next request on this single connection.
+        // `max_rows` = LIMIT + 1: the page SQL already has FETCH NEXT, so the
+        // stream ends right after the sentinel row and nothing is left to drain.
         let mut results = self
             .execute_statement(
                 &sql,
                 cancel.clone(),
                 FetchLimits {
                     max_rows: Some(fetch_limit),
+                    ..Default::default()
                 },
             )
             .await?;
@@ -772,9 +922,20 @@ impl DbSession for MssqlSession {
         let start = Instant::now();
         let has_filter = where_clause.is_some_and(|w| !w.trim().is_empty());
 
-        if !exact && !has_filter {
+        if !exact {
+            if has_filter {
+                // Catalog estimates know nothing about a WHERE clause, and an exact
+                // COUNT(*) on the user connection is what "estimated" must avoid.
+                return Ok(TableCountResult {
+                    count: None,
+                    estimated: true,
+                    timed_out: false,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                });
+            }
             if let Some(est_sql) = build_estimated_count_sql(schema, table, SqlDialect::Mssql) {
-                let mut client = self.client.lock().await;
+                let mut guard = self.lock_client().await?;
+                let client = live(&mut guard)?;
                 if let Ok(stream) = client.simple_query(&est_sql).await {
                     if let Ok(rows) = stream.into_first_result().await {
                         if let Some(cnt) = rows.first().and_then(|r| r.get::<i64, _>(0)) {
@@ -794,7 +955,9 @@ impl DbSession for MssqlSession {
 
         let count_sql = build_count_sql(schema, table, where_clause, SqlDialect::Mssql);
         let timeout_clamped = timeout_ms.clamp(200, 30_000);
-        let mut client = self.client.lock().await;
+        let mut guard = self.lock_client().await?;
+        let discardable = self.can_discard_connection();
+        let client = live(&mut guard)?;
         let query_fut = async {
             let stream = client
                 .simple_query(&format!("SET LOCK_TIMEOUT {timeout_clamped}; {count_sql}"))
@@ -820,34 +983,77 @@ impl DbSession for MssqlSession {
                 elapsed_ms: start.elapsed().as_millis() as u64,
             }),
             Ok(Err(e)) => Err(e),
-            Err(_) => Ok(TableCountResult {
-                count: None,
-                estimated: false,
-                timed_out: true,
-                elapsed_ms: start.elapsed().as_millis() as u64,
-            }),
+            Err(_) => {
+                // The COUNT keeps running server-side; drop the connection so the
+                // next request does not wait for it (reopened lazily).
+                if discardable {
+                    *guard = None;
+                }
+                Ok(TableCountResult {
+                    count: None,
+                    estimated: false,
+                    timed_out: true,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                })
+            }
         }
     }
 
     async fn explain(&self, sql: &str, cancel: CancellationToken) -> DbResult<ExplainResult> {
         let start = Instant::now();
-        let batch = format!("SET SHOWPLAN_TEXT ON;\nGO\n{sql}");
-        let res = self
-            .execute_statement(&batch, cancel, FetchLimits::default())
-            .await;
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
+        // SET SHOWPLAN_TEXT must be the only statement of its batch (`GO` is a
+        // client-side separator, not T-SQL), so ON / query / OFF are 3 batches.
+        let fut = async {
+            client
+                .simple_query("SET SHOWPLAN_TEXT ON")
+                .await?
+                .into_results()
+                .await?;
+            let plan = match client.simple_query(sql).await {
+                Ok(stream) => stream.into_results().await,
+                Err(e) => Err(e),
+            };
+            let off = match client.simple_query("SET SHOWPLAN_TEXT OFF").await {
+                Ok(stream) => stream.into_results().await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            Ok::<_, tiberius::error::Error>((plan, off))
+        };
+        let res = tokio::select! {
+            _ = cancel.cancelled() => None,
+            res = fut => Some(res),
+        };
         let plan = match res {
-            Ok(sets) => sets
-                .into_iter()
-                .flat_map(|s| s.rows)
-                .map(|r| {
-                    r.iter()
-                        .map(DbValue::to_display_string)
+            None => {
+                // SHOWPLAN may still be ON: never reuse this connection.
+                *guard = None;
+                return Err(DbError::Cancelled);
+            }
+            // `SET SHOWPLAN_TEXT ON` itself failed: nothing to undo.
+            Some(Err(e)) => format!("SHOWPLAN error: {e}"),
+            Some(Ok((plan, off))) => {
+                if off.is_err() {
+                    // Leaving SHOWPLAN on would turn every later query into a plan.
+                    *guard = None;
+                }
+                match plan {
+                    Ok(sets) => sets
+                        .into_iter()
+                        .flatten()
+                        .map(|r| {
+                            row_to_values(r, false)
+                                .iter()
+                                .map(DbValue::to_display_string)
+                                .collect::<Vec<_>>()
+                                .join(" | ")
+                        })
                         .collect::<Vec<_>>()
-                        .join(" | ")
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-            Err(e) => format!("SHOWPLAN error: {e}"),
+                        .join("\n"),
+                    Err(e) => format!("SHOWPLAN error: {e}"),
+                }
+            }
         };
         Ok(ExplainResult {
             format: "text".into(),

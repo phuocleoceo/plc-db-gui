@@ -101,6 +101,9 @@ fn bson_to_db_value(val: &Bson) -> DbValue {
     }
 }
 
+/// Parses MongoDB Extended JSON v2 (relaxed or canonical) into a document, so
+/// `{"$oid": …}`, `{"$date": …}`, `{"$numberLong": …}` round-trip back to their
+/// BSON types and small integers stay Int32 instead of widening to Int64.
 fn parse_json_doc(raw: Option<&str>) -> DbResult<Document> {
     let trimmed = raw.unwrap_or("{}").trim();
     if trimmed.is_empty() {
@@ -108,8 +111,94 @@ fn parse_json_doc(raw: Option<&str>) -> DbResult<Document> {
     }
     let val: serde_json::Value = serde_json::from_str(trimmed)
         .map_err(|e| DbError::InvalidFilter(format!("Invalid MongoDB JSON document: {e}")))?;
-    bson::to_document(&val)
-        .map_err(|e| DbError::InvalidFilter(format!("Failed to convert JSON to BSON: {e}")))
+    match Bson::try_from(val) {
+        Ok(Bson::Document(doc)) => Ok(doc),
+        Ok(_) => Err(DbError::InvalidFilter(
+            "Expected a JSON object (document), got another JSON value".into(),
+        )),
+        Err(e) => Err(DbError::InvalidFilter(format!(
+            "Failed to convert Extended JSON to BSON: {e}"
+        ))),
+    }
+}
+
+/// Preview limits for document lists (see `MongoQueryRequest::preview`).
+const PREVIEW_STRING_CHARS: usize = 1_000;
+const PREVIEW_ARRAY_ITEMS: usize = 200;
+const PREVIEW_BINARY_BYTES: usize = 256;
+
+/// Like [`to_display_json`], with long strings, binaries and arrays shortened
+/// so a page of documents stays small over IPC whatever the documents hold.
+fn to_preview_json(val: Bson) -> serde_json::Value {
+    match val {
+        Bson::String(s) if s.chars().count() > PREVIEW_STRING_CHARS => {
+            let total = s.chars().count();
+            let head: String = s.chars().take(PREVIEW_STRING_CHARS).collect();
+            serde_json::Value::String(format!("{head}… [{total} chars, truncated]"))
+        }
+        Bson::Binary(bin) if bin.bytes.len() > PREVIEW_BINARY_BYTES => {
+            let total = bin.bytes.len();
+            let subtype: u8 = bin.subtype.into();
+            serde_json::json!({
+                "$binary": {
+                    "base64": format!("[{total} bytes, truncated]"),
+                    "subType": format!("{subtype:02x}"),
+                }
+            })
+        }
+        Bson::Document(doc) => serde_json::Value::Object(
+            doc.into_iter()
+                .map(|(k, v)| (k, to_preview_json(v)))
+                .collect(),
+        ),
+        Bson::Array(items) => {
+            let total = items.len();
+            let mut out: Vec<serde_json::Value> = items
+                .into_iter()
+                .take(PREVIEW_ARRAY_ITEMS)
+                .map(to_preview_json)
+                .collect();
+            if total > PREVIEW_ARRAY_ITEMS {
+                out.push(serde_json::Value::String(format!(
+                    "… {} more items, truncated",
+                    total - PREVIEW_ARRAY_ITEMS
+                )));
+            }
+            serde_json::Value::Array(out)
+        }
+        other => to_display_json(other),
+    }
+}
+
+/// Largest integer a JavaScript `number` holds exactly (2^53 - 1).
+const JS_MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+
+/// Relaxed Extended JSON, except Int64 values outside the JS safe-integer range
+/// stay canonical (`{"$numberLong": "…"}`): the UI parses documents with
+/// `JSON.parse`, which would silently round them and corrupt the value on save.
+fn to_display_json(val: Bson) -> serde_json::Value {
+    match val {
+        Bson::Int64(i) if !(-JS_MAX_SAFE_INT..=JS_MAX_SAFE_INT).contains(&i) => {
+            serde_json::json!({ "$numberLong": i.to_string() })
+        }
+        Bson::Document(doc) => serde_json::Value::Object(
+            doc.into_iter()
+                .map(|(k, v)| (k, to_display_json(v)))
+                .collect(),
+        ),
+        Bson::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(to_display_json).collect())
+        }
+        other => other.into_relaxed_extjson(),
+    }
+}
+
+/// `Unauthorized` (13) — the server refused the command for this user.
+fn is_unauthorized(err: &mongodb::error::Error) -> bool {
+    matches!(
+        *err.kind,
+        mongodb::error::ErrorKind::Command(ref c) if c.code == 13
+    )
 }
 
 #[async_trait]
@@ -143,24 +232,52 @@ impl DbSession for MongoSession {
     }
 
     async fn list_databases(&self) -> DbResult<Vec<DatabaseInfo>> {
-        let specs = self
+        // `authorizedDatabases` lets a user without the cluster-wide
+        // `listDatabases` privilege still see the databases they can read.
+        let specs = match self
             .client
             .list_databases()
+            .authorized_databases(true)
             .await
-            .map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })?;
-        Ok(specs
+        {
+            Ok(specs) => specs,
+            // Some managed/restricted deployments refuse `listDatabases`
+            // outright: fall back to the database named in the connection.
+            Err(e) if is_unauthorized(&e) => {
+                return Ok(vec![DatabaseInfo {
+                    name: self.default_db.clone(),
+                    size_bytes: None,
+                    is_default: true,
+                }]);
+            }
+            Err(e) => {
+                return Err(DbError::QueryFailed {
+                    message: e.to_string(),
+                    line: None,
+                    col: None,
+                    detail: None,
+                })
+            }
+        };
+        let mut out: Vec<DatabaseInfo> = specs
             .into_iter()
             .map(|db| DatabaseInfo {
                 is_default: db.name == self.default_db,
                 name: db.name,
                 size_bytes: Some(db.size_on_disk),
             })
-            .collect())
+            .collect();
+        // A database the user can use but that holds no data yet (or that the
+        // server does not report to this user) still belongs in the list.
+        if !out.iter().any(|d| d.is_default) && self.default_db != "admin" {
+            out.push(DatabaseInfo {
+                name: self.default_db.clone(),
+                size_bytes: None,
+                is_default: true,
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
     }
 
     async fn list_schemas(&self, _database: Option<&str>) -> DbResult<Vec<SchemaInfo>> {
@@ -443,10 +560,26 @@ impl DbSession for MongoSession {
                 col: None,
                 detail: None,
             })? {
-                let json =
-                    serde_json::to_string_pretty(&Bson::Document(doc).into_relaxed_extjson())
-                        .unwrap_or_default();
-                documents.push(json);
+                // Compact: the UI parses and lays documents out itself, and
+                // pretty-printing roughly doubles the IPC payload.
+                let json = if req.preview {
+                    // `_id` is never shortened: the UI addresses documents by it.
+                    serde_json::Value::Object(
+                        doc.into_iter()
+                            .map(|(k, v)| {
+                                let v = if k == "_id" {
+                                    to_display_json(v)
+                                } else {
+                                    to_preview_json(v)
+                                };
+                                (k, v)
+                            })
+                            .collect(),
+                    )
+                } else {
+                    to_display_json(Bson::Document(doc))
+                };
+                documents.push(json.to_string());
             }
             Ok::<_, DbError>(documents)
         };
@@ -454,7 +587,9 @@ impl DbSession for MongoSession {
         // scans the whole collection. Filtered counts are capped so a slow count
         // never holds the page hostage. Both run alongside the find.
         let count_fut = async {
-            if filter.is_empty() {
+            if !req.with_count {
+                None
+            } else if filter.is_empty() {
                 coll.estimated_document_count().await.ok()
             } else {
                 coll.count_documents(filter.clone())
@@ -495,7 +630,7 @@ impl DbSession for MongoSession {
                 col: None,
                 detail: None,
             })?;
-        Ok(res.inserted_id.to_string())
+        Ok(to_display_json(res.inserted_id).to_string())
     }
 
     async fn mongo_replace_document(
@@ -551,5 +686,99 @@ impl DbSession for MongoSession {
                 detail: None,
             })?;
         Ok(res.deleted_count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_json_doc_reads_extended_json_types() {
+        let doc = parse_json_doc(Some(
+            r#"{"_id":{"$oid":"64b7f0c2a1b2c3d4e5f60718"},"n":5,"big":{"$numberLong":"9007199254740993"},"at":{"$date":"2024-01-02T03:04:05Z"}}"#,
+        ))
+        .unwrap();
+        assert!(matches!(doc.get("_id"), Some(Bson::ObjectId(_))));
+        assert_eq!(doc.get("n"), Some(&Bson::Int32(5)));
+        assert_eq!(doc.get("big"), Some(&Bson::Int64(9_007_199_254_740_993)));
+        assert!(matches!(doc.get("at"), Some(Bson::DateTime(_))));
+    }
+
+    #[test]
+    fn parse_json_doc_keeps_query_operators() {
+        let doc = parse_json_doc(Some(r#"{"age":{"$gt":18},"name":{"$regex":"^a"}}"#)).unwrap();
+        assert_eq!(
+            doc.get_document("age").unwrap().get("$gt"),
+            Some(&Bson::Int32(18))
+        );
+        assert_eq!(
+            doc.get_document("name").unwrap().get_str("$regex").unwrap(),
+            "^a"
+        );
+    }
+
+    #[test]
+    fn parse_json_doc_rejects_non_objects() {
+        assert!(parse_json_doc(Some("[1,2]")).is_err());
+        assert!(parse_json_doc(Some("{bad")).is_err());
+        assert!(parse_json_doc(Some("  ")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn display_json_keeps_unsafe_int64_canonical_and_round_trips() {
+        let original = doc! {
+            "small": 42_i64,
+            "big": 9_007_199_254_740_993_i64,
+            "nested": { "arr": [ -9_007_199_254_740_993_i64, 1_i32 ] },
+        };
+        let json = to_display_json(Bson::Document(original.clone()));
+        assert_eq!(json["small"], serde_json::json!(42));
+        assert_eq!(
+            json["big"],
+            serde_json::json!({ "$numberLong": "9007199254740993" })
+        );
+        assert_eq!(
+            json["nested"]["arr"][0],
+            serde_json::json!({ "$numberLong": "-9007199254740993" })
+        );
+
+        let back = parse_json_doc(Some(&json.to_string())).unwrap();
+        assert_eq!(back.get("big"), original.get("big"));
+        assert_eq!(back.get_document("nested"), original.get_document("nested"));
+    }
+
+    #[test]
+    fn preview_json_shortens_large_values_only() {
+        let long = "x".repeat(PREVIEW_STRING_CHARS + 5);
+        let items: Vec<Bson> = (0..PREVIEW_ARRAY_ITEMS as i32 + 3)
+            .map(Bson::Int32)
+            .collect();
+        let json = to_preview_json(Bson::Document(doc! {
+            "short": "ok",
+            "long": long,
+            "arr": items,
+            "bin": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: vec![0; 1024] },
+            "big": 9_007_199_254_740_993_i64,
+        }));
+        assert_eq!(json["short"], "ok");
+        assert!(json["long"]
+            .as_str()
+            .unwrap()
+            .ends_with("[1005 chars, truncated]"));
+        let arr = json["arr"].as_array().unwrap();
+        assert_eq!(arr.len(), PREVIEW_ARRAY_ITEMS + 1);
+        assert_eq!(arr.last().unwrap(), "… 3 more items, truncated");
+        assert_eq!(json["bin"]["$binary"]["base64"], "[1024 bytes, truncated]");
+        assert_eq!(
+            json["big"],
+            serde_json::json!({ "$numberLong": "9007199254740993" })
+        );
+    }
+
+    #[test]
+    fn display_json_preserves_field_order() {
+        let json = to_display_json(Bson::Document(doc! { "z": 1, "a": 2, "m": 3 }));
+        assert_eq!(json.to_string(), r#"{"z":1,"a":2,"m":3}"#);
     }
 }

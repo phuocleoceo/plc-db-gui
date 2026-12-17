@@ -4758,8 +4758,6 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "oracle-rs"
 version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c9ca364b441f92b717658c62e85207158b30285deb01811ccd923017f61612e"
 dependencies = [
  "aes",
  "async-trait",
@@ -5165,7 +5163,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plc-db-core"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5184,7 +5182,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-drivers"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5216,9 +5214,10 @@ dependencies = [
 
 [[package]]
 name = "plc-db-gui"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "chrono",
+ "futures",
  "plc-db-core",
  "plc-db-drivers",
  "plc-db-io",
@@ -5245,7 +5244,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-io"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "calamine",
  "csv",
@@ -5261,7 +5260,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-sql"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -5274,7 +5273,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-ssh"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "async-trait",
  "plc-db-core",
@@ -5287,7 +5286,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-storage"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -5307,7 +5306,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-tests"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "chrono",
  "plc-db-core",
@@ -6085,6 +6084,7 @@ version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "442eafa04d985ae671e027481e07a5b70fdb1b2cb5e46d9e074b67ca98e01a0a"
 dependencies = [
+ "tempfile",
  "zip 2.6.1",
 ]
 

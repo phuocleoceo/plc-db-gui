@@ -1,9 +1,9 @@
 use crate::state::AppState;
 use chrono::Utc;
 use plc_db_core::{
-    CellInspectorPayload, CellRange, ColumnFilter, CopyFormat, DangerCheckResult, DbError, DbValue,
-    EnvironmentTag, ErrorPayload, ExecuteScriptRequest, ExplainResult, FetchLimits,
-    MongoDocumentsPage, MongoQueryRequest, QueryExecutionEvent, QueryExecutionMode,
+    CellInspectorPayload, CellRange, ColumnFilter, CopyFormat, CountMode, DangerCheckResult,
+    DbError, DbValue, EnvironmentTag, ErrorPayload, ExecuteScriptRequest, ExplainResult,
+    FetchLimits, MongoDocumentsPage, MongoQueryRequest, QueryExecutionEvent, QueryExecutionMode,
     QueryHistoryEntry, QueryResult, RedisValuePayload, ResultRowsPage, TableCountResult,
     TableDataRequest,
 };
@@ -114,6 +114,7 @@ pub async fn execute_script(
     let mut was_cancelled = false;
     let fetch_limits = FetchLimits {
         max_rows: request.max_rows_per_result,
+        ..Default::default()
     };
 
     for (idx, span) in spans.iter().enumerate() {
@@ -311,16 +312,20 @@ pub async fn fetch_more_result_rows(
         .await
         .map_err(ErrorPayload::from)?;
     let new_limit = (current_loaded as u32).saturating_add(additional_rows.clamp(100, 100_000));
-    let mut sets = session
+    // Cancellable through `cancel_execution(result_id)`.
+    let cancel = state.register_execution(&result_id).await;
+    let fetched = session
         .execute_statement(
             &sql,
-            tokio_util::sync::CancellationToken::new(),
+            cancel,
             FetchLimits {
                 max_rows: Some(new_limit),
+                ..Default::default()
             },
         )
-        .await
-        .map_err(ErrorPayload::from)?;
+        .await;
+    state.unregister_execution(&result_id).await;
+    let mut sets = fetched.map_err(ErrorPayload::from)?;
 
     let rs = sets.pop().ok_or_else(|| ErrorPayload {
         code: "QUERY_FAILED".into(),
@@ -330,20 +335,22 @@ pub async fn fetch_more_result_rows(
         detail: None,
     })?;
 
-    let mut guard = handle.lock().await;
-    guard
-        .replace_rows(rs.rows, rs.has_more)
-        .map_err(ErrorPayload::from)?;
-    let rows = guard
-        .get_slice(current_loaded, INITIAL_INLINE_WINDOW)
-        .map_err(ErrorPayload::from)?;
-    Ok(ResultRowsPage {
-        result_id: guard.result_id.clone(),
-        offset: current_loaded as u32,
-        rows,
-        total_loaded: guard.total_loaded() as u32,
-        has_more: guard.has_more,
+    // Re-buffering spills rows to a temp file: do it on a blocking thread.
+    tokio::task::spawn_blocking(move || {
+        let mut guard = handle.blocking_lock();
+        guard.replace_rows(rs.rows, rs.has_more)?;
+        let rows = guard.get_slice(current_loaded, INITIAL_INLINE_WINDOW)?;
+        Ok::<_, DbError>(ResultRowsPage {
+            result_id: guard.result_id.clone(),
+            offset: current_loaded as u32,
+            rows,
+            total_loaded: guard.total_loaded() as u32,
+            has_more: guard.has_more,
+        })
     })
+    .await
+    .map_err(|e| ErrorPayload::from(DbError::Internal(e.to_string())))?
+    .map_err(ErrorPayload::from)
 }
 
 #[tauri::command]
@@ -377,7 +384,7 @@ pub async fn query_table_page(
     state: State<'_, AppState>,
     session_id: String,
     execution_id: String,
-    request: TableDataRequest,
+    mut request: TableDataRequest,
 ) -> Result<QueryResult, ErrorPayload> {
     let session = state
         .get_session(&session_id)
@@ -385,6 +392,13 @@ pub async fn query_table_page(
         .map_err(ErrorPayload::from)?;
     let dialect = SqlDialect::from(session.engine());
     let where_clause = build_where_clause(&request.filters, dialect).map_err(ErrorPayload::from)?;
+    // Catalog estimates cannot honour a WHERE clause, so drivers used to fall
+    // back to an exact COUNT(*) (up to its timeout) before returning the page.
+    // The page comes back without a total; the UI then asks `count_table_rows`
+    // in the background on the metadata session.
+    if where_clause.is_some() && matches!(request.count_mode, CountMode::Estimated) {
+        request.count_mode = CountMode::None;
+    }
     let order_by = build_order_by_clause(&request.sorts, dialect);
 
     let cancel = state.register_execution(&execution_id).await;

@@ -4,6 +4,7 @@ use specta::Type;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tempfile::NamedTempFile;
@@ -13,6 +14,10 @@ use uuid::Uuid;
 /// Maximum rows kept directly in RAM per result buffer before spilling to an indexed
 /// temporary JSONL file (U-02).
 pub const DEFAULT_IN_MEMORY_ROW_CAP: usize = 25_000;
+
+/// Safety net for buffers the UI never released (crashed tab, lost event):
+/// beyond this many live results the least recently used one is dropped.
+pub const MAX_LIVE_BUFFERS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -189,10 +194,22 @@ impl ResultBuffer {
     }
 }
 
+/// A buffer plus the bookkeeping that must be readable without locking it.
+struct StoredBuffer {
+    /// Kept outside the buffer mutex so `release_session` never has to lock
+    /// (it used to `try_lock` and silently skip — leaking — busy buffers).
+    session_id: String,
+    /// Monotonic access stamp for LRU eviction.
+    last_access: AtomicU64,
+    handle: Arc<Mutex<ResultBuffer>>,
+}
+
 /// Thread-safe Rust-side Result Store with per-buffer locking (no global read lock, U-02).
 pub struct ResultStore {
-    buffers: RwLock<HashMap<String, Arc<Mutex<ResultBuffer>>>>,
+    buffers: RwLock<HashMap<String, StoredBuffer>>,
     in_memory_cap: usize,
+    max_buffers: usize,
+    clock: AtomicU64,
 }
 
 impl Default for ResultStore {
@@ -201,12 +218,29 @@ impl Default for ResultStore {
     }
 }
 
+/// Runs spill-file IO (and big formatting work) off the async runtime.
+async fn blocking<T, F>(f: F) -> DbResult<T>
+where
+    F: FnOnce() -> DbResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| DbError::Internal(format!("Result store task failed: {e}")))?
+}
+
 impl ResultStore {
     pub fn new(in_memory_cap: usize) -> Self {
         Self {
             buffers: RwLock::new(HashMap::new()),
             in_memory_cap: in_memory_cap.max(1),
+            max_buffers: MAX_LIVE_BUFFERS,
+            clock: AtomicU64::new(0),
         }
+    }
+
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     pub async fn create_buffer(
@@ -221,7 +255,7 @@ impl ResultStore {
         let result_id = Uuid::new_v4().to_string();
         let mut buf = ResultBuffer {
             result_id: result_id.clone(),
-            session_id,
+            session_id: session_id.clone(),
             source_sql,
             columns,
             in_memory_rows: Vec::with_capacity(rows.len().min(self.in_memory_cap)),
@@ -231,20 +265,45 @@ impl ResultStore {
             elapsed_ms,
             created_at: Instant::now(),
         };
-        buf.push_rows(rows)?;
+        let buf = if rows.len() > self.in_memory_cap {
+            // Spilling writes a temp file: keep that off the async workers.
+            blocking(move || {
+                buf.push_rows(rows)?;
+                Ok(buf)
+            })
+            .await?
+        } else {
+            buf.push_rows(rows)?;
+            buf
+        };
 
-        let entry = Arc::new(Mutex::new(buf));
-        self.buffers.write().await.insert(result_id.clone(), entry);
+        let stored = StoredBuffer {
+            session_id,
+            last_access: AtomicU64::new(self.tick()),
+            handle: Arc::new(Mutex::new(buf)),
+        };
+        let mut map = self.buffers.write().await;
+        map.insert(result_id.clone(), stored);
+        while map.len() > self.max_buffers {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, b)| b.last_access.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
+        }
         Ok(result_id)
     }
 
     pub async fn get_buffer_handle(&self, result_id: &str) -> DbResult<Arc<Mutex<ResultBuffer>>> {
-        self.buffers
-            .read()
-            .await
+        let map = self.buffers.read().await;
+        let stored = map
             .get(result_id)
-            .cloned()
-            .ok_or_else(|| DbError::Internal(format!("Result buffer not found: {result_id}")))
+            .ok_or_else(|| DbError::Internal(format!("Result buffer not found: {result_id}")))?;
+        stored.last_access.store(self.tick(), Ordering::Relaxed);
+        Ok(Arc::clone(&stored.handle))
     }
 
     pub async fn get_rows(
@@ -254,15 +313,23 @@ impl ResultStore {
         limit: usize,
     ) -> DbResult<ResultRowsPage> {
         let handle = self.get_buffer_handle(result_id).await?;
-        let guard = handle.lock().await;
-        let rows = guard.get_slice(offset, limit)?;
-        Ok(ResultRowsPage {
-            result_id: guard.result_id.clone(),
-            offset: offset as u32,
-            rows,
-            total_loaded: guard.total_loaded() as u32,
-            has_more: guard.has_more,
-        })
+        let page = move |guard: &ResultBuffer| -> DbResult<ResultRowsPage> {
+            Ok(ResultRowsPage {
+                result_id: guard.result_id.clone(),
+                offset: offset as u32,
+                rows: guard.get_slice(offset, limit)?,
+                total_loaded: guard.total_loaded() as u32,
+                has_more: guard.has_more,
+            })
+        };
+        {
+            let guard = handle.lock().await;
+            // In-memory slices are cheap; only spill reads go to a blocking thread.
+            if offset + limit <= guard.in_memory_rows.len() || guard.spill.is_none() {
+                return page(&guard);
+            }
+        }
+        blocking(move || page(&handle.blocking_lock())).await
     }
 
     pub async fn release(&self, result_id: &str) -> bool {
@@ -271,26 +338,14 @@ impl ResultStore {
 
     pub async fn release_session(&self, session_id: &str) -> usize {
         let mut map = self.buffers.write().await;
-        let keys: Vec<String> = {
-            let mut matched = Vec::new();
-            for (k, v) in map.iter() {
-                if let Ok(guard) = v.try_lock() {
-                    if guard.session_id == session_id {
-                        matched.push(k.clone());
-                    }
-                }
-            }
-            matched
-        };
-        let count = keys.len();
-        for k in keys {
-            map.remove(&k);
-        }
-        count
+        let before = map.len();
+        map.retain(|_, b| b.session_id != session_id);
+        before - map.len()
     }
 
     /// Formats one or more rectangular `CellRange`s directly in Rust without
     /// materializing millions of objects in the WebView JS heap (U-06 & U-43).
+    /// Runs on a blocking thread: large copies read spill files and build big strings.
     pub async fn copy_ranges(
         &self,
         result_id: &str,
@@ -299,8 +354,13 @@ impl ResultStore {
         table_name: Option<&str>,
     ) -> DbResult<String> {
         let handle = self.get_buffer_handle(result_id).await?;
-        let guard = handle.lock().await;
-        format_result_ranges(&guard, ranges, format, table_name.unwrap_or("result"))
+        let ranges = ranges.to_vec();
+        let table_name = table_name.unwrap_or("result").to_string();
+        blocking(move || {
+            let guard = handle.blocking_lock();
+            format_result_ranges(&guard, &ranges, format, &table_name)
+        })
+        .await
     }
 }
 
@@ -631,5 +691,51 @@ mod tests {
         assert_eq!(csv, "id\n10\n11\n12");
 
         assert!(store.release(&id).await);
+    }
+
+    fn one_col() -> Vec<ColumnMeta> {
+        vec![ColumnMeta {
+            name: "id".into(),
+            data_type: "int".into(),
+            nullable: false,
+            is_primary_key: true,
+            fk_ref_table: None,
+            fk_ref_column: None,
+        }]
+    }
+
+    #[tokio::test]
+    async fn release_session_frees_buffers_even_while_locked() {
+        let store = ResultStore::new(5);
+        let id = store
+            .create_buffer("s".into(), None, one_col(), vec![], false, 1)
+            .await
+            .unwrap();
+        let handle = store.get_buffer_handle(&id).await.unwrap();
+        let _busy = handle.lock().await;
+        assert_eq!(store.release_session("s").await, 1);
+        assert!(store.get_buffer_handle(&id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn evicts_least_recently_used_buffer_over_the_cap() {
+        let mut store = ResultStore::new(5);
+        store.max_buffers = 2;
+        let a = store
+            .create_buffer("s".into(), None, one_col(), vec![], false, 1)
+            .await
+            .unwrap();
+        let b = store
+            .create_buffer("s".into(), None, one_col(), vec![], false, 1)
+            .await
+            .unwrap();
+        store.get_rows(&a, 0, 1).await.unwrap(); // `a` is now more recent than `b`
+        let c = store
+            .create_buffer("s".into(), None, one_col(), vec![], false, 1)
+            .await
+            .unwrap();
+        assert!(store.get_buffer_handle(&a).await.is_ok());
+        assert!(store.get_buffer_handle(&b).await.is_err());
+        assert!(store.get_buffer_handle(&c).await.is_ok());
     }
 }

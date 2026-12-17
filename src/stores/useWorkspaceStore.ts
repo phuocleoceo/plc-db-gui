@@ -12,6 +12,11 @@ export interface WorkspaceTab {
   database?: string | null;
   schema?: string | null;
   table?: string | null;
+  /**
+   * Initial SQL when opening a query tab (and a snapshot for closed tabs).
+   * The live editor text is kept in `sqlByTab` so typing doesn't churn `tabs`;
+   * read it with `getTabSql` / `selectTabSql`.
+   */
   sql?: string;
   savedScriptId?: string | null;
   initialFilters?: ColumnFilter[];
@@ -29,6 +34,8 @@ export interface BatchCloseResult {
 
 interface WorkspaceState {
   tabs: WorkspaceTab[];
+  /** Live SQL text per query tab, kept out of `tabs` so keystrokes don't re-render tab consumers. */
+  sqlByTab: Record<string, string>;
   activeTabId: string | null;
   splitTabId: string | null;
   /** Recently closed tabs for `Mod+Shift+T` reopen (U-22). */
@@ -119,6 +126,34 @@ function cleanupClosedTabSideEffects(closed: WorkspaceTab[]) {
   }
 }
 
+/** Current SQL text of a tab (live editor text, falling back to the tab's initial SQL). */
+export function selectTabSql(state: Pick<WorkspaceState, "sqlByTab" | "tabs">, tabId: string) {
+  const live = state.sqlByTab[tabId];
+  if (live !== undefined) return live;
+  return state.tabs.find((t) => t.id === tabId)?.sql ?? "";
+}
+
+/** Non-reactive read of a tab's current SQL (for event handlers). */
+export function getTabSql(tabId: string): string {
+  return selectTabSql(useWorkspaceStore.getState(), tabId);
+}
+
+/** Copies live SQL into closed tab snapshots so reopen restores the latest text. */
+function snapshotSql(tabs: WorkspaceTab[], sqlByTab: Record<string, string>): WorkspaceTab[] {
+  return tabs.map((tb) => (sqlByTab[tb.id] !== undefined ? { ...tb, sql: sqlByTab[tb.id] } : tb));
+}
+
+function withoutSql(sqlByTab: Record<string, string>, ids: Iterable<string>) {
+  let next: Record<string, string> | null = null;
+  for (const id of ids) {
+    if (id in sqlByTab) {
+      next ??= { ...sqlByTab };
+      delete next[id];
+    }
+  }
+  return next ?? sqlByTab;
+}
+
 function appendClosedTabs(existing: WorkspaceTab[], closed: WorkspaceTab[]): WorkspaceTab[] {
   if (closed.length === 0) return existing;
   const normalized = closed.map((tb) => ({ ...tb, pinned: false }));
@@ -168,9 +203,10 @@ function applyBatchClose(
   return {
     nextState: {
       tabs: nextTabs,
+      sqlByTab: withoutSql(state.sqlByTab, closedSet),
       activeTabId: nextActive,
       splitTabId: nextSplit,
-      closedTabs: appendClosedTabs(state.closedTabs, toClose),
+      closedTabs: appendClosedTabs(state.closedTabs, snapshotSql(toClose, state.sqlByTab)),
       lruTabIds: nextLru,
     },
     result: {
@@ -182,6 +218,7 @@ function applyBatchClose(
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   tabs: [],
+  sqlByTab: {},
   activeTabId: null,
   splitTabId: null,
   closedTabs: [],
@@ -191,6 +228,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const id = tabInput.id ?? `tab-${Date.now()}-${tabCounter++}`;
     const newTab: WorkspaceTab = { ...tabInput, id };
     set((state) => {
+      const sqlByTab =
+        newTab.sql !== undefined ? { ...state.sqlByTab, [id]: newTab.sql } : state.sqlByTab;
       // U-41: If opening a preview tab, replace the existing clean unpinned preview tab
       if (newTab.isPreview) {
         const previewIdx = state.tabs.findIndex((t) => t.isPreview && !t.dirty && !t.pinned);
@@ -200,6 +239,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           nextTabs[previewIdx] = newTab;
           return {
             tabs: nextTabs,
+            sqlByTab: withoutSql(sqlByTab, replacedId === id ? [] : [replacedId]),
             activeTabId: id,
             splitTabId: state.splitTabId === replacedId ? id : state.splitTabId,
             lruTabIds: touchLru(
@@ -218,6 +258,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         : [...state.tabs, newTab];
       return {
         tabs: nextTabs,
+        sqlByTab,
         activeTabId: id,
         lruTabIds: touchLru(state.lruTabIds, id),
       };
@@ -307,10 +348,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         nextActive = nextTabs[Math.max(0, idx - 1)]?.id ?? null;
       }
       const nextSplit = state.splitTabId === tabId ? null : state.splitTabId;
-      const nextClosed = appendClosedTabs(state.closedTabs, [closing]);
+      const nextClosed = appendClosedTabs(
+        state.closedTabs,
+        snapshotSql([closing], state.sqlByTab),
+      );
       const nextLru = state.lruTabIds.filter((id) => id !== tabId);
       return {
         tabs: nextTabs,
+        sqlByTab: withoutSql(state.sqlByTab, [tabId]),
         activeTabId: nextActive,
         splitTabId: nextSplit,
         closedTabs: nextClosed,
@@ -401,6 +446,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({
       closedTabs: rest,
       tabs: [...state.tabs, restored],
+      sqlByTab:
+        restored.sql !== undefined
+          ? { ...state.sqlByTab, [restored.id]: restored.sql }
+          : state.sqlByTab,
       activeTabId: restored.id,
       lruTabIds: touchLru(state.lruTabIds, restored.id),
     });
@@ -472,11 +521,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     })),
 
   updateTabSql: (tabId, sql) => {
-    set((state) => ({
-      tabs: state.tabs.map((t) =>
-        t.id === tabId ? { ...t, sql, dirty: true, isPreview: false } : t,
-      ),
-    }));
+    set((state) => {
+      const cur = state.tabs.find((t) => t.id === tabId);
+      if (!cur) return state;
+      const sqlByTab =
+        state.sqlByTab[tabId] === sql ? state.sqlByTab : { ...state.sqlByTab, [tabId]: sql };
+      // Only rebuild `tabs` when dirty/preview flags actually flip (first edit), not per keystroke
+      if (cur.dirty && !cur.isPreview) return { sqlByTab };
+      return {
+        sqlByTab,
+        tabs: state.tabs.map((t) =>
+          t.id === tabId ? { ...t, dirty: true, isPreview: false } : t,
+        ),
+      };
+    });
     const tab = get().tabs.find((t) => t.id === tabId);
     if (tab && tab.kind === "query") {
       scheduleDraftSave(tab, sql);

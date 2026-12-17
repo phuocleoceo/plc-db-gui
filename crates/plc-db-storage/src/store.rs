@@ -7,7 +7,13 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
+
+/// History rows kept per connection (U-31).
+const HISTORY_PER_CONNECTION: u32 = 1_000;
+/// Prune history once per this many inserts instead of after every statement.
+const HISTORY_PRUNE_EVERY: u32 = 50;
 
 /// Auto-saved unsaved SQL tab draft persisted across app restarts.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -25,6 +31,7 @@ pub struct WorkspaceTabDraft {
 pub struct LocalStore {
     conn: Mutex<Connection>,
     data_dir: PathBuf,
+    history_inserts: AtomicU32,
 }
 
 impl LocalStore {
@@ -45,6 +52,8 @@ impl LocalStore {
         let store = Self {
             conn: Mutex::new(conn),
             data_dir,
+            // Start at the threshold so the first insert of a session prunes.
+            history_inserts: AtomicU32::new(HISTORY_PRUNE_EVERY - 1),
         };
         store.migrate()?;
         Ok(store)
@@ -66,6 +75,10 @@ impl LocalStore {
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
+            -- WAL + NORMAL stays crash-safe for the database and drops the
+            -- fsync per commit (one history row is written per statement run).
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS connection_folders (
@@ -98,6 +111,8 @@ impl LocalStore {
                 error_message TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_history_executed_at ON query_history (executed_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_history_conn_executed_at
+                ON query_history (connection_id, executed_at DESC);
 
             CREATE TABLE IF NOT EXISTS saved_scripts (
                 id TEXT PRIMARY KEY,
@@ -308,20 +323,25 @@ impl LocalStore {
         )
         .map_err(|e| DbError::Storage(e.to_string()))?;
 
-        // U-31: Retain up to 1,000 history entries per connection
-        let _ = conn.execute(
-            r#"
-            DELETE FROM query_history
-            WHERE connection_id = ?1
-              AND id NOT IN (
-                SELECT id FROM query_history
+        // U-31: keep up to HISTORY_PER_CONNECTION entries per connection. The
+        // prune is amortised (a script of 5,000 statements used to run 5,000
+        // of them), so a connection briefly holds at most PRUNE_EVERY extra rows.
+        let n = self.history_inserts.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_multiple_of(HISTORY_PRUNE_EVERY) {
+            let _ = conn.execute(
+                r#"
+                DELETE FROM query_history
                 WHERE connection_id = ?1
-                ORDER BY executed_at DESC
-                LIMIT 1000
-              )
-            "#,
-            params![entry.connection_id],
-        );
+                  AND executed_at < (
+                    SELECT executed_at FROM query_history
+                    WHERE connection_id = ?1
+                    ORDER BY executed_at DESC
+                    LIMIT 1 OFFSET ?2
+                  )
+                "#,
+                params![entry.connection_id, HISTORY_PER_CONNECTION - 1],
+            );
+        }
         Ok(())
     }
 
@@ -532,5 +552,67 @@ impl LocalStore {
         )
         .map_err(|e| DbError::Storage(e.to_string()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(i: usize, conn: &str) -> QueryHistoryEntry {
+        QueryHistoryEntry {
+            id: format!("{conn}-{i}"),
+            connection_id: conn.into(),
+            connection_name: conn.into(),
+            database: None,
+            sql: format!("SELECT {i}"),
+            executed_at: format!("2026-01-01T00:00:{i:06}Z"),
+            duration_ms: 1,
+            rows_affected: None,
+            success: true,
+            error_message: None,
+        }
+    }
+
+    fn count(store: &LocalStore, conn_id: &str) -> u32 {
+        let conn = store.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM query_history WHERE connection_id = ?1",
+            params![conn_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn history_prune_is_amortised_and_keeps_newest() {
+        let dir = std::env::temp_dir().join(format!("plc-store-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = LocalStore::open_in_dir(dir.clone()).unwrap();
+
+        let total = (HISTORY_PER_CONNECTION + 3 * HISTORY_PRUNE_EVERY) as usize;
+        for i in 0..total {
+            store.record_history(&entry(i, "a")).unwrap();
+        }
+        store.record_history(&entry(0, "b")).unwrap();
+
+        let kept = count(&store, "a");
+        assert!(kept >= HISTORY_PER_CONNECTION);
+        assert!(kept < HISTORY_PER_CONNECTION + HISTORY_PRUNE_EVERY);
+        assert_eq!(count(&store, "b"), 1);
+
+        // The newest entry always survives a prune.
+        let conn = store.conn.lock().unwrap();
+        let newest: String = conn
+            .query_row(
+                "SELECT id FROM query_history WHERE connection_id = 'a' ORDER BY executed_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(newest, format!("a-{}", total - 1));
+        drop(conn);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

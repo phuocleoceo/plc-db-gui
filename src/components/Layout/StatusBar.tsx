@@ -10,6 +10,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { memo } from "react";
 import type { ActiveSessionInfo } from "../../lib/bindings";
 import { formatShortcut } from "../../lib/shortcuts";
 import { MAX_UI_ZOOM, MIN_UI_ZOOM, useUiStore } from "../../stores/useUiStore";
@@ -23,7 +24,8 @@ interface StatusBarProps {
   openTabCount: number;
 }
 
-export function StatusBar({
+/** Memoized: props are stable, so parent (AppShell) re-renders skip it. */
+export const StatusBar = memo(function StatusBar({
   isDark,
   activeSession,
   activeConnColor,
@@ -181,4 +183,4 @@ export function StatusBar({
       </div>
     </footer>
   );
-}
+});

@@ -74,13 +74,20 @@ pub(crate) fn annotate_columns(
             col_meta.nullable = def.nullable;
             col_meta.is_primary_key = def.is_primary_key;
         }
-        if let Some(fk) = structure
-            .foreign_keys
-            .iter()
-            .find(|fk| fk.columns.iter().any(|c| c == &col_meta.name))
-        {
+        // Composite FKs are one entry per constraint: map the column to the
+        // referenced column at the same position, not always the first one.
+        if let Some((fk, pos)) = structure.foreign_keys.iter().find_map(|fk| {
+            fk.columns
+                .iter()
+                .position(|c| c == &col_meta.name)
+                .map(|pos| (fk, pos))
+        }) {
             col_meta.fk_ref_table = Some(fk.ref_table.clone());
-            col_meta.fk_ref_column = fk.ref_columns.first().cloned();
+            col_meta.fk_ref_column = fk
+                .ref_columns
+                .get(pos)
+                .or_else(|| fk.ref_columns.first())
+                .cloned();
         }
     }
 }
@@ -224,14 +231,21 @@ pub(crate) fn build_cell_inspector_payload(
     }
 }
 
+/// The Cell Inspector hex view shows at most this many bytes (the whole value
+/// stays available as base64): a 50 MB BLOB used to become a ~230 MB string.
+const HEX_DUMP_MAX_BYTES: usize = 64 * 1024;
+
 fn format_hex_dump(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for (row_idx, chunk) in bytes.chunks(16).enumerate() {
+    use std::fmt::Write as _;
+    let shown = &bytes[..bytes.len().min(HEX_DUMP_MAX_BYTES)];
+    // 78 chars per 16-byte line.
+    let mut out = String::with_capacity(shown.len().div_ceil(16) * 78 + 64);
+    for (row_idx, chunk) in shown.chunks(16).enumerate() {
         let offset = row_idx * 16;
-        out.push_str(&format!("{offset:08x}  "));
+        let _ = write!(out, "{offset:08x}  ");
         for i in 0..16 {
             if let Some(b) = chunk.get(i) {
-                out.push_str(&format!("{b:02x} "));
+                let _ = write!(out, "{b:02x} ");
             } else {
                 out.push_str("   ");
             }
@@ -241,14 +255,21 @@ fn format_hex_dump(bytes: &[u8]) -> String {
         }
         out.push_str(" |");
         for &b in chunk {
-            let ch = if (0x20..=0x7e).contains(&b) {
+            out.push(if (0x20..=0x7e).contains(&b) {
                 b as char
             } else {
                 '.'
-            };
-            out.push(ch);
+            });
         }
         out.push_str("|\n");
+    }
+    if bytes.len() > shown.len() {
+        let _ = writeln!(
+            out,
+            "… {} more bytes not shown ({} total)",
+            bytes.len() - shown.len(),
+            bytes.len()
+        );
     }
     out
 }

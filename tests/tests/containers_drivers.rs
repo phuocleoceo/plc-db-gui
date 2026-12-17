@@ -66,6 +66,7 @@ async fn postgres_driver_integration_and_cancel() {
             cancel.clone(),
             FetchLimits {
                 max_rows: Some(500),
+                ..Default::default()
             },
         )
         .await
@@ -189,6 +190,32 @@ async fn redis_driver_tree_and_crud() {
 
     let detail = session.redis_get_key("app:users:1").await.unwrap();
     assert!(detail.info.ttl > 0);
+    assert!(detail.read_only_reason.is_none());
+
+    // Large collections are read partially and flagged read-only, so saving
+    // from the UI can never drop the members that were not loaded.
+    let big: Vec<String> = (0..1_500).map(|i| format!("m{i}")).collect();
+    session
+        .redis_set_key("app:big", &RedisValuePayload::Set(big), None)
+        .await
+        .unwrap();
+    let detail = session.redis_get_key("app:big").await.unwrap();
+    assert_eq!(detail.info.size, Some(1_500));
+    assert!(detail.read_only_reason.is_some());
+    match detail.value {
+        RedisValuePayload::Set(items) => assert!(items.len() <= 1_000),
+        other => panic!("unexpected payload {other:?}"),
+    }
+
+    let zset = vec![("a".to_string(), 1.0), ("b".to_string(), 2.5)];
+    session
+        .redis_set_key("app:z", &RedisValuePayload::ZSet(zset.clone()), Some(-1))
+        .await
+        .unwrap();
+    match session.redis_get_key("app:z").await.unwrap().value {
+        RedisValuePayload::ZSet(items) => assert_eq!(items, zset),
+        other => panic!("unexpected payload {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -215,10 +242,37 @@ async fn mongo_driver_documents_crud() {
             sort_json: None,
             limit: 10,
             skip: 0,
+            with_count: true,
+            preview: false,
         })
         .await
         .expect("find docs");
     assert_eq!(page.documents.len(), 1);
+
+    // Every database is listed, with the configured one flagged as default.
+    let dbs = session.list_databases().await.expect("list databases");
+    assert!(dbs.iter().any(|d| d.name == "testdb" && d.is_default));
+    assert!(dbs.iter().any(|d| d.name == "admin"));
+
+    // The UI edits/deletes by the `_id` it was shown (`{"$oid": …}`): that must
+    // match the stored ObjectId, not a literal `$oid` sub-document.
+    let shown: serde_json::Value = serde_json::from_str(&page.documents[0]).unwrap();
+    let id_filter = serde_json::json!({ "_id": shown["_id"] }).to_string();
+    let modified = session
+        .mongo_replace_document(
+            "testdb",
+            "events",
+            &id_filter,
+            r#"{"kind": "deploy", "ok": false, "n": 5}"#,
+        )
+        .await
+        .expect("replace doc");
+    assert_eq!(modified, 1);
+    let deleted = session
+        .mongo_delete_document("testdb", "events", &id_filter)
+        .await
+        .expect("delete doc");
+    assert_eq!(deleted, 1);
 }
 
 /// Oracle: manual-commit semantics, paging past the prefetch window, PL/SQL and
@@ -305,6 +359,7 @@ async fn oracle_driver_transactions_and_paging() {
             CancellationToken::new(),
             FetchLimits {
                 max_rows: Some(2300),
+                ..Default::default()
             },
         )
         .await
@@ -359,4 +414,64 @@ async fn oracle_driver_transactions_and_paging() {
             .await
             .unwrap_or_else(|e| panic!("statement {i}: {e}"));
     }
+}
+
+/// Oracle before 20c (TTC field version < 14) omits two fields from the error
+/// block that ends every call. oracle-rs 0.1.7 read them anyway and failed with
+/// `invalid length indicator` on the first statement (see
+/// vendor/oracle-rs/PATCHES.md). XE 18c is the oldest free image.
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn oracle_driver_pre_20c_server() {
+    let container = GenericImage::new("gvenzl/oracle-xe", "18-slim-faststart")
+        .with_exposed_port(1521.tcp())
+        .with_wait_for(WaitFor::message_on_stdout("DATABASE IS READY TO USE!"))
+        .with_env_var("ORACLE_PASSWORD", "sys_pw")
+        .with_env_var("APP_USER", "plc")
+        .with_env_var("APP_USER_PASSWORD", "plc_pw")
+        .with_startup_timeout(std::time::Duration::from_secs(300))
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(1521).await.unwrap();
+
+    let mut cfg = make_test_config(DatabaseEngine::Oracle);
+    cfg.port = Some(port);
+    cfg.username = Some("plc".into());
+    cfg.password = Some("plc_pw".into());
+    cfg.database = Some("XEPDB1".into());
+
+    // connect runs ALTER SESSION + a SELECT: both failed before the fix.
+    let session = OracleDriver
+        .connect(&cfg)
+        .await
+        .expect("connect oracle 18c");
+    let exec = |sql: &'static str| {
+        let session = session.clone();
+        async move {
+            session
+                .execute_statement(sql, CancellationToken::new(), FetchLimits::default())
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        }
+    };
+
+    exec("CREATE TABLE t18 (id NUMBER PRIMARY KEY, name VARCHAR2(20))").await;
+    exec("INSERT INTO t18 VALUES (1, 'one')").await;
+    exec("BEGIN INSERT INTO t18 VALUES (2, 'two'); END;").await;
+    session.commit().await.expect("commit");
+    let rows = exec("SELECT id, name FROM t18 ORDER BY id").await;
+    assert_eq!(rows[0].rows.len(), 2);
+    assert_eq!(rows[0].rows[1][1], DbValue::Text("two".into()));
+
+    // A server error must still surface its message, not a parse failure.
+    let err = session
+        .execute_statement(
+            "SELECT * FROM no_such_table",
+            CancellationToken::new(),
+            FetchLimits::default(),
+        )
+        .await
+        .expect_err("missing table");
+    assert!(err.to_string().contains("ORA-00942"), "{err}");
 }

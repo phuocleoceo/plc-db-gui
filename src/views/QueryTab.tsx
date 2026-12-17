@@ -12,7 +12,7 @@ import {
   Square,
   Wand2,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ComponentProps, memo, useCallback, useEffect, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { DataGrid } from "../components/DataGrid/DataGrid";
 import {
@@ -37,7 +37,13 @@ import { useSchemaStore } from "../stores/useSchemaStore";
 import { useUiStore } from "../stores/useUiStore";
 import { useTransactionStore } from "../stores/useTransactionStore";
 import { TransactionControls } from "../components/Transaction/TransactionControls";
-import { useWorkspaceStore, type WorkspaceTab } from "../stores/useWorkspaceStore";
+import { useEventCallback } from "../lib/useEventCallback";
+import {
+  getTabSql,
+  selectTabSql,
+  useWorkspaceStore,
+  type WorkspaceTab,
+} from "../stores/useWorkspaceStore";
 
 interface LogMessage {
   kind: "info" | "error" | "success";
@@ -45,6 +51,86 @@ interface LogMessage {
   line?: number | null;
   col?: number | null;
   elapsedMs?: number;
+}
+
+/** Keep at most this many log lines; older ones are summarised as "N earlier messages hidden". */
+const MAX_LOG_MESSAGES = 2000;
+/** History drawer renders this many items at a time (the backend returns up to 1000). */
+const HISTORY_PAGE = 200;
+
+interface MessageLog {
+  items: LogMessage[];
+  /** Messages dropped from the front of `items` because of `MAX_LOG_MESSAGES`. */
+  dropped: number;
+}
+
+const EMPTY_LOG: MessageLog = { items: [], dropped: 0 };
+
+function appendToLog(prev: MessageLog, batch: LogMessage[]): MessageLog {
+  if (batch.length === 0) return prev;
+  const items = prev.items.concat(batch);
+  if (items.length <= MAX_LOG_MESSAGES) return { items, dropped: prev.dropped };
+  const overflow = items.length - MAX_LOG_MESSAGES;
+  return { items: items.slice(overflow), dropped: prev.dropped + overflow };
+}
+
+/**
+ * Running-query timer with its own 100ms tick so the whole QueryTab doesn't re-render.
+ * Keyed by execution id: it starts counting when mounted.
+ */
+function ElapsedLabel() {
+  const [startedAt] = useState(() => Date.now());
+  const [now, setNow] = useState(startedAt);
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 100);
+    return () => clearInterval(id);
+  }, []);
+  return <>{(Math.max(0, now - startedAt) / 1000).toFixed(1)}s</>;
+}
+
+const MessageRow = memo(function MessageRow({
+  message: m,
+  onGoToLine,
+}: {
+  message: LogMessage;
+  onGoToLine: (line: number, col: number) => void;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={!m.line}
+      onClick={() => {
+        if (m.line) onGoToLine(m.line, m.col ?? 1);
+      }}
+      className={`block w-full rounded px-2 py-1 text-left ${
+        m.line ? "cursor-pointer hover:bg-surface-muted" : "cursor-default"
+      } ${
+        m.kind === "error"
+          ? "bg-danger/10 text-danger"
+          : m.kind === "success"
+            ? "text-success"
+            : "text-muted"
+      }`}
+    >
+      {m.line != null && (
+        <span className="mr-2 font-semibold underline">
+          [{m.line}:{m.col ?? 1}]
+        </span>
+      )}
+      {m.text}
+    </button>
+  );
+});
+
+type SqlEditorProps = ComponentProps<typeof SqlEditor>;
+
+/**
+ * Subscribes to this tab's SQL text so only the editor (not the whole QueryTab,
+ * result grid included) re-renders on each keystroke.
+ */
+function TabSqlEditor({ tabId, ...props }: Omit<SqlEditorProps, "value"> & { tabId: string }) {
+  const value = useWorkspaceStore((s) => selectTabSql(s, tabId));
+  return <SqlEditor value={value} {...props} />;
 }
 
 function opensTransaction(sql: string): boolean {
@@ -73,10 +159,11 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
   const pushToast = useUiStore((s) => s.pushToast);
 
   const [runningExecId, setRunningExecId] = useState<string | null>(null);
-  const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [resultSets, setResultSets] = useState<QueryResult[]>([]);
   const [loadingMoreIdx, setLoadingMoreIdx] = useState<number | null>(null);
-  const [messages, setMessages] = useState<LogMessage[]>([]);
+  const [messageLog, setMessageLog] = useState<MessageLog>(EMPTY_LOG);
+  const pendingMessagesRef = useRef<LogMessage[]>([]);
+  const flushRafRef = useRef<number | null>(null);
   const [sqlErrors, setSqlErrors] = useState<SqlErrorDiagnostic[]>([]);
   const [activeOutputTab, setActiveOutputTab] = useState<string>("messages");
   const [explainPlan, setExplainPlan] = useState<string | null>(null);
@@ -85,11 +172,11 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
   const [sideDrawer, setSideDrawer] = useState<"none" | "history" | "scripts">("none");
   const [historyItems, setHistoryItems] = useState<QueryHistoryEntry[]>([]);
   const [historySearch, setHistorySearch] = useState("");
+  const [historyLimit, setHistoryLimit] = useState(HISTORY_PAGE);
   const [historyScopeAll, setHistoryScopeAll] = useState(false);
   const [savedScripts, setSavedScripts] = useState<SavedScript[]>([]);
   const [scriptName, setScriptName] = useState(tab.title);
 
-  const sql = tab.sql ?? "";
   const engine = session?.engine ?? connection?.engine ?? "postgres";
   const environment = session?.environment ?? connection?.environment ?? "dev";
   const accentColor = session?.color ?? connection?.color ?? null;
@@ -112,18 +199,45 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
     };
   }, [releaseAllResults]);
 
-  // Live elapsed timer while query is running (U-23)
+  // Live elapsed timer while query is running (U-23) lives in <ElapsedLabel>
+
+  // Execution events are buffered and flushed once per animation frame, so a big
+  // script produces one render per frame instead of one render (and O(n) copy) per event.
+  const flushMessages = useCallback(() => {
+    flushRafRef.current = null;
+    const batch = pendingMessagesRef.current;
+    if (batch.length === 0) return;
+    pendingMessagesRef.current = [];
+    setMessageLog((prev) => appendToLog(prev, batch));
+  }, []);
+
+  const pushMessage = useCallback(
+    (message: LogMessage) => {
+      pendingMessagesRef.current.push(message);
+      if (flushRafRef.current === null) {
+        flushRafRef.current = requestAnimationFrame(flushMessages);
+      }
+    },
+    [flushMessages],
+  );
+
+  const resetMessages = useCallback((initial: LogMessage[]) => {
+    if (flushRafRef.current !== null) cancelAnimationFrame(flushRafRef.current);
+    flushRafRef.current = null;
+    pendingMessagesRef.current = [];
+    setMessageLog(appendToLog(EMPTY_LOG, initial));
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (flushRafRef.current !== null) cancelAnimationFrame(flushRafRef.current);
+    },
+    [],
+  );
+
   useEffect(() => {
-    if (!runningExecId) {
-      setElapsedSec(0);
-      return;
-    }
-    const startedAt = Date.now();
-    const id = setInterval(() => {
-      setElapsedSec((Date.now() - startedAt) / 1000);
-    }, 100);
-    return () => clearInterval(id);
-  }, [runningExecId]);
+    setHistoryLimit(HISTORY_PAGE);
+  }, [historyItems]);
 
   // Reload history when drawer search or scope changes (U-31)
   useEffect(() => {
@@ -155,20 +269,17 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
       setExplainPlan(null);
       setSqlErrors([]);
       setOpenTxWarning(false);
-      setMessages([{ kind: "info", text: `Running query (${mode})...` }]);
+      resetMessages([{ kind: "info", text: `Running query (${mode})...` }]);
 
       let wasCancelled = false;
       const handleEvent = (evt: QueryExecutionEvent) => {
         switch (evt.event) {
           case "statementStarted":
-            setMessages((prev) => [
-              ...prev,
-              {
-                kind: "info",
-                text: `[Line ${evt.data.start_line}] ${evt.data.sql_preview}`,
-                line: evt.data.start_line,
-              },
-            ]);
+            pushMessage({
+              kind: "info",
+              text: `[Line ${evt.data.start_line}] ${evt.data.sql_preview}`,
+              line: evt.data.start_line,
+            });
             break;
           case "resultSetReady":
             if (evt.data.result.resultId) {
@@ -179,38 +290,29 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
               if (next.length === 1) setActiveOutputTab("result-0");
               return next;
             });
-            setMessages((prev) => [
-              ...prev,
-              {
-                kind: "success",
-                text: `Result set ready: ${(
-                  evt.data.result.totalRows ?? evt.data.result.rows.length
-                ).toLocaleString()} rows${evt.data.result.hasMore ? "+" : ""} (${evt.data.result.elapsedMs}ms)`,
-                elapsedMs: evt.data.result.elapsedMs,
-              },
-            ]);
+            pushMessage({
+              kind: "success",
+              text: `Result set ready: ${(
+                evt.data.result.totalRows ?? evt.data.result.rows.length
+              ).toLocaleString()} rows${evt.data.result.hasMore ? "+" : ""} (${evt.data.result.elapsedMs}ms)`,
+              elapsedMs: evt.data.result.elapsedMs,
+            });
             break;
           case "message":
-            setMessages((prev) => [
-              ...prev,
-              {
-                kind: "success",
-                text: `${evt.data.text} (${evt.data.elapsed_ms}ms)`,
-                elapsedMs: evt.data.elapsed_ms,
-              },
-            ]);
+            pushMessage({
+              kind: "success",
+              text: `${evt.data.text} (${evt.data.elapsed_ms}ms)`,
+              elapsedMs: evt.data.elapsed_ms,
+            });
             break;
           case "statementError":
             setActiveOutputTab("messages");
-            setMessages((prev) => [
-              ...prev,
-              {
-                kind: "error",
-                text: evt.data.message,
-                line: evt.data.line,
-                col: evt.data.col,
-              },
-            ]);
+            pushMessage({
+              kind: "error",
+              text: evt.data.message,
+              line: evt.data.line,
+              col: evt.data.col,
+            });
             if (evt.data.line) {
               setSqlErrors((prev) => [
                 ...prev,
@@ -289,7 +391,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
         } else {
           const msg = payload?.message ?? String(err);
           setActiveOutputTab("messages");
-          setMessages((prev) => [...prev, { kind: "error", text: msg }]);
+          pushMessage({ kind: "error", text: msg });
           pushToast({
             kind: "error",
             title: "Query execution failed",
@@ -302,6 +404,8 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
     },
     [
       releaseAllResults,
+      resetMessages,
+      pushMessage,
       tab.sessionId,
       tab.connectionId,
       connName,
@@ -405,7 +509,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
   // U-04: Mod-Enter -> Run selection if present, else statement at cursor (NEVER silently runs full script!)
   const handleRunCurrent = useCallback(async () => {
     const info = editorRef.current?.getSelectionInfo() ?? {
-      fullText: sql,
+      fullText: getTabSql(tab.id),
       selectedText: "",
       hasSelection: false,
       selectionFrom: 0,
@@ -438,15 +542,15 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
     editorRef.current?.flashRange(stmt.from, stmt.to);
     const utf8Offset = utf16ToUtf8Offset(info.fullText, info.cursorOffset);
     await checkSafetyAndExecute("atCursor", info.fullText, stmt.sql, utf8Offset);
-  }, [sql, engine, checkSafetyAndExecute, setStatusMessage, pushToast]);
+  }, [tab.id, engine, checkSafetyAndExecute, setStatusMessage, pushToast]);
 
   // U-04: Shift-Mod-Enter -> Run entire script
   const handleRunAll = useCallback(async () => {
-    const fullText = editorRef.current?.getSelectionInfo().fullText ?? sql;
+    const fullText = editorRef.current?.getSelectionInfo().fullText ?? getTabSql(tab.id);
     if (!fullText.trim()) return;
     editorRef.current?.flashRange(0, fullText.length);
     await checkSafetyAndExecute("all", fullText, fullText, 0);
-  }, [sql, checkSafetyAndExecute]);
+  }, [tab.id, checkSafetyAndExecute]);
 
   const handleCancel = useCallback(async () => {
     if (!runningExecId) return;
@@ -479,15 +583,16 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
   };
 
   const handleFormat = async () => {
-    const formatted = await api.formatSqlText(sql);
+    const formatted = await api.formatSqlText(getTabSql(tab.id));
     updateTabSql(tab.id, formatted);
   };
 
   const handleExplain = async () => {
     const info = editorRef.current?.getSelectionInfo();
+    const sql = info?.fullText ?? getTabSql(tab.id);
     const targetSql = info?.hasSelection
       ? info.selectedText
-      : findStatementAtCursor(info?.fullText ?? sql, info?.cursorOffset ?? 0, engine)?.sql ?? sql;
+      : findStatementAtCursor(sql, info?.cursorOffset ?? 0, engine)?.sql ?? sql;
     if (!targetSql.trim()) return;
     const execId = `explain-${Date.now()}`;
     setRunningExecId(execId);
@@ -498,7 +603,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
       setStatusMessage(`EXPLAIN completed in ${res.elapsedMs}ms`);
     } catch (err) {
       setActiveOutputTab("messages");
-      setMessages((prev) => [...prev, { kind: "error", text: String(err) }]);
+      pushMessage({ kind: "error", text: String(err) });
       pushToast({ kind: "error", title: "EXPLAIN failed", detail: String(err) });
     } finally {
       setRunningExecId(null);
@@ -512,7 +617,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
       name: scriptName.trim() || tab.title,
       folder: null,
       connectionId: tab.connectionId,
-      sql,
+      sql: getTabSql(tab.id),
       createdAt: now,
       updatedAt: now,
     });
@@ -520,6 +625,22 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
     setStatusMessage(`Saved script "${scriptName}"`);
     pushToast({ kind: "success", title: `Saved script "${scriptName}"` });
   };
+
+  // Stable editor callbacks so the memoized SqlEditor only re-renders for its own props
+  const handleEditorChange = useCallback(
+    (next: string) => updateTabSql(tab.id, next),
+    [updateTabSql, tab.id],
+  );
+  const handleEditorRunCurrent = useEventCallback(() => void handleRunCurrent());
+  const handleEditorRunAll = useEventCallback(() => void handleRunAll());
+  const handleEditorCancel = useEventCallback(() => void handleCancel());
+  const handleEditorSave = useEventCallback(() => void handleSaveScript());
+  const handleGoToLine = useCallback((line: number, col: number) => {
+    editorRef.current?.goToLine(line, col);
+  }, []);
+
+  const messages = messageLog.items;
+  const totalMessages = messageLog.items.length + messageLog.dropped;
 
   const toggleDrawer = async (kind: "history" | "scripts") => {
     if (sideDrawer === kind) {
@@ -575,7 +696,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
             >
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
               <Square className="h-3 w-3" />
-              Cancel ({elapsedSec.toFixed(1)}s)
+              Cancel (<ElapsedLabel key={runningExecId} />)
             </Button>
           )}
           <TransactionControls sessionId={tab.sessionId} />
@@ -595,7 +716,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
               openImportExportModal({
                 mode: "export",
                 sessionId: tab.sessionId,
-                customSql: sql,
+                customSql: getTabSql(tab.id),
               })
             }
           >
@@ -676,19 +797,19 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
           <Panel minSize={50}>
             <PanelGroup direction="vertical">
               <Panel defaultSize={45} minSize={20}>
-                <SqlEditor
+                <TabSqlEditor
+                  tabId={tab.id}
                   editorRef={editorRef}
-                  value={sql}
-                  onChange={(next) => updateTabSql(tab.id, next)}
+                  onChange={handleEditorChange}
                   engine={engine}
                   schemaCache={schemaCache}
                   isDark={isDark}
                   accentColor={accentColor}
                   errors={sqlErrors}
-                  onRunCurrent={() => void handleRunCurrent()}
-                  onRunAll={() => void handleRunAll()}
-                  onCancel={runningExecId ? () => void handleCancel() : undefined}
-                  onSave={() => void handleSaveScript()}
+                  onRunCurrent={handleEditorRunCurrent}
+                  onRunAll={handleEditorRunAll}
+                  onCancel={runningExecId ? handleEditorCancel : undefined}
+                  onSave={handleEditorSave}
                 />
               </Panel>
 
@@ -751,7 +872,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                             : "text-muted hover:bg-surface-muted"
                         }`}
                       >
-                        Messages ({messages.length})
+                        Messages ({totalMessages})
                       </button>
                     </div>
 
@@ -787,32 +908,21 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                             {formatShortcut("Enter")} to run all.
                           </div>
                         ) : (
-                          messages.map((m, idx) => (
-                            <button
-                              key={idx}
-                              type="button"
-                              disabled={!m.line}
-                              onClick={() => {
-                                if (m.line) editorRef.current?.goToLine(m.line, m.col ?? 1);
-                              }}
-                              className={`block w-full rounded px-2 py-1 text-left ${
-                                m.line ? "cursor-pointer hover:bg-surface-muted" : "cursor-default"
-                              } ${
-                                m.kind === "error"
-                                  ? "bg-danger/10 text-danger"
-                                  : m.kind === "success"
-                                    ? "text-success"
-                                    : "text-muted"
-                              }`}
-                            >
-                              {m.line != null && (
-                                <span className="mr-2 font-semibold underline">
-                                  [{m.line}:{m.col ?? 1}]
-                                </span>
-                              )}
-                              {m.text}
-                            </button>
-                          ))
+                          <>
+                            {messageLog.dropped > 0 && (
+                              <div className="px-2 py-1 text-[11px] italic text-muted">
+                                {messageLog.dropped.toLocaleString()} earlier message
+                                {messageLog.dropped === 1 ? "" : "s"} hidden
+                              </div>
+                            )}
+                            {messages.map((m, idx) => (
+                              <MessageRow
+                                key={messageLog.dropped + idx}
+                                message={m}
+                                onGoToLine={handleGoToLine}
+                              />
+                            ))}
+                          </>
                         )}
                       </div>
                     ) : activeOutputTab === "explain" ? (
@@ -878,7 +988,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
 
                   <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
                     {sideDrawer === "history"
-                      ? historyItems.map((item) => (
+                      ? historyItems.slice(0, historyLimit).map((item) => (
                           <button
                             key={item.id}
                             type="button"
@@ -925,6 +1035,16 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                             </pre>
                           </button>
                         ))}
+                    {sideDrawer === "history" && historyItems.length > historyLimit && (
+                      <button
+                        type="button"
+                        onClick={() => setHistoryLimit((n) => n + HISTORY_PAGE)}
+                        className="block w-full rounded border border-dashed border-border p-1.5 text-center text-[11px] text-muted hover:bg-surface-muted hover:text-foreground"
+                      >
+                        Show {Math.min(HISTORY_PAGE, historyItems.length - historyLimit)} more (
+                        {(historyItems.length - historyLimit).toLocaleString()} hidden)
+                      </button>
+                    )}
                   </div>
                 </div>
               </Panel>

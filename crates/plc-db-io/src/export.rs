@@ -1,8 +1,9 @@
 use crate::progress::{IoJobStatus, IoProgressEvent};
 use plc_db_core::{
-    CountMode, DbError, DbResult, DbSession, DbValue, FetchLimits, TableDataRequest,
+    ColumnSort, CountMode, DatabaseEngine, DbError, DbResult, DbSession, DbValue, FetchLimits,
+    KeysetCursor, QueryResult, SortDirection, TableDataRequest,
 };
-use plc_db_sql::{build_insert_sql, SqlDialect};
+use plc_db_sql::{build_insert_sql, build_select_page_sql_with_keyset, SqlDialect};
 use rust_xlsxwriter::Workbook;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -101,7 +102,10 @@ where
 
     let mut workbook = if request.format == ExportFormat::Xlsx {
         let mut wb = Workbook::new();
-        wb.add_worksheet();
+        // Constant-memory mode streams finished rows to a temp file, so a big
+        // export no longer keeps every cell of the sheet in RAM. Rows must be
+        // written in order, which the export loop already does.
+        wb.add_worksheet_with_constant_memory();
         Some(wb)
     } else {
         None
@@ -109,21 +113,84 @@ where
 
     let mut xlsx_row = 0u32;
 
+    // Table export reads complete values (never grid previews) in batches.
+    // With a primary key it pages by keyset (`WHERE pk > last ORDER BY pk`):
+    // OFFSET paging re-scans every skipped row (quadratic on big tables) and,
+    // without an ORDER BY, can repeat or skip rows between batches.
+    let sql_engine = !matches!(
+        session.engine(),
+        DatabaseEngine::MongoDb | DatabaseEngine::Redis
+    );
+    let key_columns: Vec<String> = if request.custom_sql.is_none() && sql_engine {
+        session
+            .get_table_structure(request.schema.as_deref(), &table_name)
+            .await
+            .ok()
+            .and_then(|t| t.primary_key)
+            .map(|pk| pk.columns)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let key_sorts: Vec<ColumnSort> = key_columns
+        .iter()
+        .map(|c| ColumnSort {
+            column: c.clone(),
+            direction: SortDirection::Asc,
+        })
+        .collect();
+    let mut keyset: Option<KeysetCursor> = None;
+
     let run_res: DbResult<bool> = async {
         loop {
             if cancel.is_cancelled() {
                 return Ok(true);
             }
 
+            let full = FetchLimits {
+                max_rows: None,
+                full_values: true,
+            };
             let page = if let Some(sql) = &request.custom_sql {
                 if !first_batch {
                     break;
                 }
-                let mut sets = session
-                    .execute_statement(sql, cancel.clone(), FetchLimits::default())
-                    .await?;
+                let mut sets = session.execute_statement(sql, cancel.clone(), full).await?;
                 sets.pop()
                     .ok_or_else(|| DbError::Io("Query returned no result set".into()))?
+            } else if sql_engine {
+                let sql = build_select_page_sql_with_keyset(
+                    request.schema.as_deref(),
+                    &table_name,
+                    None,
+                    &key_sorts,
+                    batch_size,
+                    offset,
+                    keyset.as_ref(),
+                    dialect,
+                );
+                let mut sets = session
+                    .execute_statement(
+                        &sql,
+                        cancel.clone(),
+                        FetchLimits {
+                            max_rows: Some(batch_size),
+                            full_values: true,
+                        },
+                    )
+                    .await?;
+                let mut page = sets
+                    .pop()
+                    .ok_or_else(|| DbError::Io("Query returned no result set".into()))?;
+                // A full batch means there may be more rows.
+                page.has_more = page.rows.len() as u32 >= batch_size;
+                if !key_columns.is_empty() {
+                    keyset = next_keyset(&page, &key_columns);
+                    if keyset.is_none() {
+                        page.has_more = false;
+                    }
+                }
+                page
             } else {
                 let req = TableDataRequest {
                     schema: request.schema.clone(),
@@ -336,6 +403,26 @@ where
     };
     on_progress(final_evt.clone());
     Ok(final_evt)
+}
+
+/// Keyset cursor positioned after the last row of `page` (`None` if the key
+/// columns are not in the result or the page is empty).
+fn next_keyset(page: &QueryResult, key_columns: &[String]) -> Option<KeysetCursor> {
+    let last = page.rows.last()?;
+    let values = key_columns
+        .iter()
+        .map(|k| {
+            page.columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(k))
+                .and_then(|i| last.get(i).cloned())
+        })
+        .collect::<Option<Vec<DbValue>>>()?;
+    Some(KeysetCursor {
+        columns: key_columns.to_vec(),
+        values,
+        direction: SortDirection::Asc,
+    })
 }
 
 fn row_to_json_map(

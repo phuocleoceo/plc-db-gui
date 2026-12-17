@@ -261,6 +261,8 @@ pub async fn connect_session(
             resolved_config: resolved,
             user_session: session,
             meta_session: None,
+            meta_connect_lock: Default::default(),
+            meta_failed_at: None,
             schema_cache: None,
             schema_version: 0,
             server_version,

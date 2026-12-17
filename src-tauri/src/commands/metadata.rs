@@ -1,15 +1,21 @@
 use crate::state::AppState;
+use futures::StreamExt;
 use plc_db_core::{
     CachedColumnMeta, CachedTableMeta, DatabaseInfo, ErrorPayload, MongoCollectionInfo,
     RedisKeyDetail, RedisKeyTreeNode, RoutineDef, SchemaCache, SchemaInfo, TableStructure,
     TableSummary, TriggerDef,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 use tauri::State;
+
+/// Above this many changed tables, rebuild the schema cache in bulk instead.
+const INCREMENTAL_REFRESH_MAX_TABLES: usize = 24;
+/// Structure lookups in flight at once during an incremental refresh.
+const INCREMENTAL_REFRESH_CONCURRENCY: usize = 6;
 
 /// All metadata commands route through `state.get_meta_session(...)` so long-running
 /// user queries never block the Object Tree, DDL viewer, or autocomplete (U-05).
-
 #[tauri::command]
 #[specta::specta]
 pub async fn list_databases(
@@ -168,90 +174,117 @@ pub async fn get_schema_cache(
                     return Ok(prev);
                 }
 
-                let mut by_key: HashMap<String, CachedTableMeta> = prev
+                // Added or modified tables.
+                let cached_keys: std::collections::HashSet<String> = prev
                     .tables
-                    .into_iter()
-                    .map(|t| {
-                        let key = format!("{}.{}", t.schema.as_deref().unwrap_or("main"), t.name);
-                        (key, t)
+                    .iter()
+                    .map(|t| format!("{}.{}", t.schema.as_deref().unwrap_or("main"), t.name))
+                    .collect();
+                let changed: Vec<&String> = new_hashes
+                    .iter()
+                    .filter(|(key, hash)| {
+                        prev.table_hashes.get(*key) != Some(*hash) || !cached_keys.contains(*key)
                     })
+                    .map(|(key, _)| key)
                     .collect();
 
-                // Remove dropped tables
-                by_key.retain(|k, _| new_hashes.contains_key(k));
+                // After a big migration one bulk rebuild beats hundreds of
+                // per-table structure round trips: fall through to it.
+                if changed.len() <= INCREMENTAL_REFRESH_MAX_TABLES {
+                    let mut by_key: HashMap<String, CachedTableMeta> = prev
+                        .tables
+                        .into_iter()
+                        .map(|t| {
+                            let key =
+                                format!("{}.{}", t.schema.as_deref().unwrap_or("main"), t.name);
+                            (key, t)
+                        })
+                        .collect();
 
-                // Reload only added or modified tables
-                let mut partial = false;
-                let mut first_error: Option<String> = None;
-                for (key, hash) in &new_hashes {
-                    let unchanged = prev
-                        .table_hashes
-                        .get(key)
-                        .is_some_and(|old_hash| old_hash == hash);
-                    if unchanged && by_key.contains_key(key) {
-                        continue;
-                    }
-                    let (sch, tbl) = match key.split_once('.') {
-                        Some((s, t)) => (Some(s), t),
-                        None => (None, key.as_str()),
-                    };
-                    match session.get_table_structure(sch, tbl).await {
-                        Ok(st) => {
-                            by_key.insert(
-                                key.clone(),
-                                CachedTableMeta {
-                                    schema: st.schema,
-                                    name: st.name,
-                                    kind: st.kind,
-                                    columns: st
-                                        .columns
-                                        .into_iter()
-                                        .map(|c| CachedColumnMeta {
-                                            name: c.name,
-                                            data_type: c.data_type,
-                                            is_primary_key: c.is_primary_key,
-                                        })
-                                        .collect(),
-                                },
-                            );
-                        }
-                        Err(err) => {
-                            partial = true;
-                            if first_error.is_none() {
-                                first_error = Some(err.to_string());
+                    // Remove dropped tables
+                    by_key.retain(|k, _| new_hashes.contains_key(k));
+
+                    // Reload the changed tables a few at a time (they were fetched
+                    // one after another: N round trips back to back).
+                    let mut partial = false;
+                    let mut first_error: Option<String> = None;
+                    let fetched: Vec<(String, plc_db_core::DbResult<TableStructure>)> =
+                        futures::stream::iter(changed.into_iter().cloned())
+                            .map(|key| {
+                                let session = Arc::clone(&session);
+                                async move {
+                                    let (sch, tbl) = match key.split_once('.') {
+                                        Some((s, t)) => (Some(s.to_string()), t.to_string()),
+                                        None => (None, key.clone()),
+                                    };
+                                    let res =
+                                        session.get_table_structure(sch.as_deref(), &tbl).await;
+                                    (key, res)
+                                }
+                            })
+                            .buffer_unordered(INCREMENTAL_REFRESH_CONCURRENCY)
+                            .collect()
+                            .await;
+                    for (key, res) in fetched {
+                        match res {
+                            Ok(st) => {
+                                by_key.insert(
+                                    key,
+                                    CachedTableMeta {
+                                        schema: st.schema,
+                                        name: st.name,
+                                        kind: st.kind,
+                                        columns: st
+                                            .columns
+                                            .into_iter()
+                                            .map(|c| CachedColumnMeta {
+                                                name: c.name,
+                                                data_type: c.data_type,
+                                                is_primary_key: c.is_primary_key,
+                                            })
+                                            .collect(),
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                partial = true;
+                                if first_error.is_none() {
+                                    first_error = Some(err.to_string());
+                                }
                             }
                         }
                     }
+
+                    let mut tables: Vec<CachedTableMeta> = by_key.into_values().collect();
+                    tables
+                        .sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
+
+                    let mut schemas_set: Vec<String> =
+                        tables.iter().filter_map(|t| t.schema.clone()).collect();
+                    schemas_set.sort();
+                    schemas_set.dedup();
+
+                    let next_version = prev.version + 1;
+                    let updated = SchemaCache {
+                        database: prev.database,
+                        schemas: if schemas_set.is_empty() {
+                            prev.schemas
+                        } else {
+                            schemas_set
+                        },
+                        tables,
+                        version: next_version,
+                        partial,
+                        error: first_error,
+                        table_hashes: new_hashes,
+                    };
+
+                    if let Some(entry) = state.sessions.write().await.get_mut(&session_id) {
+                        entry.schema_version = next_version;
+                        entry.schema_cache = Some(updated.clone());
+                    }
+                    return Ok(updated);
                 }
-
-                let mut tables: Vec<CachedTableMeta> = by_key.into_values().collect();
-                tables.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
-
-                let mut schemas_set: Vec<String> =
-                    tables.iter().filter_map(|t| t.schema.clone()).collect();
-                schemas_set.sort();
-                schemas_set.dedup();
-
-                let next_version = prev.version + 1;
-                let updated = SchemaCache {
-                    database: prev.database,
-                    schemas: if schemas_set.is_empty() {
-                        prev.schemas
-                    } else {
-                        schemas_set
-                    },
-                    tables,
-                    version: next_version,
-                    partial,
-                    error: first_error,
-                    table_hashes: new_hashes,
-                };
-
-                if let Some(entry) = state.sessions.write().await.get_mut(&session_id) {
-                    entry.schema_version = next_version;
-                    entry.schema_cache = Some(updated.clone());
-                }
-                return Ok(updated);
             }
         }
     }

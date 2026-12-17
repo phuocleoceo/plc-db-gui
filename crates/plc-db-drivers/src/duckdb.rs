@@ -1,22 +1,65 @@
-use crate::{annotate_columns, empty_query_result, trim_page_sentinel};
+use crate::{
+    annotate_columns, empty_query_result, group_cached_tables, trim_page_sentinel, StructureCache,
+};
 use async_trait::async_trait;
-use duckdb::{types::ValueRef, Connection};
+use duckdb::{types::ValueRef, AccessMode, Config, Connection, InterruptHandle};
 use plc_db_core::{
-    CachedColumnMeta, CachedTableMeta, ColumnDef, ColumnMeta, ConnectionConfig,
-    ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult,
-    DbSession, DbValue, ExplainResult, FetchLimits, QueryResult, SchemaCache, SchemaInfo,
-    TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary,
+    CachedColumnMeta, ColumnDef, ColumnMeta, ConnectionConfig, ConnectionTestResult, CountMode,
+    DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult, DbSession, DbValue, ExplainResult,
+    FetchLimits, PrimaryKeyDef, QueryResult, SchemaCache, SchemaInfo, TableCountResult,
+    TableDataRequest, TableKind, TableStructure, TableSummary,
 };
 use plc_db_sql::{build_count_sql, build_select_page_sql_with_keyset, SqlDialect};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 pub struct DuckDbDriver;
 
 pub struct DuckDbSession {
     conn: Arc<Mutex<Connection>>,
+    /// Taken at connect, so cancel / count timeouts never lock the connection.
+    interrupt: Arc<InterruptHandle>,
     read_only: bool,
+    structure_cache: StructureCache,
+}
+
+/// Anything that is not a plain read may change table structure.
+fn may_change_structure(sql: &str) -> bool {
+    let head = sql.trim_start().get(..6).unwrap_or("").to_ascii_uppercase();
+    !(head.starts_with("SELECT") || head.starts_with("WITH") || head.starts_with("FROM"))
+}
+
+fn query_failed(e: duckdb::Error) -> DbError {
+    if is_interrupted(&e) {
+        return DbError::Cancelled;
+    }
+    DbError::QueryFailed {
+        message: e.to_string(),
+        line: None,
+        col: None,
+        detail: None,
+    }
+}
+
+fn is_interrupted(e: &duckdb::Error) -> bool {
+    e.to_string().to_ascii_lowercase().contains("interrupt")
+}
+
+impl DuckDbSession {
+    async fn cached_table_structure(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> DbResult<TableStructure> {
+        let schema_key = schema.unwrap_or("main");
+        if let Some(hit) = self.structure_cache.get(schema_key, table) {
+            return Ok(hit);
+        }
+        let structure = self.get_table_structure(schema, table).await?;
+        self.structure_cache.put(schema_key, table, &structure);
+        Ok(structure)
+    }
 }
 
 #[async_trait]
@@ -36,6 +79,11 @@ impl DbDriver for DuckDbDriver {
         let conn = tokio::task::spawn_blocking(move || {
             if path == ":memory:" {
                 Connection::open_in_memory()
+            } else if read_only {
+                // A read-only open also lets several processes share the file.
+                Config::default()
+                    .access_mode(AccessMode::ReadOnly)
+                    .and_then(|cfg| Connection::open_with_flags(&path, cfg))
             } else {
                 Connection::open(&path)
             }
@@ -44,9 +92,12 @@ impl DbDriver for DuckDbDriver {
         .await
         .map_err(|e| DbError::Internal(e.to_string()))??;
 
+        let interrupt = conn.interrupt_handle();
         Ok(Arc::new(DuckDbSession {
             conn: Arc::new(Mutex::new(conn)),
+            interrupt,
             read_only,
+            structure_cache: StructureCache::default(),
         }))
     }
 
@@ -63,7 +114,9 @@ impl DbDriver for DuckDbDriver {
     }
 }
 
-fn duck_val_to_db_value(v: ValueRef<'_>) -> DbValue {
+/// `grid` builds previews for large text / blobs from the borrowed value without
+/// copying (or base64-encoding) the whole payload.
+fn duck_val_to_db_value(v: ValueRef<'_>, grid: bool) -> DbValue {
     match v {
         ValueRef::Null => DbValue::Null,
         ValueRef::Boolean(b) => DbValue::Bool(b),
@@ -73,8 +126,11 @@ fn duck_val_to_db_value(v: ValueRef<'_>) -> DbValue {
         ValueRef::BigInt(i) => DbValue::int64(i),
         ValueRef::Float(f) => DbValue::Float64(f64::from(f)),
         ValueRef::Double(f) => DbValue::Float64(f),
+        ValueRef::Text(bytes) if grid => DbValue::text_for_grid(&String::from_utf8_lossy(bytes)),
         ValueRef::Text(bytes) => DbValue::Text(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) if grid => DbValue::bytes_for_grid(bytes),
         ValueRef::Blob(bytes) => DbValue::bytes(bytes),
+        other if grid => DbValue::Text(format!("{other:?}")).into_grid_preview(),
         other => DbValue::Text(format!("{other:?}")),
     }
 }
@@ -206,12 +262,30 @@ impl DbSession for DuckDbSession {
             for row in rows {
                 cols.push(row.map_err(|e| DbError::Internal(e.to_string()))?);
             }
+            // PK columns (duckdb_constraints keeps them as a list, in key order).
+            let pk_cols: Vec<String> = guard
+                .prepare(
+                    "SELECT unnest(constraint_column_names) FROM duckdb_constraints() \
+                     WHERE constraint_type = 'PRIMARY KEY' AND schema_name = ? AND table_name = ?",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([&target_schema, &table_name], |r| r.get::<_, String>(0))?
+                        .collect()
+                })
+                .unwrap_or_default();
+            for col in &mut cols {
+                col.is_primary_key = pk_cols.contains(&col.name);
+            }
+            let primary_key = (!pk_cols.is_empty()).then(|| PrimaryKeyDef {
+                name: Some(format!("{table_name}_pkey")),
+                columns: pk_cols,
+            });
             Ok(TableStructure {
                 schema: Some(target_schema),
                 name: table_name,
                 kind: TableKind::Table,
                 columns: cols,
-                primary_key: None,
+                primary_key,
                 foreign_keys: vec![],
                 indexes: vec![],
                 unique_constraints: vec![],
@@ -241,30 +315,49 @@ impl DbSession for DuckDbSession {
     }
 
     async fn build_schema_cache(&self, _database: Option<&str>) -> DbResult<SchemaCache> {
+        // Tables + ONE bulk column query (with PK flags) instead of a structure
+        // lookup (spawn_blocking + lock + query) per table.
         let tables = self.list_tables(None, Some("main")).await?;
-        let mut cached = Vec::new();
-        for t in tables {
-            if let Ok(st) = self.get_table_structure(t.schema.as_deref(), &t.name).await {
-                cached.push(CachedTableMeta {
-                    schema: t.schema,
-                    name: t.name,
-                    kind: t.kind,
-                    columns: st
-                        .columns
-                        .into_iter()
-                        .map(|c| CachedColumnMeta {
-                            name: c.name,
-                            data_type: c.data_type,
-                            is_primary_key: false,
-                        })
-                        .collect(),
-                });
-            }
-        }
+        let conn = Arc::clone(&self.conn);
+        let columns = tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+            let mut stmt = guard
+                .prepare(
+                    "SELECT c.table_schema, c.table_name, c.column_name, c.data_type, \
+                            CASE WHEN pk.column_name IS NULL THEN 0 ELSE 1 END \
+                     FROM information_schema.columns c \
+                     LEFT JOIN ( \
+                         SELECT DISTINCT database_name, schema_name, table_name, \
+                                unnest(constraint_column_names) AS column_name \
+                         FROM duckdb_constraints() WHERE constraint_type = 'PRIMARY KEY' \
+                     ) pk ON pk.database_name = c.table_catalog AND pk.schema_name = c.table_schema \
+                         AND pk.table_name = c.table_name AND pk.column_name = c.column_name \
+                     WHERE c.table_schema = 'main' \
+                     ORDER BY c.table_name, c.ordinal_position",
+                )
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        CachedColumnMeta {
+                            name: r.get(2)?,
+                            data_type: r.get(3)?,
+                            is_primary_key: r.get::<_, i32>(4)? == 1,
+                        },
+                    ))
+                })
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| DbError::Internal(e.to_string()))
+        })
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))??;
         Ok(SchemaCache {
             database: Some("main".into()),
             schemas: vec!["main".into()],
-            tables: cached,
+            tables: group_cached_tables(tables, columns),
             version: 1,
             partial: false,
             error: None,
@@ -278,26 +371,34 @@ impl DbSession for DuckDbSession {
         cancel: CancellationToken,
         limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
+        if may_change_structure(sql) {
+            self.structure_cache.clear();
+        }
         let conn = Arc::clone(&self.conn);
         let sql_owned = sql.to_string();
         let max_rows = limits.max_rows.map(|m| m as usize);
-        tokio::task::spawn_blocking(move || {
+        let grid = !limits.full_values;
+
+        // Cancel -> duckdb_interrupt (stops a long scan / aggregation mid-way).
+        let interrupt = Arc::clone(&self.interrupt);
+        let cancel_watch = cancel.clone();
+        let watcher = tokio::spawn(async move {
+            cancel_watch.cancelled().await;
+            interrupt.interrupt();
+        });
+
+        let res = tokio::task::spawn_blocking(move || {
             let start = Instant::now();
             let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
-            let mut stmt = guard
-                .prepare(&sql_owned)
-                .map_err(|e| DbError::QueryFailed {
-                    message: e.to_string(),
-                    line: None,
-                    col: None,
-                    detail: None,
-                })?;
-            let mut rows = stmt.query([]).map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })?;
+            if cancel.is_cancelled() {
+                return Err(DbError::Cancelled);
+            }
+            let mut stmt = guard.prepare(&sql_owned).map_err(query_failed)?;
+            // Streaming execution: chunks are produced as rows are read, so a
+            // `SELECT *` on a huge table stops after `max_rows + 1` rows instead of
+            // materialising the whole result first (`query()` did).
+            drop(stmt.stream_arrow([]).map_err(query_failed)?);
+            let mut rows = stmt.raw_query();
             let col_count = rows.as_ref().map(|s| s.column_count()).unwrap_or(0);
             let columns: Vec<ColumnMeta> = (0..col_count)
                 .map(|i| ColumnMeta {
@@ -316,12 +417,7 @@ impl DbSession for DuckDbSession {
             let mut out_rows = Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));
             let mut has_more = false;
             let mut stepped = 0usize;
-            while let Some(row) = rows.next().map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })? {
+            while let Some(row) = rows.next().map_err(query_failed)? {
                 stepped += 1;
                 if stepped.is_multiple_of(256) && cancel.is_cancelled() {
                     return Err(DbError::Cancelled);
@@ -333,10 +429,7 @@ impl DbSession for DuckDbSession {
                     }
                 }
                 let vals = (0..col_count)
-                    .map(|i| {
-                        duck_val_to_db_value(row.get_ref(i).unwrap_or(ValueRef::Null))
-                            .into_grid_preview()
-                    })
+                    .map(|i| duck_val_to_db_value(row.get_ref(i).unwrap_or(ValueRef::Null), grid))
                     .collect();
                 out_rows.push(vals);
             }
@@ -353,33 +446,42 @@ impl DbSession for DuckDbSession {
             }])
         })
         .await
-        .map_err(|e| DbError::Internal(e.to_string()))?
+        .map_err(|e| DbError::Internal(e.to_string()));
+        watcher.abort();
+        res?
     }
 
     async fn execute_transaction(
         &self,
         statements: &[String],
-        cancel: CancellationToken,
+        _cancel: CancellationToken,
     ) -> DbResult<u64> {
         if self.read_only {
             return Err(DbError::ReadOnly);
         }
-        self.execute_statement("BEGIN TRANSACTION", cancel.clone(), FetchLimits::default())
-            .await?;
-        for stmt in statements {
-            if let Err(err) = self
-                .execute_statement(stmt, cancel.clone(), FetchLimits::default())
-                .await
-            {
-                let _ = self
-                    .execute_statement("ROLLBACK", cancel.clone(), FetchLimits::default())
-                    .await;
-                return Err(err);
+        self.structure_cache.clear();
+        let conn = Arc::clone(&self.conn);
+        let stmts = statements.to_vec();
+        // One blocking task + one lock for the whole batch (other requests can no
+        // longer interleave between BEGIN and COMMIT); real affected-row counts.
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+            let tx = guard.transaction().map_err(query_failed)?;
+            let mut total = 0u64;
+            for sql in &stmts {
+                let n = tx.execute(sql, []).map_err(|e| DbError::QueryFailed {
+                    message: e.to_string(),
+                    line: None,
+                    col: None,
+                    detail: Some(sql.clone()),
+                })?;
+                total += n as u64;
             }
-        }
-        self.execute_statement("COMMIT", cancel, FetchLimits::default())
-            .await?;
-        Ok(statements.len() as u64)
+            tx.commit().map_err(query_failed)?;
+            Ok(total)
+        })
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?
     }
 
     async fn query_table_page(
@@ -406,6 +508,7 @@ impl DbSession for DuckDbSession {
                 cancel.clone(),
                 FetchLimits {
                     max_rows: Some(fetch_limit),
+                    ..Default::default()
                 },
             )
             .await?
@@ -413,9 +516,9 @@ impl DbSession for DuckDbSession {
             .unwrap_or_else(empty_query_result);
         trim_page_sentinel(&mut page, request.limit);
 
-        // PK / FK annotations make the grid editable (they were never set for DuckDB).
+        // PK annotations make the grid editable (cached: not re-read on every page).
         if let Ok(structure) = self
-            .get_table_structure(request.schema.as_deref(), &request.table)
+            .cached_table_structure(request.schema.as_deref(), &request.table)
             .await
         {
             annotate_columns(&mut page.columns, &structure, true);
@@ -431,7 +534,7 @@ impl DbSession for DuckDbSession {
                     request.schema.as_deref(),
                     &request.table,
                     where_clause,
-                    true,
+                    effective_mode == CountMode::Exact,
                     3_000,
                     cancel,
                 )
@@ -449,26 +552,84 @@ impl DbSession for DuckDbSession {
         schema: Option<&str>,
         table: &str,
         where_clause: Option<&str>,
-        _exact: bool,
-        _timeout_ms: u64,
+        exact: bool,
+        timeout_ms: u64,
         cancel: CancellationToken,
     ) -> DbResult<TableCountResult> {
         let start = Instant::now();
+        let has_filter = where_clause.is_some_and(|w| !w.trim().is_empty());
+        if !exact && has_filter {
+            return Ok(TableCountResult {
+                count: None,
+                estimated: true,
+                timed_out: false,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            });
+        }
         let count_sql = build_count_sql(schema, table, where_clause, SqlDialect::DuckDb);
-        let res = self
-            .execute_statement(&count_sql, cancel, FetchLimits { max_rows: Some(1) })
-            .await?;
-        let count = res
-            .first()
-            .and_then(|r| r.rows.first())
-            .and_then(|row| row.first())
-            .and_then(|v| v.to_display_string().parse::<u64>().ok());
-        Ok(TableCountResult {
-            count,
-            estimated: false,
-            timed_out: false,
-            elapsed_ms: start.elapsed().as_millis() as u64,
-        })
+        let estimate_key =
+            (!exact).then(|| (schema.unwrap_or("main").to_string(), table.to_string()));
+        let conn = Arc::clone(&self.conn);
+        let interrupt = Arc::clone(&self.interrupt);
+        let timeout_clamped = timeout_ms.clamp(200, 30_000);
+        // The timer starts once the blocking task holds the connection, so it can
+        // only ever interrupt the COUNT, never a user query still running.
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let timer = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                if locked_rx.await.is_err() {
+                    return;
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => interrupt.interrupt(),
+                    _ = tokio::time::sleep(Duration::from_millis(timeout_clamped)) => interrupt.interrupt(),
+                }
+            }
+        });
+
+        let res =
+            tokio::task::spawn_blocking(move || -> DbResult<Result<(i64, bool), duckdb::Error>> {
+                let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+                if let Some((schema, table)) = estimate_key {
+                    // Catalog estimate: no scan (exact for most tables in practice).
+                    let est = guard
+                        .query_row(
+                            "SELECT estimated_size FROM duckdb_tables() \
+                             WHERE schema_name = ? AND table_name = ? LIMIT 1",
+                            [&schema, &table],
+                            |r| r.get::<_, Option<i64>>(0),
+                        )
+                        .ok()
+                        .flatten();
+                    if let Some(n) = est {
+                        return Ok(Ok((n, true)));
+                    }
+                }
+                let _ = locked_tx.send(());
+                Ok(guard
+                    .query_row(&count_sql, [], |r| r.get::<_, i64>(0))
+                    .map(|n| (n, false)))
+            })
+            .await
+            .map_err(|e| DbError::Internal(e.to_string()))??;
+        timer.abort();
+
+        match res {
+            Ok((n, estimated)) => Ok(TableCountResult {
+                count: Some(n.max(0) as u64),
+                estimated,
+                timed_out: false,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            }),
+            Err(e) if is_interrupted(&e) => Ok(TableCountResult {
+                count: None,
+                estimated: false,
+                timed_out: true,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            }),
+            Err(e) => Err(query_failed(e)),
+        }
     }
 
     async fn explain(&self, sql: &str, cancel: CancellationToken) -> DbResult<ExplainResult> {
@@ -496,5 +657,144 @@ impl DbSession for DuckDbSession {
             plan,
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn memory_session() -> Arc<dyn DbSession> {
+        let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "t",
+            "name": "t",
+            "engine": "duckDb",
+            "filePath": ":memory:",
+            "createdAt": "",
+            "updatedAt": ""
+        }))
+        .expect("config");
+        DuckDbDriver.connect(&config).await.expect("connect")
+    }
+
+    async fn exec(session: &Arc<dyn DbSession>, sql: &str) -> Vec<QueryResult> {
+        session
+            .execute_statement(sql, CancellationToken::new(), FetchLimits::default())
+            .await
+            .expect(sql)
+    }
+
+    #[tokio::test]
+    async fn streaming_stops_at_max_rows() {
+        let s = memory_session().await;
+        let res = s
+            .execute_statement(
+                "SELECT range AS i FROM range(100000000)",
+                CancellationToken::new(),
+                FetchLimits {
+                    max_rows: Some(101),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("query");
+        assert_eq!(res[0].rows.len(), 101);
+        assert!(res[0].has_more);
+        assert_eq!(res[0].columns[0].name, "i");
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_running_query() {
+        let s = memory_session().await;
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            c2.cancel();
+        });
+        let started = Instant::now();
+        let res = s
+            .execute_statement(
+                "SELECT count(*) FROM range(10000000000) a",
+                cancel,
+                FetchLimits::default(),
+            )
+            .await;
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // The connection is still usable afterwards.
+        exec(&s, "SELECT 1").await;
+    }
+
+    #[tokio::test]
+    async fn schema_cache_counts_and_transaction() {
+        let s = memory_session().await;
+        exec(
+            &s,
+            "CREATE TABLE t (a INT, b VARCHAR, c INT, PRIMARY KEY (a, b))",
+        )
+        .await;
+        exec(&s, "CREATE TABLE u (x INT)").await;
+        let affected = s
+            .execute_transaction(
+                &[
+                    "INSERT INTO t VALUES (1, 'x', 1), (2, 'y', 2), (3, 'z', 3)".into(),
+                    "UPDATE t SET c = 0 WHERE a < 3".into(),
+                ],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("tx");
+        assert_eq!(affected, 5);
+
+        let cache = s.build_schema_cache(None).await.expect("cache");
+        let t = cache.tables.iter().find(|t| t.name == "t").expect("t");
+        let pk: Vec<_> = t
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.is_primary_key))
+            .collect();
+        assert_eq!(pk, [("a", true), ("b", true), ("c", false)]);
+
+        let st = s.get_table_structure(None, "t").await.expect("structure");
+        assert_eq!(
+            st.primary_key.map(|p| p.columns),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+
+        let tok = CancellationToken::new;
+        let est = s
+            .count_table_rows(None, "t", None, false, 3_000, tok())
+            .await
+            .expect("estimate");
+        assert_eq!(est.count, Some(3));
+        let filtered = s
+            .count_table_rows(None, "t", Some("c = 0"), false, 3_000, tok())
+            .await
+            .expect("filtered");
+        assert_eq!(filtered.count, None);
+        let exact = s
+            .count_table_rows(None, "t", Some("c = 0"), true, 3_000, tok())
+            .await
+            .expect("exact");
+        assert_eq!((exact.count, exact.estimated), (Some(2), false));
+    }
+
+    #[tokio::test]
+    async fn failed_transaction_rolls_back() {
+        let s = memory_session().await;
+        exec(&s, "CREATE TABLE t (a INT PRIMARY KEY)").await;
+        let err = s
+            .execute_transaction(
+                &[
+                    "INSERT INTO t VALUES (1)".into(),
+                    "INSERT INTO t VALUES (1)".into(),
+                ],
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(err.is_err());
+        let res = exec(&s, "SELECT count(*) FROM t").await;
+        assert_eq!(res[0].rows[0][0], DbValue::int64(0));
     }
 }
