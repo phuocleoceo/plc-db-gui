@@ -1722,6 +1722,16 @@ impl Connection {
             let msg_type = buf.read_u8()?;
 
             match msg_type {
+                // Warning (15)
+                x if x == MessageType::Warning as u8 => {
+                    skip_warning_info(&mut buf)?;
+                }
+
+                // Server-side piggyback (23)
+                x if x == MessageType::ServerSidePiggyback as u8 => {
+                    skip_server_side_piggyback(&mut buf)?;
+                }
+
                 // Error (4) - may contain error or success info
                 x if x == MessageType::Error as u8 => {
                     let (error_code, error_msg, _cid, row_count) = self.parse_error_info_with_rowcount(&mut buf, ttc_field_version)?;
@@ -1760,8 +1770,15 @@ impl Connection {
                     end_of_response = true;
                 }
 
-                _ => {
-                    // Unknown message type - continue processing
+                other => {
+                    // Reading on byte by byte would parse message bodies as
+                    // message headers and fail later with a misleading error
+                    // (e.g. "invalid length indicator"). Same as the official
+                    // thin drivers: stop with the real cause.
+                    return Err(Error::Protocol(format!(
+                        "unexpected TTC message type {other} at offset {}",
+                        buf.position() - 1
+                    )));
                 }
             }
         }
@@ -1993,6 +2010,16 @@ impl Connection {
             let msg_type = buf.read_u8()?;
 
             match msg_type {
+                // Warning (15)
+                x if x == MessageType::Warning as u8 => {
+                    skip_warning_info(&mut buf)?;
+                }
+
+                // Server-side piggyback (23)
+                x if x == MessageType::ServerSidePiggyback as u8 => {
+                    skip_server_side_piggyback(&mut buf)?;
+                }
+
                 x if x == MessageType::RowHeader as u8 => {
                     // Skip row header metadata (per Python's _process_row_header)
                     buf.skip(1)?; // flags
@@ -2693,6 +2720,16 @@ impl Connection {
             let msg_type = buf.read_u8()?;
 
             match msg_type {
+                // Warning (15)
+                x if x == MessageType::Warning as u8 => {
+                    skip_warning_info(&mut buf)?;
+                }
+
+                // Server-side piggyback (23)
+                x if x == MessageType::ServerSidePiggyback as u8 => {
+                    skip_server_side_piggyback(&mut buf)?;
+                }
+
                 // DescribeInfo (16) - column metadata
                 x if x == MessageType::DescribeInfo as u8 => {
                     // Skip chunked bytes first
@@ -2815,6 +2852,16 @@ impl Connection {
             let msg_type = buf.read_u8()?;
 
             match msg_type {
+                // Warning (15)
+                x if x == MessageType::Warning as u8 => {
+                    skip_warning_info(&mut buf)?;
+                }
+
+                // Server-side piggyback (23)
+                x if x == MessageType::ServerSidePiggyback as u8 => {
+                    skip_server_side_piggyback(&mut buf)?;
+                }
+
                 // IoVector (11) - bind directions from server
                 x if x == MessageType::IoVector as u8 => {
                     let (indices, cols) = self.parse_io_vector(&mut buf, params)?;
@@ -3052,43 +3099,7 @@ impl Connection {
         buf: &mut ReadBuffer,
         want_row_counts: bool,
     ) -> Result<Option<Vec<u64>>> {
-        // Per Python's _process_return_parameters
-        let num_params = buf.read_ub2()?;  // al8o4l (ignored)
-        for _ in 0..num_params {
-            buf.skip_ub4()?;
-        }
-
-        let al8txl = buf.read_ub2()?;  // al8txl (ignored)
-        if al8txl > 0 {
-            buf.skip(al8txl as usize)?;
-        }
-
-        // num key/value pairs - skip for now
-        let num_pairs = buf.read_ub2()?;
-        for _ in 0..num_pairs {
-            buf.read_bytes_with_length()?;  // text value
-            buf.read_bytes_with_length()?;  // binary value
-            buf.skip_ub2()?;  // keyword num
-        }
-
-        // registration
-        let num_bytes = buf.read_ub2()?;
-        if num_bytes > 0 {
-            buf.skip(num_bytes as usize)?;
-        }
-
-        // If arraydmlrowcounts was requested, parse the row counts
-        if want_row_counts && buf.remaining() >= 4 {
-            let num_rows = buf.read_ub4()? as usize;
-            let mut row_counts = Vec::with_capacity(num_rows);
-            for _ in 0..num_rows {
-                let count = buf.read_ub8()?;
-                row_counts.push(count);
-            }
-            Ok(Some(row_counts))
-        } else {
-            Ok(None)
-        }
+        parse_return_parameters_body(buf, want_row_counts)
     }
 
     /// Parse a single row of data
@@ -3679,6 +3690,16 @@ impl Connection {
             let msg_type = buf.read_u8()?;
 
             match msg_type {
+                // Warning (15)
+                x if x == MessageType::Warning as u8 => {
+                    skip_warning_info(&mut buf)?;
+                }
+
+                // Server-side piggyback (23)
+                x if x == MessageType::ServerSidePiggyback as u8 => {
+                    skip_server_side_piggyback(&mut buf)?;
+                }
+
                 // Error (4) - may contain error or success info
                 x if x == MessageType::Error as u8 => {
                     let (error_code, error_msg, cid, row_count) = self.parse_error_info_with_rowcount(&mut buf, ttc_field_version)?;
@@ -3719,8 +3740,15 @@ impl Connection {
                     end_of_response = true;
                 }
 
-                _ => {
-                    // Unknown message type - continue processing
+                other => {
+                    // Reading on byte by byte would parse message bodies as
+                    // message headers and fail later with a misleading error
+                    // (e.g. "invalid length indicator"). Same as the official
+                    // thin drivers: stop with the real cause.
+                    return Err(Error::Protocol(format!(
+                        "unexpected TTC message type {other} at offset {}",
+                        buf.position() - 1
+                    )));
                 }
             }
         }
@@ -5351,6 +5379,164 @@ fn oracle_type_from_name(type_name: &str) -> crate::constants::OracleType {
     }
 }
 
+/// Parse return parameters (TNS_MSG_TYPE_PARAMETER = 8).
+fn parse_return_parameters_body(
+    buf: &mut ReadBuffer,
+    want_row_counts: bool,
+) -> Result<Option<Vec<u64>>> {
+    // Per Python's _process_return_parameters
+    let num_params = buf.read_ub2()?; // al8o4l (ignored)
+    for _ in 0..num_params {
+        buf.skip_ub4()?;
+    }
+
+    let al8txl = buf.read_ub2()?; // al8txl (ignored)
+    if al8txl > 0 {
+        buf.skip(al8txl as usize)?;
+    }
+
+    // num key/value pairs (sent e.g. after ALTER SESSION changes NLS settings
+    // or CURRENT_SCHEMA)
+    let num_pairs = buf.read_ub2()?;
+    skip_keyword_value_pairs(buf, num_pairs as u32)?;
+
+    // registration
+    let num_bytes = buf.read_ub2()?;
+    if num_bytes > 0 {
+        buf.skip(num_bytes as usize)?;
+    }
+
+    // If arraydmlrowcounts was requested, parse the row counts
+    if want_row_counts && buf.remaining() >= 4 {
+        let num_rows = buf.read_ub4()? as usize;
+        let mut row_counts = Vec::with_capacity(num_rows);
+        for _ in 0..num_rows {
+            let count = buf.read_ub8()?;
+            row_counts.push(count);
+        }
+        Ok(Some(row_counts))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Skip `num_pairs` keyword/value pairs. Each is a UB2 text length followed by
+/// the length-prefixed text when non-zero, a UB2 binary length followed by the
+/// length-prefixed bytes when non-zero, then the UB2 keyword number. Matches
+/// python-oracledb `_process_keyword_value_pairs` / node-oracledb
+/// `processReturnParameter`.
+fn skip_keyword_value_pairs(buf: &mut ReadBuffer, num_pairs: u32) -> Result<()> {
+    for _ in 0..num_pairs {
+        if buf.read_ub2()? > 0 {
+            buf.read_bytes_with_length()?; // text value
+        }
+        if buf.read_ub2()? > 0 {
+            buf.skip_raw_bytes_chunked()?; // binary value
+        }
+        buf.skip_ub2()?; // keyword num
+    }
+    Ok(())
+}
+
+/// Skip a warning message body (TNS_MSG_TYPE_WARNING = 15). Matches
+/// node-oracledb `processWarningInfo`.
+fn skip_warning_info(buf: &mut ReadBuffer) -> Result<()> {
+    let error_num = buf.read_ub2()?; // warning number
+    let num_bytes = buf.read_ub2()?; // length of warning message
+    buf.skip_ub2()?; // flags
+    if error_num != 0 && num_bytes > 0 {
+        buf.read_bytes_with_length()?; // message
+    }
+    Ok(())
+}
+
+/// Server-side piggyback op codes (python-oracledb / node-oracledb constants).
+mod server_piggyback {
+    pub const QUERY_CACHE_INVALIDATION: u8 = 1;
+    pub const OS_PID_MTS: u8 = 2;
+    pub const TRACE_EVENT: u8 = 3;
+    pub const SESS_RET: u8 = 4;
+    pub const SYNC: u8 = 5;
+    pub const LTXID: u8 = 7;
+    pub const AC_REPLAY_CONTEXT: u8 = 8;
+    pub const EXT_SYNC: u8 = 9;
+    pub const SESS_SIGNATURE: u8 = 10;
+}
+
+/// Skip a server-side piggyback message body (TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK
+/// = 23), sent e.g. when session state changes or over shared server / DRCP.
+/// Matches node-oracledb `processServerSidePiggyBack`.
+fn skip_server_side_piggyback(buf: &mut ReadBuffer) -> Result<()> {
+    use server_piggyback::*;
+    let opcode = buf.read_u8()?;
+    match opcode {
+        LTXID => {
+            if buf.read_ub4()? > 0 {
+                buf.read_bytes_with_length()?;
+            }
+        }
+        QUERY_CACHE_INVALIDATION | TRACE_EVENT => {}
+        OS_PID_MTS => {
+            let num_dtys = buf.read_ub2()?;
+            buf.skip_ub1()?;
+            buf.skip(num_dtys as usize)?;
+        }
+        SYNC => {
+            buf.skip_ub2()?; // number of DTYs
+            buf.skip_ub1()?; // length of DTYs
+            let num_elements = buf.read_ub4()?;
+            buf.skip(1)?; // length
+            skip_keyword_value_pairs(buf, num_elements)?;
+            buf.skip_ub4()?; // overall flags
+        }
+        EXT_SYNC => {
+            buf.skip_ub2()?;
+            buf.skip_ub1()?;
+        }
+        AC_REPLAY_CONTEXT => {
+            buf.skip_ub2()?; // number of DTYs
+            buf.skip_ub1()?; // length of DTYs
+            buf.skip_ub4()?; // flags
+            buf.skip_ub4()?; // error code
+            buf.skip_ub1()?; // queue
+            if buf.read_ub4()? > 0 {
+                buf.skip_raw_bytes_chunked()?; // replay context
+            }
+        }
+        SESS_RET => {
+            buf.skip_ub2()?;
+            buf.skip_ub1()?;
+            let num_elements = buf.read_ub2()?;
+            if num_elements > 0 {
+                buf.skip_ub1()?;
+                for _ in 0..num_elements {
+                    if buf.read_ub2()? > 0 {
+                        buf.skip_raw_bytes_chunked()?; // key
+                    }
+                    if buf.read_ub2()? > 0 {
+                        buf.skip_raw_bytes_chunked()?; // value
+                    }
+                    buf.skip_ub2()?; // flags
+                }
+            }
+            buf.skip_ub4()?; // session flags
+            buf.skip_ub4()?; // session id
+            buf.skip_ub2()?; // serial number
+        }
+        SESS_SIGNATURE => {
+            buf.skip_ub2()?; // number of dtys
+            buf.skip_ub1()?; // length of dty
+            buf.skip_ub8()?; // signature flags
+            buf.skip_ub8()?; // client signature
+            buf.skip_ub8()?; // server signature
+        }
+        _ => {
+            return Err(Error::Protocol(format!("unknown server-side piggyback op code {opcode}")));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5442,5 +5628,161 @@ mod tests {
 
         let collected: Vec<Row> = result.into_iter().collect();
         assert_eq!(collected.len(), 2);
+    }
+}
+
+/// Wire-format tests for TTC message bodies, built byte-for-byte after
+/// python-oracledb / node-oracledb (thin mode).
+#[cfg(test)]
+mod ttc_message_tests {
+    use super::*;
+
+    /// TNS UB2 encoding: length byte (0, 1 or 2) then big-endian value bytes.
+    fn ub2(v: u16) -> Vec<u8> {
+        match v {
+            0 => vec![0],
+            1..=255 => vec![1, v as u8],
+            _ => vec![2, (v >> 8) as u8, v as u8],
+        }
+    }
+
+    /// One keyword/value pair as the server sends it: UB2 text length, then the
+    /// length-prefixed text; UB2 binary length, then the length-prefixed bytes;
+    /// then the UB2 keyword number.
+    fn kv_pair(text: &str, binary: &[u8], keyword: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(ub2(text.len() as u16));
+        if !text.is_empty() {
+            out.push(text.len() as u8);
+            out.extend(text.as_bytes());
+        }
+        out.extend(ub2(binary.len() as u16));
+        if !binary.is_empty() {
+            out.push(binary.len() as u8);
+            out.extend(binary);
+        }
+        out.extend(ub2(keyword));
+        out
+    }
+
+    /// Return-parameter body (after the message type byte) with the given pairs.
+    fn return_params(pairs: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(ub2(0)); // al8o4l
+        out.extend(ub2(0)); // al8txl
+        out.extend(ub2(pairs.len() as u16));
+        for p in pairs {
+            out.extend(p);
+        }
+        out.extend(ub2(0)); // registration
+        out
+    }
+
+    #[test]
+    fn return_parameters_consume_keyword_value_pairs_exactly() {
+        // What `ALTER SESSION SET NLS_DATE_FORMAT … NLS_TIMESTAMP_FORMAT …
+        // NLS_TIMESTAMP_TZ_FORMAT …` can bring back: one pair per changed setting.
+        let mut payload = return_params(&[
+            kv_pair("YYYY-MM-DD HH24:MI:SS", &[], 7),
+            kv_pair("YYYY-MM-DD HH24:MI:SS.FF6", &[], 8),
+            kv_pair("YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM", &[], 300),
+        ]);
+        payload.push(MessageType::EndOfResponse as u8);
+
+        let mut buf = ReadBuffer::from_slice(&payload);
+        let counts = parse_return_parameters_body(&mut buf, false).unwrap();
+        assert!(counts.is_none());
+        assert_eq!(buf.remaining_bytes(), &[MessageType::EndOfResponse as u8]);
+    }
+
+    #[test]
+    fn return_parameters_with_binary_value_and_current_schema() {
+        let mut payload = return_params(&[
+            kv_pair("HR", &[], 168),             // CURRENT_SCHEMA
+            kv_pair("", &[0xde, 0xad, 0xbe], 9), // binary-only value
+        ]);
+        payload.push(MessageType::EndOfResponse as u8);
+
+        let mut buf = ReadBuffer::from_slice(&payload);
+        parse_return_parameters_body(&mut buf, false).unwrap();
+        assert_eq!(buf.remaining_bytes(), &[MessageType::EndOfResponse as u8]);
+    }
+
+    /// TNS UB4 encoding: length byte (0-4) then big-endian value bytes.
+    fn ub4(v: u32) -> Vec<u8> {
+        let bytes = v.to_be_bytes();
+        let skip = bytes.iter().take_while(|b| **b == 0).count();
+        let mut out = vec![(4 - skip) as u8];
+        out.extend(&bytes[skip..]);
+        out
+    }
+
+    #[test]
+    fn warning_info_with_message_is_skipped() {
+        let msg = "ORA-28002: the password will expire within 7 days";
+        let mut payload = Vec::new();
+        payload.extend(ub2(28002)); // warning number
+        payload.extend(ub2(msg.len() as u16)); // message length
+        payload.extend(ub2(0)); // flags
+        payload.push(msg.len() as u8);
+        payload.extend(msg.as_bytes());
+        payload.push(MessageType::EndOfResponse as u8);
+
+        let mut buf = ReadBuffer::from_slice(&payload);
+        skip_warning_info(&mut buf).unwrap();
+        assert_eq!(buf.remaining_bytes(), &[MessageType::EndOfResponse as u8]);
+    }
+
+    #[test]
+    fn piggyback_sess_ret_is_skipped() {
+        let mut payload = vec![server_piggyback::SESS_RET];
+        payload.extend(ub2(1)); // DTYs
+        payload.push(1); // length of DTYs
+        payload.extend(ub2(2)); // num elements
+        payload.push(1); // skipped ub1
+        for (k, v) in [("NLS_DATE_FORMAT", "YYYY-MM-DD"), ("NLS_SORT", "")] {
+            payload.extend(ub2(k.len() as u16));
+            payload.push(k.len() as u8);
+            payload.extend(k.as_bytes());
+            payload.extend(ub2(v.len() as u16));
+            if !v.is_empty() {
+                payload.push(v.len() as u8);
+                payload.extend(v.as_bytes());
+            }
+            payload.extend(ub2(0)); // flags
+        }
+        payload.extend(ub4(0x20)); // session flags
+        payload.extend(ub4(1234)); // session id
+        payload.extend(ub2(56789)); // serial number
+        payload.push(MessageType::Error as u8);
+
+        let mut buf = ReadBuffer::from_slice(&payload);
+        skip_server_side_piggyback(&mut buf).unwrap();
+        assert_eq!(buf.remaining_bytes(), &[MessageType::Error as u8]);
+    }
+
+    #[test]
+    fn piggyback_os_pid_mts_and_ltxid_are_skipped() {
+        let mut payload = vec![server_piggyback::OS_PID_MTS];
+        payload.extend(ub2(3)); // num DTYs
+        payload.push(3); // length
+        payload.extend([0xaa, 0xbb, 0xcc]);
+        payload.push(server_piggyback::LTXID);
+        payload.extend(ub4(4));
+        payload.push(4);
+        payload.extend([1, 2, 3, 4]);
+        payload.push(MessageType::Error as u8);
+
+        let mut buf = ReadBuffer::from_slice(&payload);
+        skip_server_side_piggyback(&mut buf).unwrap();
+        skip_server_side_piggyback(&mut buf).unwrap();
+        assert_eq!(buf.remaining_bytes(), &[MessageType::Error as u8]);
+    }
+
+    #[test]
+    fn piggyback_unknown_opcode_is_an_error() {
+        let payload = [0x63u8, 0, 0];
+        let mut buf = ReadBuffer::from_slice(&payload);
+        assert!(skip_server_side_piggyback(&mut buf).is_err());
     }
 }

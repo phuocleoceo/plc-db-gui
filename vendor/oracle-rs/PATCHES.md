@@ -32,3 +32,28 @@ passes `min(max_rows + 1, 2000)`.
 Note (not changed): `query` / `fetch_more` read a single TNS packet per
 response (`receive()`, not `receive_response()`); the larger prefetch has the
 same exposure as the existing 2000-row `fetch_more` batches.
+
+## 3. Keyword/value pairs, warnings and server-side piggybacks
+
+`parse_return_parameters_internal` read each keyword/value pair of a return
+parameter message (TNS_MSG_TYPE_PARAMETER, 8) as two length-prefixed byte
+strings plus a UB2. The server sends a UB2 length before each of the text and
+binary values (python-oracledb `_process_keyword_value_pairs`, node-oracledb
+`MessageWithData.processReturnParameter`). The server sends such pairs when
+session state changes, e.g. after `ALTER SESSION SET NLS_DATE_FORMAT …` or
+`ALTER SESSION SET CURRENT_SCHEMA = …`. From the second pair on, the parser was
+misaligned, so connecting failed on plc-db-drivers' post-login `ALTER SESSION`
+with `invalid length indicator: N`.
+
+Also:
+- Warning (15) and server-side piggyback (23) messages were not handled in any
+  response loop. New `skip_warning_info` / `skip_server_side_piggyback` follow
+  node-oracledb `processWarningInfo` / `processServerSidePiggyBack` and are
+  wired into the batch, fetch, query, PL/SQL and DML response loops. (The LOB
+  response loops are unchanged.)
+- The DML and batch response loops skipped one byte on an unknown message type
+  and read on, which turned the message body into garbage headers. They now
+  return `Error::Protocol("unexpected TTC message type …")`, like
+  python-oracledb / node-oracledb.
+
+Wire-format unit tests: `connection::ttc_message_tests`.
