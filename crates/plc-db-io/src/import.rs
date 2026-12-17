@@ -198,6 +198,201 @@ fn json_val_to_db_value(v: Option<&serde_json::Value>) -> DbValue {
     }
 }
 
+/// A batch of parsed rows plus how far into the file the reader has got.
+struct ImportBatch {
+    rows: Vec<Vec<DbValue>>,
+    bytes_read: u64,
+}
+
+struct ReaderConfig {
+    path: String,
+    format: ImportFormat,
+    source_columns: Vec<String>,
+    batch_size: usize,
+}
+
+/// Collects rows into batches and ships them to the importer. `push` returns
+/// `false` once the importer has gone away (cancelled / failed).
+struct BatchSender<'a> {
+    tx: &'a tokio::sync::mpsc::Sender<DbResult<ImportBatch>>,
+    rows: Vec<Vec<DbValue>>,
+    batch_size: usize,
+}
+
+impl BatchSender<'_> {
+    fn push(&mut self, row: Vec<DbValue>, bytes_read: u64) -> bool {
+        self.rows.push(row);
+        if self.rows.len() >= self.batch_size {
+            return self.flush(bytes_read);
+        }
+        true
+    }
+
+    fn flush(&mut self, bytes_read: u64) -> bool {
+        if self.rows.is_empty() {
+            return true;
+        }
+        let rows = std::mem::replace(&mut self.rows, Vec::with_capacity(self.batch_size));
+        self.tx
+            .blocking_send(Ok(ImportBatch { rows, bytes_read }))
+            .is_ok()
+    }
+}
+
+fn json_obj_row(obj: &serde_json::Map<String, serde_json::Value>, cols: &[String]) -> Vec<DbValue> {
+    cols.iter()
+        .map(|c| json_val_to_db_value(obj.get(c)))
+        .collect()
+}
+
+/// Runs on a blocking thread: parses `cfg.path` and streams batches into `tx`.
+fn read_import_file(
+    cfg: &ReaderConfig,
+    tx: &tokio::sync::mpsc::Sender<DbResult<ImportBatch>>,
+) -> DbResult<()> {
+    let mut out = BatchSender {
+        tx,
+        rows: Vec::with_capacity(cfg.batch_size),
+        batch_size: cfg.batch_size,
+    };
+    let text_cell = |s: Option<&str>| match s {
+        None | Some("") => DbValue::Null,
+        Some(s) => DbValue::Text(s.to_string()),
+    };
+
+    match cfg.format {
+        ImportFormat::Csv => {
+            let mut rdr = csv::ReaderBuilder::new()
+                .has_headers(true)
+                .from_path(&cfg.path)
+                .map_err(|e| DbError::Io(e.to_string()))?;
+            let headers: Vec<String> = rdr
+                .headers()
+                .map_err(|e| DbError::Io(e.to_string()))?
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let col_indices: Vec<Option<usize>> = cfg
+                .source_columns
+                .iter()
+                .map(|c| headers.iter().position(|h| h == c))
+                .collect();
+            let mut rec = csv::StringRecord::new();
+            while rdr
+                .read_record(&mut rec)
+                .map_err(|e| DbError::Io(e.to_string()))?
+            {
+                let vals = col_indices
+                    .iter()
+                    .map(|idx| text_cell(idx.and_then(|i| rec.get(i))))
+                    .collect();
+                if !out.push(vals, rdr.position().byte()) {
+                    return Ok(());
+                }
+            }
+            out.flush(rdr.position().byte());
+        }
+        ImportFormat::Ndjson => {
+            let reader = BufReader::with_capacity(256 * 1024, File::open(&cfg.path)?);
+            let mut read = 0u64;
+            for line in reader.lines() {
+                let line = line?;
+                read += line.len() as u64 + 1;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let val: serde_json::Value = serde_json::from_str(&line)?;
+                if let Some(obj) = val.as_object() {
+                    if !out.push(json_obj_row(obj, &cfg.source_columns), read) {
+                        return Ok(());
+                    }
+                }
+            }
+            out.flush(read);
+        }
+        ImportFormat::Json => {
+            // Visit the top-level array one element at a time instead of
+            // building a `serde_json::Value` for the whole document.
+            use serde::de::{Deserializer as _, SeqAccess, Visitor};
+            struct ArrayVisitor<'a, 'b> {
+                out: &'a mut BatchSender<'b>,
+                cols: &'a [String],
+            }
+            impl<'de> Visitor<'de> for ArrayVisitor<'_, '_> {
+                type Value = ();
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a top-level JSON array")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                    while let Some(item) = seq.next_element::<serde_json::Value>()? {
+                        if let Some(obj) = item.as_object() {
+                            // Byte position is unknown mid-stream: report 0 and
+                            // let the final flush report the whole file.
+                            if !self.out.push(json_obj_row(obj, self.cols), 0) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            let file = BufReader::with_capacity(256 * 1024, File::open(&cfg.path)?);
+            let total = std::fs::metadata(&cfg.path)?.len();
+            let mut de = serde_json::Deserializer::from_reader(file);
+            de.deserialize_seq(ArrayVisitor {
+                out: &mut out,
+                cols: &cfg.source_columns,
+            })
+            .map_err(|e| DbError::Io(format!("Expected top-level JSON array: {e}")))?;
+            out.flush(total);
+        }
+        ImportFormat::Xlsx => {
+            let mut wb = open_workbook_auto(&cfg.path).map_err(|e| DbError::Io(e.to_string()))?;
+            let sheet_name = wb
+                .sheet_names()
+                .first()
+                .cloned()
+                .ok_or_else(|| DbError::Io("XLSX has no sheets".into()))?;
+            let range = wb
+                .worksheet_range(&sheet_name)
+                .map_err(|e| DbError::Io(e.to_string()))?;
+            let mut iter = range.rows();
+            let headers: Vec<String> = iter
+                .next()
+                .map(|r| r.iter().map(ToString::to_string).collect())
+                .unwrap_or_default();
+            let col_indices: Vec<Option<usize>> = cfg
+                .source_columns
+                .iter()
+                .map(|c| headers.iter().position(|h| h == c))
+                .collect();
+            let total = std::fs::metadata(&cfg.path)?.len();
+            let rows_total = range.height().max(1) as u64;
+            for (i, row) in iter.enumerate() {
+                let vals = col_indices
+                    .iter()
+                    .map(|idx| match idx.and_then(|i| row.get(i)) {
+                        None => DbValue::Null,
+                        Some(cell) => {
+                            let s = cell.to_string();
+                            if s.is_empty() {
+                                DbValue::Null
+                            } else {
+                                DbValue::Text(s)
+                            }
+                        }
+                    })
+                    .collect();
+                if !out.push(vals, total * (i as u64 + 2) / rows_total) {
+                    return Ok(());
+                }
+            }
+            out.flush(total);
+        }
+    }
+    Ok(())
+}
+
 /// Streams records from disk into the target database table in transactional batches.
 pub async fn import_streaming<F>(
     session: Arc<dyn DbSession>,
@@ -245,122 +440,34 @@ where
     let mut rows_processed = 0u64;
     let mut bytes_processed = 0u64;
 
-    // Collect rows via format-specific streaming iterator
-    let rows_data: Vec<Vec<DbValue>> = match request.format {
-        ImportFormat::Csv => {
-            let mut rdr = csv::ReaderBuilder::new()
-                .has_headers(true)
-                .from_path(&request.file_path)
-                .map_err(|e| DbError::Io(e.to_string()))?;
-            let headers: Vec<String> = rdr
-                .headers()
-                .map_err(|e| DbError::Io(e.to_string()))?
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            let col_indices: Vec<Option<usize>> = active_mappings
-                .iter()
-                .map(|m| headers.iter().position(|h| h == &m.source_column))
-                .collect();
-
-            let mut out = Vec::new();
-            for rec in rdr.records() {
-                let rec = rec.map_err(|e| DbError::Io(e.to_string()))?;
-                let vals = col_indices
-                    .iter()
-                    .map(|idx| match idx.and_then(|i| rec.get(i)) {
-                        None | Some("") => DbValue::Null,
-                        Some(s) => DbValue::Text(s.to_string()),
-                    })
-                    .collect();
-                out.push(vals);
-            }
-            out
-        }
-        ImportFormat::Ndjson => {
-            let file = File::open(&request.file_path)?;
-            let reader = BufReader::new(file);
-            let mut out = Vec::new();
-            for line in reader.lines() {
-                let line = line?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let val: serde_json::Value = serde_json::from_str(&line)?;
-                if let Some(obj) = val.as_object() {
-                    let vals = active_mappings
-                        .iter()
-                        .map(|m| json_val_to_db_value(obj.get(&m.source_column)))
-                        .collect();
-                    out.push(vals);
-                }
-            }
-            out
-        }
-        ImportFormat::Json => {
-            let raw = std::fs::read_to_string(&request.file_path)?;
-            let val: serde_json::Value = serde_json::from_str(&raw)?;
-            let arr = val
-                .as_array()
-                .ok_or_else(|| DbError::Io("Expected top-level JSON array".into()))?;
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                if let Some(obj) = item.as_object() {
-                    let vals = active_mappings
-                        .iter()
-                        .map(|m| json_val_to_db_value(obj.get(&m.source_column)))
-                        .collect();
-                    out.push(vals);
-                }
-            }
-            out
-        }
-        ImportFormat::Xlsx => {
-            let mut wb =
-                open_workbook_auto(&request.file_path).map_err(|e| DbError::Io(e.to_string()))?;
-            let sheet_name = wb
-                .sheet_names()
-                .first()
-                .cloned()
-                .ok_or_else(|| DbError::Io("XLSX has no sheets".into()))?;
-            let range = wb
-                .worksheet_range(&sheet_name)
-                .map_err(|e| DbError::Io(e.to_string()))?;
-            let mut iter = range.rows();
-            let headers: Vec<String> = iter
-                .next()
-                .map(|r| r.iter().map(ToString::to_string).collect())
-                .unwrap_or_default();
-            let col_indices: Vec<Option<usize>> = active_mappings
-                .iter()
-                .map(|m| headers.iter().position(|h| h == &m.source_column))
-                .collect();
-            let mut out = Vec::new();
-            for row in iter {
-                let vals = col_indices
-                    .iter()
-                    .map(|idx| match idx.and_then(|i| row.get(i)) {
-                        None => DbValue::Null,
-                        Some(cell) => {
-                            let s = cell.to_string();
-                            if s.is_empty() {
-                                DbValue::Null
-                            } else {
-                                DbValue::Text(s)
-                            }
-                        }
-                    })
-                    .collect();
-                out.push(vals);
-            }
-            out
-        }
+    // A blocking reader thread parses the file and hands over `batch_size`
+    // rows at a time through a small channel, so memory stays at a couple of
+    // batches whatever the file size (the whole file used to be materialised
+    // — 5-10x its size for JSON — and parsed on an async worker).
+    let source_columns: Vec<String> = active_mappings
+        .iter()
+        .map(|m| m.source_column.clone())
+        .collect();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<DbResult<ImportBatch>>(2);
+    let reader_cfg = ReaderConfig {
+        path: request.file_path.clone(),
+        format: request.format,
+        source_columns,
+        batch_size,
     };
+    let reader = tokio::task::spawn_blocking(move || {
+        let err_tx = tx.clone();
+        if let Err(e) = read_import_file(&reader_cfg, &tx) {
+            let _ = err_tx.blocking_send(Err(e));
+        }
+    });
 
     // U-44: Prefer native bulk import (`COPY FROM STDIN` on Postgres, batched multi-row INSERT on MySQL/MSSQL/SQLite)
-    let total_rows = rows_data.len().max(1) as u64;
-    for chunk in rows_data.chunks(batch_size) {
+    while let Some(batch) = rx.recv().await {
+        let batch = batch?;
+        let chunk = batch.rows.as_slice();
         if cancel.is_cancelled() {
+            drop(rx); // stops the reader at its next send
             let evt = IoProgressEvent {
                 job_id: request.job_id.clone(),
                 rows_processed,
@@ -420,7 +527,7 @@ where
         }
 
         rows_processed += chunk.len() as u64;
-        bytes_processed = (total_bytes * rows_processed) / total_rows;
+        bytes_processed = bytes_processed.max(batch.bytes_read.min(total_bytes));
 
         if last_emit.elapsed() >= Duration::from_millis(100) {
             on_progress(IoProgressEvent {
@@ -436,6 +543,9 @@ where
             last_emit = Instant::now();
         }
     }
+    reader
+        .await
+        .map_err(|e| DbError::Io(format!("Import reader failed: {e}")))?;
 
     let final_evt = IoProgressEvent {
         job_id: request.job_id.clone(),
@@ -452,4 +562,86 @@ where
     };
     on_progress(final_evt.clone());
     Ok(final_evt)
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    fn read_all(format: ImportFormat, contents: &str, batch_size: usize) -> Vec<Vec<Vec<DbValue>>> {
+        let path = std::env::temp_dir().join(format!(
+            "plc-import-test-{}-{:?}-{batch_size}",
+            std::process::id(),
+            format
+        ));
+        std::fs::write(&path, contents).unwrap();
+        let cfg = ReaderConfig {
+            path: path.to_string_lossy().into_owned(),
+            format,
+            source_columns: vec!["id".into(), "name".into()],
+            batch_size,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let reader = std::thread::spawn(move || read_import_file(&cfg, &tx).unwrap());
+        let mut batches = Vec::new();
+        while let Some(b) = rx.blocking_recv() {
+            batches.push(b.unwrap().rows);
+        }
+        reader.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        batches
+    }
+
+    #[test]
+    fn csv_is_read_in_batches_with_mapped_columns() {
+        let batches = read_all(ImportFormat::Csv, "name,id,extra\na,1,x\nb,2,y\n,3,z\n", 2);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(
+            batches[0][0],
+            vec![DbValue::Text("1".into()), DbValue::Text("a".into())]
+        );
+        assert_eq!(
+            batches[1][0],
+            vec![DbValue::Text("3".into()), DbValue::Null]
+        );
+    }
+
+    #[test]
+    fn json_array_is_streamed_element_by_element() {
+        let batches = read_all(
+            ImportFormat::Json,
+            r#"[{"id":1,"name":"a"},{"id":2},{"id":3,"name":null}]"#,
+            2,
+        );
+        let rows: Vec<_> = batches.into_iter().flatten().collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], vec![DbValue::int64(1), DbValue::Text("a".into())]);
+        assert_eq!(rows[1], vec![DbValue::int64(2), DbValue::Null]);
+    }
+
+    #[test]
+    fn ndjson_skips_blank_lines() {
+        let batches = read_all(
+            ImportFormat::Ndjson,
+            "{\"id\":1}\n\n{\"id\":2,\"name\":\"b\"}\n",
+            10,
+        );
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 2);
+    }
+
+    #[test]
+    fn json_rejects_non_array() {
+        let path = std::env::temp_dir().join(format!("plc-import-bad-{}", std::process::id()));
+        std::fs::write(&path, r#"{"id":1}"#).unwrap();
+        let cfg = ReaderConfig {
+            path: path.to_string_lossy().into_owned(),
+            format: ImportFormat::Json,
+            source_columns: vec!["id".into()],
+            batch_size: 10,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+        assert!(read_import_file(&cfg, &tx).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
 }

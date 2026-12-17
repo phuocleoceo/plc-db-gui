@@ -33,6 +33,14 @@
   --danger: #b91c1c;
   --warning: #b45309;
   --success: #15803d;
+  /* JSON syntax colours, shared by the JSON tree view and the JSON code editor */
+  --json-key: #0b5394;
+  --json-string: #047857;
+  --json-number: #b45309;
+  --json-bool: #7c3aed;
+  --json-null: #64748b;
+  --json-ext: #be185d;
+  --json-punct: #64748b;
   color-scheme: light;
 }
 
@@ -49,6 +57,13 @@
   --danger: #f87171;
   --warning: #fbbf24;
   --success: #4ade80;
+  --json-key: #7dd3fc;
+  --json-string: #86efac;
+  --json-number: #fcd34d;
+  --json-bool: #c4b5fd;
+  --json-null: #94a3b8;
+  --json-ext: #f9a8d4;
+  --json-punct: #94a3b8;
   color-scheme: dark;
 }
 

@@ -86,13 +86,25 @@ function fuzzyMatchLower(targetLower: string, needleLower: string): boolean {
   return j === needleLower.length;
 }
 
+/** Lower-cased table names, computed once per loaded table list (not per filter/flatten). */
+const lowerNamesCache = new WeakMap<TableSummary[], string[]>();
+function lowerTableNames(tables: TableSummary[]): string[] {
+  let names = lowerNamesCache.get(tables);
+  if (!names) {
+    names = tables.map((t) => t.name.toLowerCase());
+    lowerNamesCache.set(tables, names);
+  }
+  return names;
+}
+
 const envBadgeVariant = (env: ConnectionConfig["environment"]) => {
   if (env === "prod") return "prod";
   if (env === "staging") return "staging";
   return "dev";
 };
 
-export function ObjectTree() {
+/** Memoized: takes no props, so AppShell re-renders never re-render the tree. */
+export const ObjectTree = React.memo(function ObjectTree() {
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [expandedConnIds, setExpandedConnIds] = useState<Record<string, boolean>>({});
@@ -103,6 +115,8 @@ export function ObjectTree() {
     timer: null,
   });
   const listRef = useRef<HTMLDivElement>(null);
+  /** Node under the last right-click; one list-level context menu serves every row. */
+  const [contextNode, setContextNode] = useState<FlatTreeNode | null>(null);
 
   const connections = useConnectionStore((s) => s.connections);
   const activeSessions = useConnectionStore((s) => s.activeSessions);
@@ -177,11 +191,13 @@ export function ObjectTree() {
           const tablesLoaded = loadedTables !== undefined;
           const schemaOpen = expandedSchemas[schemaKey] ?? tablesLoaded;
           const allTables = loadedTables ?? [];
-          const filteredTables = needle
-            ? allTables.filter((t) => fuzzyMatchLower(t.name.toLowerCase(), needle))
-            : allTables;
+          const allNamesLower = lowerTableNames(allTables);
+          const filteredIdx: number[] = [];
+          for (let i = 0; i < allTables.length; i += 1) {
+            if (!needle || fuzzyMatchLower(allNamesLower[i], needle)) filteredIdx.push(i);
+          }
 
-          if (needle && filteredTables.length === 0 && !fuzzyMatchLower(schemaName.toLowerCase(), needle)) {
+          if (needle && filteredIdx.length === 0 && !fuzzyMatchLower(schemaName.toLowerCase(), needle)) {
             continue;
           }
 
@@ -197,18 +213,19 @@ export function ObjectTree() {
             schemaName,
             expanded: schemaOpen,
             tablesLoaded,
-            tableCount: filteredTables.length,
+            tableCount: filteredIdx.length,
           });
 
           if (schemaOpen || needle) {
-            for (const t of filteredTables) {
+            for (const i of filteredIdx) {
+              const t = allTables[i];
               childNodes.push({
                 id: `table:${session.sessionId}:${t.schema ?? ""}:${t.name}`,
                 parentId: schemaNodeId,
                 kind: "table",
                 depth: 2,
                 label: t.name,
-                nameLower: t.name.toLowerCase(),
+                nameLower: allNamesLower[i],
                 conn,
                 session,
                 schemaName,
@@ -279,7 +296,9 @@ export function ObjectTree() {
               title: `${conn.name} (MongoDB)`,
               sessionId,
               connectionId: conn.id,
-              database: conn.database || "admin",
+              // Only a database named in the connection settings is pre-opened;
+              // the Mongo view lists every database the user can access.
+              database: conn.database || null,
             },
       );
     },
@@ -580,6 +599,185 @@ export function ObjectTree() {
     }
   };
 
+  // Single list-level context menu: remember the right-clicked node; rows without a menu
+  // (schema nodes, empty space) suppress it.
+  const handleListContextMenu = (e: React.MouseEvent) => {
+    const el = (e.target as HTMLElement).closest<HTMLElement>("[data-node-index]");
+    const node = el ? flatNodes[Number(el.dataset.nodeIndex)] : undefined;
+    if (!node || node.kind === "schema") {
+      e.preventDefault();
+      return;
+    }
+    setContextNode(node);
+  };
+
+  const renderContextMenuItems = (node: FlatTreeNode) => {
+    if (node.kind === "connection") {
+      const { conn, session } = node;
+      return (
+        <>
+          {!session ? (
+            <ContextMenu.Item
+              onSelect={() => void handleConnect(conn)}
+              className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
+            >
+              <PlugZap className="h-3.5 w-3.5 text-success" />
+              Connect
+            </ContextMenu.Item>
+          ) : (
+            <>
+              <ContextMenu.Item
+                onSelect={() =>
+                  openQueryTab({
+                    sessionId: session.sessionId,
+                    connectionId: conn.id,
+                  })
+                }
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
+              >
+                <FileCode2 className="h-3.5 w-3.5 text-primary" />
+                New SQL Query
+              </ContextMenu.Item>
+              <ContextMenu.Item
+                onSelect={() => void loadSessionMetadata(session.sessionId, true)}
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Refresh Metadata
+              </ContextMenu.Item>
+              <ContextMenu.Item
+                onSelect={() =>
+                  openImportExportModal({
+                    mode: "sqlFile",
+                    sessionId: session.sessionId,
+                  })
+                }
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                Run SQL File (Stream)
+              </ContextMenu.Item>
+              <ContextMenu.Item
+                onSelect={() => void handleDisconnect(conn, session)}
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
+              >
+                <Plug className="h-3.5 w-3.5 text-muted" />
+                Disconnect
+              </ContextMenu.Item>
+            </>
+          )}
+          <ContextMenu.Separator className="my-1 h-px bg-border" />
+          <ContextMenu.Item
+            onSelect={() => openConnectionModal(conn)}
+            className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
+          >
+            <Edit3 className="h-3.5 w-3.5" />
+            Edit Connection
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            onSelect={() => void deleteConnection(conn.id)}
+            className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-danger hover:bg-danger/10"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Delete Connection
+          </ContextMenu.Item>
+        </>
+      );
+    }
+    if (node.kind === "table") {
+      const { conn, session, table: t } = node;
+      return (
+        <>
+          <ContextMenu.Item
+            onSelect={() =>
+              openTableTab({
+                sessionId: session.sessionId,
+                connectionId: conn.id,
+                schema: t.schema ?? null,
+                table: t.name,
+                preview: false,
+              })
+            }
+            className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
+          >
+            Select Top 100
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            onSelect={() =>
+              openStructureTab({
+                sessionId: session.sessionId,
+                connectionId: conn.id,
+                schema: t.schema ?? null,
+                table: t.name,
+              })
+            }
+            className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
+          >
+            View / Edit Structure
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            onSelect={() => void handleShowDdl(session.sessionId, conn.id, t)}
+            className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
+          >
+            Show DDL
+          </ContextMenu.Item>
+          <ContextMenu.Separator className="my-1 h-px bg-border" />
+          <ContextMenu.Item
+            onSelect={() =>
+              openImportExportModal({
+                mode: "export",
+                sessionId: session.sessionId,
+                schema: t.schema ?? null,
+                table: t.name,
+              })
+            }
+            className="flex cursor-pointer items-center gap-1.5 rounded px-2 py-1.5 hover:bg-surface-muted"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export Data (Stream)
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            onSelect={() =>
+              openImportExportModal({
+                mode: "import",
+                sessionId: session.sessionId,
+                schema: t.schema ?? null,
+                table: t.name,
+              })
+            }
+            className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
+          >
+            Import Data (CSV/JSON/XLSX)
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            onSelect={() => void navigator.clipboard.writeText(t.name)}
+            className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
+          >
+            Copy Name
+          </ContextMenu.Item>
+          {!conn.readOnly && (
+            <>
+              <ContextMenu.Separator className="my-1 h-px bg-border" />
+              <ContextMenu.Item
+                onSelect={() => confirmTruncateTable(conn, session, t)}
+                className="cursor-pointer rounded px-2 py-1.5 text-warning hover:bg-warning/10"
+              >
+                Truncate Table...
+              </ContextMenu.Item>
+              <ContextMenu.Item
+                onSelect={() => confirmDropTable(conn, session, t)}
+                className="cursor-pointer rounded px-2 py-1.5 text-danger hover:bg-danger/10"
+              >
+                Drop Table...
+              </ContextMenu.Item>
+            </>
+          )}
+        </>
+      );
+    }
+    return null;
+  };
+
   return (
     <div className="flex h-full flex-col bg-surface select-none">
       {/* Sidebar Header */}
@@ -644,37 +842,39 @@ export function ObjectTree() {
         ) : flatNodes.length === 0 ? (
           <div className="py-8 text-center text-xs text-muted">No matching objects.</div>
         ) : (
-          <div
-            style={{
-              height: virtualizer.getTotalSize(),
-              width: "100%",
-              position: "relative",
-            }}
-          >
-            {virtualizer.getVirtualItems().map((vItem) => {
-              const node = flatNodes[vItem.index];
-              const isFocused = node.id === focusedId;
+          <ContextMenu.Root>
+            <ContextMenu.Trigger asChild>
+              <div
+                onContextMenu={handleListContextMenu}
+                style={{
+                  height: virtualizer.getTotalSize(),
+                  width: "100%",
+                  position: "relative",
+                }}
+              >
+                {virtualizer.getVirtualItems().map((vItem) => {
+                  const node = flatNodes[vItem.index];
+                  const isFocused = node.id === focusedId;
 
-              if (node.kind === "connection") {
-                const { conn, session, isConnecting, expanded } = node;
-                return (
-                  <div
-                    key={node.id}
-                    role="treeitem"
-                    aria-level={1}
-                    aria-expanded={session ? expanded : undefined}
-                    aria-selected={isFocused}
-                    style={{
-                      position: "absolute",
-                      top: 0,
-                      left: 0,
-                      width: "100%",
-                      height: vItem.size,
-                      transform: `translateY(${vItem.start}px)`,
-                    }}
-                  >
-                    <ContextMenu.Root>
-                      <ContextMenu.Trigger asChild>
+                  if (node.kind === "connection") {
+                    const { conn, session, isConnecting, expanded } = node;
+                    return (
+                      <div
+                        key={node.id}
+                        data-node-index={vItem.index}
+                        role="treeitem"
+                        aria-level={1}
+                        aria-expanded={session ? expanded : undefined}
+                        aria-selected={isFocused}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: "100%",
+                          height: vItem.size,
+                          transform: `translateY(${vItem.start}px)`,
+                        }}
+                      >
                         <button
                           type="button"
                           onClick={() => {
@@ -719,148 +919,75 @@ export function ObjectTree() {
                             </Badge>
                           </span>
                         </button>
-                      </ContextMenu.Trigger>
+                      </div>
+                    );
+                  }
 
-                      <ContextMenu.Portal>
-                        <ContextMenu.Content className="z-50 min-w-44 rounded-md border border-border bg-surface p-1 text-xs shadow-lg">
-                          {!session ? (
-                            <ContextMenu.Item
-                              onSelect={() => void handleConnect(conn)}
-                              className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
-                            >
-                              <PlugZap className="h-3.5 w-3.5 text-success" />
-                              Connect
-                            </ContextMenu.Item>
-                          ) : (
-                            <>
-                              <ContextMenu.Item
-                                onSelect={() =>
-                                  openQueryTab({
-                                    sessionId: session.sessionId,
-                                    connectionId: conn.id,
-                                  })
-                                }
-                                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
-                              >
-                                <FileCode2 className="h-3.5 w-3.5 text-primary" />
-                                New SQL Query
-                              </ContextMenu.Item>
-                              <ContextMenu.Item
-                                onSelect={() => void loadSessionMetadata(session.sessionId, true)}
-                                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
-                              >
-                                <RefreshCw className="h-3.5 w-3.5" />
-                                Refresh Metadata
-                              </ContextMenu.Item>
-                              <ContextMenu.Item
-                                onSelect={() =>
-                                  openImportExportModal({
-                                    mode: "sqlFile",
-                                    sessionId: session.sessionId,
-                                  })
-                                }
-                                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
-                              >
-                                <FolderOpen className="h-3.5 w-3.5" />
-                                Run SQL File (Stream)
-                              </ContextMenu.Item>
-                              <ContextMenu.Item
-                                onSelect={() => void handleDisconnect(conn, session)}
-                                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
-                              >
-                                <Plug className="h-3.5 w-3.5 text-muted" />
-                                Disconnect
-                              </ContextMenu.Item>
-                            </>
+                  if (node.kind === "schema") {
+                    return (
+                      <div
+                        key={node.id}
+                        role="treeitem"
+                        aria-level={2}
+                        aria-expanded={node.expanded}
+                        aria-selected={isFocused}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: "100%",
+                          height: vItem.size,
+                          transform: `translateY(${vItem.start}px)`,
+                          paddingLeft: 16,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFocusedId(node.id);
+                            handleToggleSchema(node.session, node.schemaName, node.expanded);
+                          }}
+                          className={cn(
+                            "flex h-full w-full items-center gap-1 rounded px-1.5 text-[11px] font-medium text-muted hover:bg-surface-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/50",
+                            isFocused && "bg-primary/15 text-foreground",
                           )}
-                          <ContextMenu.Separator className="my-1 h-px bg-border" />
-                          <ContextMenu.Item
-                            onSelect={() => openConnectionModal(conn)}
-                            className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                            Edit Connection
-                          </ContextMenu.Item>
-                          <ContextMenu.Item
-                            onSelect={() => void deleteConnection(conn.id)}
-                            className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-danger hover:bg-danger/10"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            Delete Connection
-                          </ContextMenu.Item>
-                        </ContextMenu.Content>
-                      </ContextMenu.Portal>
-                    </ContextMenu.Root>
-                  </div>
-                );
-              }
+                        >
+                          {node.expanded ? (
+                            <ChevronDown className="h-3 w-3 shrink-0" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3 shrink-0" />
+                          )}
+                          <Layers className="h-3 w-3 shrink-0 text-primary/80" />
+                          <span className="truncate">{node.label}</span>
+                          {node.tablesLoaded ? (
+                            <span className="ml-auto text-[10px] opacity-75">{node.tableCount}</span>
+                          ) : node.expanded ? (
+                            <Loader2 className="ml-auto h-3 w-3 shrink-0 animate-spin" />
+                          ) : null}
+                        </button>
+                      </div>
+                    );
+                  }
 
-              if (node.kind === "schema") {
-                return (
-                  <div
-                    key={node.id}
-                    role="treeitem"
-                    aria-level={2}
-                    aria-expanded={node.expanded}
-                    aria-selected={isFocused}
-                    style={{
-                      position: "absolute",
-                      top: 0,
-                      left: 0,
-                      width: "100%",
-                      height: vItem.size,
-                      transform: `translateY(${vItem.start}px)`,
-                      paddingLeft: 16,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFocusedId(node.id);
-                        handleToggleSchema(node.session, node.schemaName, node.expanded);
+                  // Table / View leaf node
+                  const { conn, session, table: t } = node;
+                  return (
+                    <div
+                      key={node.id}
+                      data-node-index={vItem.index}
+                      role="treeitem"
+                      aria-level={3}
+                      aria-selected={isFocused}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        height: vItem.size,
+                        transform: `translateY(${vItem.start}px)`,
+                        paddingLeft: 32,
                       }}
-                      className={cn(
-                        "flex h-full w-full items-center gap-1 rounded px-1.5 text-[11px] font-medium text-muted hover:bg-surface-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/50",
-                        isFocused && "bg-primary/15 text-foreground",
-                      )}
                     >
-                      {node.expanded ? (
-                        <ChevronDown className="h-3 w-3 shrink-0" />
-                      ) : (
-                        <ChevronRight className="h-3 w-3 shrink-0" />
-                      )}
-                      <Layers className="h-3 w-3 shrink-0 text-primary/80" />
-                      <span className="truncate">{node.label}</span>
-                      {node.tablesLoaded ? (
-                        <span className="ml-auto text-[10px] opacity-75">{node.tableCount}</span>
-                      ) : node.expanded ? (
-                        <Loader2 className="ml-auto h-3 w-3 shrink-0 animate-spin" />
-                      ) : null}
-                    </button>
-                  </div>
-                );
-              }
-
-              // Table / View leaf node
-              const { conn, session, table: t } = node;
-              return (
-                <div
-                  key={node.id}
-                  role="treeitem"
-                  aria-level={3}
-                  aria-selected={isFocused}
-                  style={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    width: "100%",
-                    height: vItem.size,
-                    transform: `translateY(${vItem.start}px)`,
-                    paddingLeft: 32,
-                  }}
-                >
-                  <ContextMenu.Root>
-                    <ContextMenu.Trigger asChild>
                       <button
                         type="button"
                         onClick={() => {
@@ -897,103 +1024,20 @@ export function ObjectTree() {
                         )}
                         <span className="truncate">{t.name}</span>
                       </button>
-                    </ContextMenu.Trigger>
+                    </div>
+                  );
+                })}
+              </div>
+            </ContextMenu.Trigger>
 
-                    <ContextMenu.Portal>
-                      <ContextMenu.Content className="z-50 min-w-44 rounded-md border border-border bg-surface p-1 text-xs shadow-lg">
-                        <ContextMenu.Item
-                          onSelect={() =>
-                            openTableTab({
-                              sessionId: session.sessionId,
-                              connectionId: conn.id,
-                              schema: t.schema ?? null,
-                              table: t.name,
-                              preview: false,
-                            })
-                          }
-                          className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
-                        >
-                          Select Top 100
-                        </ContextMenu.Item>
-                        <ContextMenu.Item
-                          onSelect={() =>
-                            openStructureTab({
-                              sessionId: session.sessionId,
-                              connectionId: conn.id,
-                              schema: t.schema ?? null,
-                              table: t.name,
-                            })
-                          }
-                          className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
-                        >
-                          View / Edit Structure
-                        </ContextMenu.Item>
-                        <ContextMenu.Item
-                          onSelect={() => void handleShowDdl(session.sessionId, conn.id, t)}
-                          className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
-                        >
-                          Show DDL
-                        </ContextMenu.Item>
-                        <ContextMenu.Separator className="my-1 h-px bg-border" />
-                        <ContextMenu.Item
-                          onSelect={() =>
-                            openImportExportModal({
-                              mode: "export",
-                              sessionId: session.sessionId,
-                              schema: t.schema ?? null,
-                              table: t.name,
-                            })
-                          }
-                          className="flex cursor-pointer items-center gap-1.5 rounded px-2 py-1.5 hover:bg-surface-muted"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          Export Data (Stream)
-                        </ContextMenu.Item>
-                        <ContextMenu.Item
-                          onSelect={() =>
-                            openImportExportModal({
-                              mode: "import",
-                              sessionId: session.sessionId,
-                              schema: t.schema ?? null,
-                              table: t.name,
-                            })
-                          }
-                          className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
-                        >
-                          Import Data (CSV/JSON/XLSX)
-                        </ContextMenu.Item>
-                        <ContextMenu.Item
-                          onSelect={() => void navigator.clipboard.writeText(t.name)}
-                          className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
-                        >
-                          Copy Name
-                        </ContextMenu.Item>
-                        {!conn.readOnly && (
-                          <>
-                            <ContextMenu.Separator className="my-1 h-px bg-border" />
-                            <ContextMenu.Item
-                              onSelect={() => confirmTruncateTable(conn, session, t)}
-                              className="cursor-pointer rounded px-2 py-1.5 text-warning hover:bg-warning/10"
-                            >
-                              Truncate Table...
-                            </ContextMenu.Item>
-                            <ContextMenu.Item
-                              onSelect={() => confirmDropTable(conn, session, t)}
-                              className="cursor-pointer rounded px-2 py-1.5 text-danger hover:bg-danger/10"
-                            >
-                              Drop Table...
-                            </ContextMenu.Item>
-                          </>
-                        )}
-                      </ContextMenu.Content>
-                    </ContextMenu.Portal>
-                  </ContextMenu.Root>
-                </div>
-              );
-            })}
-          </div>
+            <ContextMenu.Portal>
+              <ContextMenu.Content className="z-50 min-w-44 rounded-md border border-border bg-surface p-1 text-xs shadow-lg">
+                {contextNode && renderContextMenuItems(contextNode)}
+              </ContextMenu.Content>
+            </ContextMenu.Portal>
+          </ContextMenu.Root>
         )}
       </div>
     </div>
   );
-}
+});

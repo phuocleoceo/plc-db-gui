@@ -67,6 +67,34 @@ impl DbValue {
         }
     }
 
+    /// Binary cell for the grid: values over [`LARGE_CELL_PREVIEW_BYTES`] become a
+    /// hex preview of their first bytes **without** base64-encoding the whole
+    /// payload first (a 50 MB blob used to cost ~67 MB encode + 50 MB decode).
+    pub fn bytes_for_grid(data: &[u8]) -> Self {
+        if data.len() > LARGE_CELL_PREVIEW_BYTES {
+            Self::Truncated {
+                kind: TruncatedKind::Bytes,
+                preview: format!("0x{}", hex::encode(&data[..PREVIEW_BYTE_LIMIT])),
+                total_bytes: data.len() as u64,
+            }
+        } else {
+            Self::bytes(data)
+        }
+    }
+
+    /// Text cell for the grid: copies only the preview prefix of large values.
+    pub fn text_for_grid(s: &str) -> Self {
+        if s.len() > LARGE_CELL_PREVIEW_BYTES {
+            Self::Truncated {
+                kind: TruncatedKind::Text,
+                preview: s.chars().take(PREVIEW_CHAR_LIMIT).collect(),
+                total_bytes: s.len() as u64,
+            }
+        } else {
+            Self::Text(s.to_owned())
+        }
+    }
+
     /// Converts large text/json/binary values into `DbValue::Truncated`
     /// for grid rendering while keeping full values for export or inspector.
     pub fn into_grid_preview(self) -> Self {
@@ -90,8 +118,12 @@ impl DbValue {
                 }
             }
             Self::Bytes { base64, byte_len } if byte_len as usize > LARGE_CELL_PREVIEW_BYTES => {
+                // Decode only the prefix that covers PREVIEW_BYTE_LIMIT bytes
+                // (4 base64 chars per 3 bytes), not the whole payload.
+                let prefix_chars = PREVIEW_BYTE_LIMIT.div_ceil(3) * 4;
+                let prefix = &base64[..base64.len().min(prefix_chars)];
                 let preview = base64::engine::general_purpose::STANDARD
-                    .decode(&base64)
+                    .decode(prefix)
                     .map(|raw| {
                         let slice = &raw[..raw.len().min(PREVIEW_BYTE_LIMIT)];
                         format!("0x{}", hex::encode(slice))
@@ -178,4 +210,34 @@ pub struct CellInspectorPayload {
     pub byte_len: u64,
     pub hex_dump: Option<String>,
     pub pretty_json: Option<String>,
+}
+
+#[cfg(test)]
+mod grid_preview_tests {
+    use super::*;
+
+    #[test]
+    fn small_values_are_kept_whole() {
+        assert_eq!(
+            DbValue::bytes_for_grid(&[1, 2, 3]),
+            DbValue::bytes(&[1, 2, 3])
+        );
+        assert_eq!(DbValue::text_for_grid("hi"), DbValue::Text("hi".into()));
+    }
+
+    #[test]
+    fn large_values_match_into_grid_preview() {
+        let blob: Vec<u8> = (0..LARGE_CELL_PREVIEW_BYTES + 10)
+            .map(|i| i as u8)
+            .collect();
+        assert_eq!(
+            DbValue::bytes_for_grid(&blob),
+            DbValue::bytes(&blob).into_grid_preview()
+        );
+        let text = "é".repeat(LARGE_CELL_PREVIEW_BYTES);
+        assert_eq!(
+            DbValue::text_for_grid(&text),
+            DbValue::Text(text.clone()).into_grid_preview()
+        );
+    }
 }

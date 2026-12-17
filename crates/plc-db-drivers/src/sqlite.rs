@@ -10,7 +10,7 @@ use plc_db_core::{
     TableKind, TableStructure, TableSummary, TriggerDef,
 };
 use plc_db_sql::{build_count_sql, build_select_page_sql_with_keyset, SqlDialect};
-use rusqlite::{types::ValueRef, Connection, OpenFlags};
+use rusqlite::{types::ValueRef, Connection, InterruptHandle, OpenFlags};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,6 +20,9 @@ pub struct SqliteDriver;
 
 pub struct SqliteSession {
     conn: Arc<Mutex<Connection>>,
+    /// Taken once at connect: fetching it per query meant locking the std Mutex on
+    /// a tokio worker, which blocked that worker for as long as a running query.
+    interrupt: Arc<InterruptHandle>,
     file_path: String,
     read_only: bool,
 }
@@ -45,8 +48,10 @@ impl DbDriver for SqliteDriver {
         .await
         .map_err(|e| DbError::Internal(e.to_string()))??;
 
+        let interrupt = Arc::new(conn.get_interrupt_handle());
         Ok(Arc::new(SqliteSession {
             conn: Arc::new(Mutex::new(conn)),
+            interrupt,
             file_path: path,
             read_only,
         }))
@@ -67,7 +72,10 @@ impl DbDriver for SqliteDriver {
 
 fn open_sqlite_connection(path: &str, read_only: bool) -> DbResult<Connection> {
     if path == ":memory:" {
-        return Connection::open_in_memory().map_err(|e| DbError::ConnectionFailed(e.to_string()));
+        let conn =
+            Connection::open_in_memory().map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+        tune_connection(&conn);
+        return Ok(conn);
     }
     let flags = if read_only {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI
@@ -79,15 +87,45 @@ fn open_sqlite_connection(path: &str, read_only: bool) -> DbResult<Connection> {
     let conn = Connection::open_with_flags(path, flags)
         .map_err(|e| DbError::ConnectionFailed(format!("SQLite open failed: {e}")))?;
     let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    tune_connection(&conn);
     Ok(conn)
 }
 
-fn sqlite_val_to_db_value(v: ValueRef<'_>) -> DbValue {
+/// Per-connection performance settings (all valid on read-only connections too):
+/// 256 MiB memory-mapped reads, 64 MiB page cache, in-memory temp b-trees for
+/// sorts / DISTINCT, and a 5 s busy wait instead of an immediate SQLITE_BUSY.
+fn tune_connection(conn: &Connection) {
+    let _ = conn.execute_batch(
+        "PRAGMA mmap_size = 268435456; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;",
+    );
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+}
+
+/// `grid` builds previews for large text / blobs straight from the borrowed
+/// value, without copying (or base64-encoding) the whole payload first.
+/// Below this estimate an exact `COUNT(*)` is cheap enough to just run.
+const SMALL_TABLE_EXACT_COUNT: i64 = 200_000;
+
+/// Row count from `ANALYZE` statistics (`sqlite_stat1.stat` starts with the row count).
+fn sqlite_stat1_rows(conn: &Connection, table: &str) -> Option<i64> {
+    let stat: String = conn
+        .query_row(
+            "SELECT stat FROM sqlite_stat1 WHERE tbl = ?1 ORDER BY idx IS NOT NULL LIMIT 1",
+            [table],
+            |r| r.get(0),
+        )
+        .ok()?;
+    stat.split_whitespace().next()?.parse().ok()
+}
+
+fn sqlite_val_to_db_value(v: ValueRef<'_>, grid: bool) -> DbValue {
     match v {
         ValueRef::Null => DbValue::Null,
         ValueRef::Integer(i) => DbValue::int64(i),
         ValueRef::Real(f) => DbValue::Float64(f),
+        ValueRef::Text(bytes) if grid => DbValue::text_for_grid(&String::from_utf8_lossy(bytes)),
         ValueRef::Text(bytes) => DbValue::Text(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) if grid => DbValue::bytes_for_grid(bytes),
         ValueRef::Blob(bytes) => DbValue::bytes(bytes),
     }
 }
@@ -145,6 +183,7 @@ fn run_query_sync(
         .collect();
 
     let max_rows = limits.max_rows.map(|m| m as usize);
+    let grid = truncate_large && !limits.full_values;
     let mut rows_out = Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));
     let mut has_more = false;
     let mut rows = stmt.query([]).map_err(|e| DbError::QueryFailed {
@@ -188,12 +227,10 @@ fn run_query_sync(
         }
         let mut vals = Vec::with_capacity(col_count);
         for idx in 0..col_count {
-            let v = sqlite_val_to_db_value(row.get_ref(idx).unwrap_or(ValueRef::Null));
-            vals.push(if truncate_large {
-                v.into_grid_preview()
-            } else {
-                v
-            });
+            vals.push(sqlite_val_to_db_value(
+                row.get_ref(idx).unwrap_or(ValueRef::Null),
+                grid,
+            ));
         }
         rows_out.push(vals);
     }
@@ -507,23 +544,82 @@ impl DbSession for SqliteSession {
     }
 
     async fn build_schema_cache(&self, _database: Option<&str>) -> DbResult<SchemaCache> {
-        let tables = self.list_tables(None, None).await?;
-        let mut cached = Vec::with_capacity(tables.len());
-        for t in tables {
-            if let Ok(structure) = self.get_table_structure(t.schema.as_deref(), &t.name).await {
+        // One query for every table / view and its columns (table-valued
+        // pragma_table_info), instead of 1 + 3..N PRAGMAs per table, each through
+        // its own spawn_blocking + lock round.
+        let conn = Arc::clone(&self.conn);
+        let rows = tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+            let mut stmt = guard
+                .prepare(
+                    "SELECT m.name, m.type, p.name, p.type, p.pk \
+                     FROM sqlite_master m LEFT JOIN pragma_table_info(m.name) p \
+                     WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%' \
+                     ORDER BY m.type, m.name, p.cid",
+                )
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                })
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| DbError::Internal(e.to_string()))
+        })
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?;
+
+        let mut cached: Vec<CachedTableMeta> = Vec::new();
+        let rows = match rows {
+            Ok(rows) => rows,
+            // A view over a dropped table makes pragma_table_info (and so the whole
+            // bulk query) fail: fall back to per-table lookups that skip it.
+            Err(_) => {
+                for t in self.list_tables(None, None).await? {
+                    if let Ok(st) = self.get_table_structure(t.schema.as_deref(), &t.name).await {
+                        cached.push(CachedTableMeta {
+                            schema: t.schema,
+                            name: t.name,
+                            kind: t.kind,
+                            columns: st
+                                .columns
+                                .into_iter()
+                                .map(|c| CachedColumnMeta {
+                                    name: c.name,
+                                    data_type: c.data_type,
+                                    is_primary_key: c.is_primary_key,
+                                })
+                                .collect(),
+                        });
+                    }
+                }
+                Vec::new()
+            }
+        };
+        for (table, kind, col, data_type, pk) in rows {
+            if cached.last().is_none_or(|t| t.name != table) {
                 cached.push(CachedTableMeta {
-                    schema: t.schema,
-                    name: t.name,
-                    kind: t.kind,
-                    columns: structure
-                        .columns
-                        .into_iter()
-                        .map(|c| CachedColumnMeta {
-                            name: c.name,
-                            data_type: c.data_type,
-                            is_primary_key: c.is_primary_key,
-                        })
-                        .collect(),
+                    schema: Some("main".into()),
+                    name: table,
+                    kind: if kind == "view" {
+                        TableKind::View
+                    } else {
+                        TableKind::Table
+                    },
+                    columns: Vec::new(),
+                });
+            }
+            if let (Some(name), Some(entry)) = (col, cached.last_mut()) {
+                entry.columns.push(CachedColumnMeta {
+                    name,
+                    data_type: data_type.unwrap_or_default(),
+                    is_primary_key: pk.unwrap_or(0) > 0,
                 });
             }
         }
@@ -577,10 +673,7 @@ impl DbSession for SqliteSession {
         let sql_owned = sql.to_string();
 
         // Wire `sqlite3_interrupt` to the CancellationToken
-        let interrupt_handle = {
-            let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
-            guard.get_interrupt_handle()
-        };
+        let interrupt_handle = Arc::clone(&self.interrupt);
         let cancel_clone = cancel.clone();
         let cancel_watcher = tokio::spawn(async move {
             cancel_clone.cancelled().await;
@@ -716,6 +809,7 @@ impl DbSession for SqliteSession {
                 cancel.clone(),
                 FetchLimits {
                     max_rows: Some(fetch_limit),
+                    ..Default::default()
                 },
             )
             .await?;
@@ -759,21 +853,44 @@ impl DbSession for SqliteSession {
         schema: Option<&str>,
         table: &str,
         where_clause: Option<&str>,
-        _exact: bool,
+        exact: bool,
         timeout_ms: u64,
         cancel: CancellationToken,
     ) -> DbResult<TableCountResult> {
         let start = Instant::now();
+        let has_filter = where_clause.is_some_and(|w| !w.trim().is_empty());
+        if !exact && has_filter {
+            return Ok(TableCountResult {
+                count: None,
+                estimated: true,
+                timed_out: false,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            });
+        }
         let count_sql = build_count_sql(schema, table, where_clause, SqlDialect::Sqlite);
+        let estimate = (!exact).then(|| {
+            let dialect = SqlDialect::Sqlite;
+            (
+                format!(
+                    "SELECT MAX(rowid) FROM {}",
+                    dialect.quote_table(schema, table)
+                ),
+                table.to_string(),
+            )
+        });
         let conn = Arc::clone(&self.conn);
-        let interrupt_handle = {
-            let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
-            guard.get_interrupt_handle()
-        };
+        let interrupt_handle = Arc::clone(&self.interrupt);
         let timeout_clamped = timeout_ms.clamp(200, 30_000);
+        // The timer starts only once the blocking task holds the connection: started
+        // earlier it could fire while the *user's* query still owns the connection
+        // and interrupt that one instead of the COUNT.
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
         let timer = tokio::spawn({
             let cancel = cancel.clone();
             async move {
+                if locked_rx.await.is_err() {
+                    return;
+                }
                 tokio::select! {
                     _ = cancel.cancelled() => interrupt_handle.interrupt(),
                     _ = tokio::time::sleep(Duration::from_millis(timeout_clamped)) => interrupt_handle.interrupt(),
@@ -781,18 +898,39 @@ impl DbSession for SqliteSession {
             }
         });
 
-        let res = tokio::task::spawn_blocking(move || -> DbResult<Result<i64, rusqlite::Error>> {
-            let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
-            Ok(guard.query_row(&count_sql, [], |r| r.get::<_, i64>(0)))
-        })
+        let res = tokio::task::spawn_blocking(
+            move || -> DbResult<Result<(i64, bool), rusqlite::Error>> {
+                let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+                if let Some((max_rowid_sql, table)) = estimate {
+                    // O(log n): the rowid b-tree's last key. Exact for tables that
+                    // never had deletes; fine as an estimate otherwise. Fails for
+                    // views / WITHOUT ROWID tables -> sqlite_stat1 -> exact count.
+                    let est = guard
+                        .query_row(&max_rowid_sql, [], |r| r.get::<_, Option<i64>>(0))
+                        .ok()
+                        .map(|v| v.unwrap_or(0))
+                        .or_else(|| sqlite_stat1_rows(&guard, &table));
+                    if let Some(est) = est {
+                        // Small tables: an exact COUNT costs microseconds.
+                        if est > SMALL_TABLE_EXACT_COUNT {
+                            return Ok(Ok((est, true)));
+                        }
+                    }
+                }
+                let _ = locked_tx.send(());
+                Ok(guard
+                    .query_row(&count_sql, [], |r| r.get::<_, i64>(0))
+                    .map(|n| (n, false)))
+            },
+        )
         .await
         .map_err(|e| DbError::Internal(e.to_string()))??;
         timer.abort();
 
         match res {
-            Ok(total) => Ok(TableCountResult {
+            Ok((total, estimated)) => Ok(TableCountResult {
                 count: Some(total.max(0) as u64),
-                estimated: false,
+                estimated,
                 timed_out: false,
                 elapsed_ms: start.elapsed().as_millis() as u64,
             }),
@@ -838,7 +976,10 @@ impl DbSession for SqliteSession {
                 &guard,
                 &sql,
                 false,
-                FetchLimits { max_rows: Some(1) },
+                FetchLimits {
+                    max_rows: Some(1),
+                    ..Default::default()
+                },
                 &CancellationToken::new(),
             )?;
             Ok::<DbValue, DbError>(
@@ -876,5 +1017,125 @@ impl DbSession for SqliteSession {
             plan: lines.join("\n"),
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn memory_session() -> Arc<dyn DbSession> {
+        let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "t",
+            "name": "t",
+            "engine": "sqlite",
+            "filePath": ":memory:",
+            "createdAt": "",
+            "updatedAt": ""
+        }))
+        .expect("config");
+        SqliteDriver.connect(&config).await.expect("connect")
+    }
+
+    async fn exec(session: &Arc<dyn DbSession>, sql: &str) {
+        session
+            .execute_statement(sql, CancellationToken::new(), FetchLimits::default())
+            .await
+            .expect(sql);
+    }
+
+    #[tokio::test]
+    async fn schema_cache_is_built_in_one_query_with_pk_flags() {
+        let s = memory_session().await;
+        exec(&s, "CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT)").await;
+        exec(
+            &s,
+            "CREATE TABLE b (k1 TEXT, k2 INT, v BLOB, PRIMARY KEY (k1, k2))",
+        )
+        .await;
+        exec(&s, "CREATE VIEW v AS SELECT name FROM a").await;
+        let cache = s.build_schema_cache(None).await.expect("cache");
+        let names: Vec<_> = cache.tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "v"]);
+        let b = &cache.tables[1];
+        let cols: Vec<_> = b
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.is_primary_key))
+            .collect();
+        assert_eq!(cols, [("k1", true), ("k2", true), ("v", false)]);
+        assert_eq!(cache.tables[2].kind, TableKind::View);
+        assert_eq!(cache.tables[2].columns.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn counts_estimate_exact_and_filtered() {
+        let s = memory_session().await;
+        exec(&s, "CREATE TABLE t (id INTEGER PRIMARY KEY, x INT)").await;
+        exec(
+            &s,
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50) \
+             INSERT INTO t (x) SELECT i FROM n",
+        )
+        .await;
+        let tok = CancellationToken::new;
+        // Small table: the estimate path still answers exactly.
+        let est = s
+            .count_table_rows(None, "t", None, false, 3_000, tok())
+            .await
+            .expect("estimate");
+        assert_eq!((est.count, est.estimated), (Some(50), false));
+        // Estimated + filter: no full COUNT on the shared connection.
+        let filtered = s
+            .count_table_rows(None, "t", Some("x > 10"), false, 3_000, tok())
+            .await
+            .expect("filtered");
+        assert_eq!(filtered.count, None);
+        let exact = s
+            .count_table_rows(None, "t", Some("x > 10"), true, 3_000, tok())
+            .await
+            .expect("exact");
+        assert_eq!((exact.count, exact.estimated), (Some(40), false));
+    }
+
+    #[tokio::test]
+    async fn big_table_estimate_uses_max_rowid() {
+        let s = memory_session().await;
+        exec(&s, "CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
+        exec(
+            &s,
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 250000) \
+             INSERT INTO t (id) SELECT i FROM n",
+        )
+        .await;
+        let est = s
+            .count_table_rows(None, "t", None, false, 3_000, CancellationToken::new())
+            .await
+            .expect("estimate");
+        assert_eq!((est.count, est.estimated), (Some(250_000), true));
+    }
+
+    #[tokio::test]
+    async fn large_values_become_previews_unless_full_values() {
+        let s = memory_session().await;
+        let big = "x".repeat(plc_db_core::LARGE_CELL_PREVIEW_BYTES + 10);
+        let sql = format!("SELECT '{big}'");
+        let grid = s
+            .execute_statement(&sql, CancellationToken::new(), FetchLimits::default())
+            .await
+            .expect("grid");
+        assert!(matches!(grid[0].rows[0][0], DbValue::Truncated { .. }));
+        let full = s
+            .execute_statement(
+                &sql,
+                CancellationToken::new(),
+                FetchLimits {
+                    full_values: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("full");
+        assert_eq!(full[0].rows[0][0], DbValue::Text(big));
     }
 }

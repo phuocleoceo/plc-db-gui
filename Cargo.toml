@@ -10,9 +10,11 @@ members = [
     "src-tauri",
     "tests",
 ]
+# Vendored, patched third-party crates: not workspace members (no fmt/clippy).
+exclude = ["vendor/oracle-rs"]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 license = "MIT"
 
@@ -84,7 +86,7 @@ rand = "0.8"
 
 # Import / Export
 csv = "1.3"
-rust_xlsxwriter = "0.80"
+rust_xlsxwriter = { version = "0.80", features = ["constant_memory"] }
 calamine = "0.40"
 
 # Tauri v2
@@ -104,3 +106,8 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 strip = true
+
+# oracle-rs 0.1.7 with a fix for Oracle 19c and earlier; see vendor/oracle-rs/PATCHES.md.
+# Drop once upstream ships the fix.
+[patch.crates-io]
+oracle-rs = { path = "vendor/oracle-rs" }

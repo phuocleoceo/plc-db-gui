@@ -12,6 +12,55 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+/// Members read for a hash / list / set / zset before the view is partial.
+const MAX_COLLECTION_ITEMS: usize = 1_000;
+/// Bytes of a string value read for display (larger values are partial).
+const MAX_STRING_BYTES: usize = 1024 * 1024;
+/// Newest stream entries shown.
+const MAX_STREAM_ENTRIES: usize = 100;
+/// Key-list SCAN budget (calls / wall time) for selective patterns.
+const SCAN_MAX_CALLS: u32 = 200;
+const SCAN_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn query_err(e: redis::RedisError) -> DbError {
+    DbError::QueryFailed {
+        message: e.to_string(),
+        line: None,
+        col: None,
+        detail: None,
+    }
+}
+
+/// HSCAN / SSCAN until `MAX_COLLECTION_ITEMS` members (fields+values for a
+/// hash) are collected, instead of HGETALL / SMEMBERS on a huge key.
+async fn scan_members(
+    conn: &mut ConnectionManager,
+    command: &str,
+    key: &str,
+) -> DbResult<Vec<Vec<u8>>> {
+    let per_member = if command == "HSCAN" { 2 } else { 1 };
+    let want = MAX_COLLECTION_ITEMS * per_member;
+    let mut cursor: u64 = 0;
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let (next, batch): (u64, Vec<Vec<u8>>) = redis::cmd(command)
+            .arg(key)
+            .arg(cursor)
+            .arg("COUNT")
+            .arg(MAX_COLLECTION_ITEMS)
+            .query_async(conn)
+            .await
+            .map_err(query_err)?;
+        out.extend(batch);
+        cursor = next;
+        if cursor == 0 || out.len() >= want {
+            break;
+        }
+    }
+    out.truncate(want);
+    Ok(out)
+}
+
 pub struct RedisDriver;
 
 pub struct RedisSession {
@@ -354,6 +403,11 @@ impl DbSession for RedisSession {
         // returns few keys per call, so scan bigger slices to cut round-trips
         // (DbGate uses 1000+ as well).
         let scan_hint: u32 = if pattern == "*" { 1_000 } else { 10_000 };
+        // A selective MATCH over a huge keyspace can need thousands of SCAN
+        // calls to reach cursor 0: stop after a time / call budget and return
+        // what was found (the user can narrow the pattern).
+        let started = Instant::now();
+        let mut calls = 0u32;
 
         loop {
             let (next_cursor, batch): (u64, Vec<String>) = redis::cmd("SCAN")
@@ -372,7 +426,12 @@ impl DbSession for RedisSession {
                 })?;
             collected.extend(batch);
             cursor = next_cursor;
-            if cursor == 0 || collected.len() >= max_keys {
+            calls += 1;
+            if cursor == 0
+                || collected.len() >= max_keys
+                || calls >= SCAN_MAX_CALLS
+                || started.elapsed() >= SCAN_TIME_BUDGET
+            {
                 break;
             }
         }
@@ -422,64 +481,159 @@ impl DbSession for RedisSession {
 
     async fn redis_get_key(&self, key: &str) -> DbResult<RedisKeyDetail> {
         let mut conn = self.conn.clone();
-        let ktype: String = redis::cmd("TYPE")
+        // TYPE + TTL in one round trip.
+        let (ktype, ttl): (String, i64) = redis::pipe()
+            .cmd("TYPE")
+            .arg(key)
+            .cmd("TTL")
             .arg(key)
             .query_async(&mut conn)
             .await
-            .map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })?;
-        let ttl: i64 = conn.ttl(key).await.unwrap_or(-1);
+            .map_err(query_err)?;
 
-        let (key_type, value, size) = match ktype.as_str() {
+        let mut lossy = false;
+        let mut text = |bytes: Vec<u8>| -> String {
+            match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    lossy = true;
+                    String::from_utf8_lossy(e.as_bytes()).into_owned()
+                }
+            }
+        };
+
+        // Length + a bounded slice of the value in one round trip per type;
+        // HGETALL / SMEMBERS on a key with millions of members used to block
+        // Redis and ship the whole key over IPC.
+        let (key_type, value, total) = match ktype.as_str() {
             "string" => {
-                let s: String = conn.get(key).await.unwrap_or_default();
-                let len = s.len() as u64;
+                let (len, head): (u64, Vec<u8>) = redis::pipe()
+                    .cmd("STRLEN")
+                    .arg(key)
+                    .cmd("GETRANGE")
+                    .arg(key)
+                    .arg(0)
+                    .arg(MAX_STRING_BYTES as i64 - 1)
+                    .query_async(&mut conn)
+                    .await
+                    .map_err(query_err)?;
                 (
                     RedisKeyType::String,
-                    RedisValuePayload::String(s),
-                    Some(len),
+                    RedisValuePayload::String(text(head)),
+                    len,
                 )
             }
             "hash" => {
-                let map: Vec<(String, String)> = conn.hgetall(key).await.unwrap_or_default();
-                let len = map.len() as u64;
-                (RedisKeyType::Hash, RedisValuePayload::Hash(map), Some(len))
+                let len: u64 = conn.hlen(key).await.map_err(query_err)?;
+                let raw: Vec<(Vec<u8>, Vec<u8>)> = if len as usize <= MAX_COLLECTION_ITEMS {
+                    conn.hgetall(key).await.map_err(query_err)?
+                } else {
+                    // HSCAN returns field, value, field, value, …
+                    let mut flat = scan_members(&mut conn, "HSCAN", key).await?.into_iter();
+                    let mut pairs = Vec::with_capacity(MAX_COLLECTION_ITEMS);
+                    while let (Some(f), Some(v)) = (flat.next(), flat.next()) {
+                        pairs.push((f, v));
+                    }
+                    pairs
+                };
+                let items = raw.into_iter().map(|(f, v)| (text(f), text(v))).collect();
+                (RedisKeyType::Hash, RedisValuePayload::Hash(items), len)
             }
             "list" => {
-                let items: Vec<String> = conn.lrange(key, 0, 999).await.unwrap_or_default();
-                let len = items.len() as u64;
-                (
-                    RedisKeyType::List,
-                    RedisValuePayload::List(items),
-                    Some(len),
-                )
+                let (len, raw): (u64, Vec<Vec<u8>>) = redis::pipe()
+                    .cmd("LLEN")
+                    .arg(key)
+                    .cmd("LRANGE")
+                    .arg(key)
+                    .arg(0)
+                    .arg(MAX_COLLECTION_ITEMS as i64 - 1)
+                    .query_async(&mut conn)
+                    .await
+                    .map_err(query_err)?;
+                let items = raw.into_iter().map(&mut text).collect();
+                (RedisKeyType::List, RedisValuePayload::List(items), len)
             }
             "set" => {
-                let items: Vec<String> = conn.smembers(key).await.unwrap_or_default();
-                let len = items.len() as u64;
-                (RedisKeyType::Set, RedisValuePayload::Set(items), Some(len))
+                let len: u64 = conn.scard(key).await.map_err(query_err)?;
+                let raw: Vec<Vec<u8>> = if len as usize <= MAX_COLLECTION_ITEMS {
+                    conn.smembers(key).await.map_err(query_err)?
+                } else {
+                    scan_members(&mut conn, "SSCAN", key).await?
+                };
+                let items = raw.into_iter().map(&mut text).collect();
+                (RedisKeyType::Set, RedisValuePayload::Set(items), len)
             }
             "zset" => {
-                let items: Vec<(String, f64)> = conn
-                    .zrange_withscores(key, 0, 999)
+                let (len, raw): (u64, Vec<(Vec<u8>, f64)>) = redis::pipe()
+                    .cmd("ZCARD")
+                    .arg(key)
+                    .cmd("ZRANGE")
+                    .arg(key)
+                    .arg(0)
+                    .arg(MAX_COLLECTION_ITEMS as i64 - 1)
+                    .arg("WITHSCORES")
+                    .query_async(&mut conn)
                     .await
-                    .unwrap_or_default();
-                let len = items.len() as u64;
-                (
-                    RedisKeyType::ZSet,
-                    RedisValuePayload::ZSet(items),
-                    Some(len),
-                )
+                    .map_err(query_err)?;
+                let items = raw.into_iter().map(|(m, sc)| (text(m), sc)).collect();
+                (RedisKeyType::ZSet, RedisValuePayload::ZSet(items), len)
+            }
+            "stream" => {
+                // Newest entries first, shown as JSON lines (read-only).
+                let (len, entries): (u64, Vec<(String, Vec<(Vec<u8>, Vec<u8>)>)>) = redis::pipe()
+                    .cmd("XLEN")
+                    .arg(key)
+                    .cmd("XREVRANGE")
+                    .arg(key)
+                    .arg("+")
+                    .arg("-")
+                    .arg("COUNT")
+                    .arg(MAX_STREAM_ENTRIES)
+                    .query_async(&mut conn)
+                    .await
+                    .map_err(query_err)?;
+                let items = entries
+                    .into_iter()
+                    .map(|(id, fields)| {
+                        let fields: serde_json::Map<String, serde_json::Value> = fields
+                            .into_iter()
+                            .map(|(f, v)| (text(f), serde_json::Value::String(text(v))))
+                            .collect();
+                        serde_json::json!({ "id": id, "fields": fields }).to_string()
+                    })
+                    .collect();
+                (RedisKeyType::Stream, RedisValuePayload::List(items), len)
             }
             _ => (
                 RedisKeyType::Unknown,
                 RedisValuePayload::String(String::new()),
-                None,
+                0,
             ),
+        };
+
+        let shown = match &value {
+            RedisValuePayload::String(s) => s.len() as u64,
+            RedisValuePayload::Hash(v) => v.len() as u64,
+            RedisValuePayload::List(v) | RedisValuePayload::Set(v) => v.len() as u64,
+            RedisValuePayload::ZSet(v) => v.len() as u64,
+        };
+        let read_only_reason = match key_type {
+            RedisKeyType::Stream => Some(format!(
+                "Stream: showing the newest {shown} of {total} entries (read-only here; use the console to modify it)."
+            )),
+            RedisKeyType::Unknown => Some(format!("Unsupported Redis type \"{ktype}\".")),
+            RedisKeyType::String if total > shown => Some(format!(
+                "Large value: showing the first {} of {total} bytes. Saving it from here would cut it, so editing is disabled.",
+                MAX_STRING_BYTES
+            )),
+            _ if total > shown => Some(format!(
+                "Large key: showing {shown} of {total} items. Saving it from here would drop the rest, so editing is disabled."
+            )),
+            _ if lossy => Some(
+                "The value contains binary (non UTF-8) data shown lossily; saving it would corrupt it, so editing is disabled."
+                    .into(),
+            ),
+            _ => None,
         };
 
         Ok(RedisKeyDetail {
@@ -487,9 +641,10 @@ impl DbSession for RedisSession {
                 key: key.to_string(),
                 key_type,
                 ttl,
-                size,
+                size: Some(total),
             },
             value,
+            read_only_reason,
         })
     }
 
@@ -503,80 +658,51 @@ impl DbSession for RedisSession {
             return Err(DbError::ReadOnly);
         }
         let mut conn = self.conn.clone();
+        // One atomic MULTI/EXEC round trip: readers never see the key deleted
+        // but not yet rewritten, and a ZSET no longer costs one ZADD per member.
+        let mut pipe = redis::pipe();
+        pipe.atomic();
         match value {
             RedisValuePayload::String(s) => {
-                let _: () = conn.set(key, s).await.map_err(|e| DbError::QueryFailed {
-                    message: e.to_string(),
-                    line: None,
-                    col: None,
-                    detail: None,
-                })?;
+                pipe.set(key, s).ignore();
             }
             RedisValuePayload::Hash(entries) => {
-                let _: () = conn.del(key).await.unwrap_or(());
+                pipe.del(key).ignore();
                 if !entries.is_empty() {
-                    let _: () = conn.hset_multiple(key, entries).await.map_err(|e| {
-                        DbError::QueryFailed {
-                            message: e.to_string(),
-                            line: None,
-                            col: None,
-                            detail: None,
-                        }
-                    })?;
+                    pipe.hset_multiple(key, entries).ignore();
                 }
             }
             RedisValuePayload::List(items) => {
-                let _: () = conn.del(key).await.unwrap_or(());
+                pipe.del(key).ignore();
                 if !items.is_empty() {
-                    let _: () = conn
-                        .rpush(key, items)
-                        .await
-                        .map_err(|e| DbError::QueryFailed {
-                            message: e.to_string(),
-                            line: None,
-                            col: None,
-                            detail: None,
-                        })?;
+                    pipe.rpush(key, items).ignore();
                 }
             }
             RedisValuePayload::Set(items) => {
-                let _: () = conn.del(key).await.unwrap_or(());
+                pipe.del(key).ignore();
                 if !items.is_empty() {
-                    let _: () = conn
-                        .sadd(key, items)
-                        .await
-                        .map_err(|e| DbError::QueryFailed {
-                            message: e.to_string(),
-                            line: None,
-                            col: None,
-                            detail: None,
-                        })?;
+                    pipe.sadd(key, items).ignore();
                 }
             }
             RedisValuePayload::ZSet(items) => {
-                let _: () = conn.del(key).await.unwrap_or(());
-                for (member, score) in items {
-                    let _: () =
-                        conn.zadd(key, member, *score)
-                            .await
-                            .map_err(|e| DbError::QueryFailed {
-                                message: e.to_string(),
-                                line: None,
-                                col: None,
-                                detail: None,
-                            })?;
+                pipe.del(key).ignore();
+                if !items.is_empty() {
+                    let members: Vec<(f64, &str)> =
+                        items.iter().map(|(m, sc)| (*sc, m.as_str())).collect();
+                    pipe.zadd_multiple(key, &members).ignore();
                 }
             }
         }
-
-        if let Some(ttl) = ttl_seconds {
-            if ttl < 0 {
-                let _: () = conn.persist(key).await.unwrap_or(());
-            } else {
-                let _: () = conn.expire(key, ttl).await.unwrap_or(());
+        match ttl_seconds {
+            Some(ttl) if ttl >= 0 => {
+                pipe.expire(key, ttl).ignore();
             }
+            Some(_) => {
+                pipe.persist(key).ignore();
+            }
+            None => {}
         }
-
+        let _: () = pipe.query_async(&mut conn).await.map_err(query_err)?;
         Ok(())
     }
 

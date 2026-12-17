@@ -25,7 +25,7 @@ import {
   lineNumbers,
   placeholder,
 } from "@codemirror/view";
-import { useEffect, useImperativeHandle, useRef } from "react";
+import { memo, useEffect, useImperativeHandle, useRef } from "react";
 import type { CachedTableMeta, DatabaseEngine, SchemaCache } from "../../lib/bindings";
 import { findStatementAtCursor } from "../../lib/sqlSplit";
 
@@ -117,6 +117,10 @@ interface PrecomputedCompletions {
   tableByUpper: Map<string, CachedTableMeta>;
   tableNamesUpper: Set<string>;
   tableOptions: Completion[];
+  /** Upper-cased `tableOptions[i].label`, precomputed once per schema load. */
+  tableLabelsUpper: string[];
+  /** Table options grouped by upper-cased `detail` (schema name or kind) for `schema.` completion. */
+  tableOptionsByDetailUpper: Map<string, Completion[]>;
   columnOptionsByTableUpper: Map<string, Completion[]>;
   allTopOptions: Completion[];
 }
@@ -160,6 +164,8 @@ function compileCompletionIndex(cache: SchemaCache | null): PrecomputedCompletio
   const tableByUpper = new Map<string, CachedTableMeta>();
   const tableNamesUpper = new Set<string>();
   const tableOptions: Completion[] = [];
+  const tableLabelsUpper: string[] = [];
+  const tableOptionsByDetailUpper = new Map<string, Completion[]>();
   const columnOptionsByTableUpper = new Map<string, Completion[]>();
 
   for (const t of cache.tables) {
@@ -169,12 +175,20 @@ function compileCompletionIndex(cache: SchemaCache | null): PrecomputedCompletio
     if (t.schema) {
       tableByUpper.set(`${t.schema.toUpperCase()}.${upper}`, t);
     }
-    tableOptions.push({
+    const option: Completion = {
       label: t.name,
       type: "class",
       detail: t.schema ?? t.kind,
       boost: 2,
-    });
+    };
+    tableOptions.push(option);
+    tableLabelsUpper.push(upper);
+    if (option.detail) {
+      const detailUpper = option.detail.toUpperCase();
+      const group = tableOptionsByDetailUpper.get(detailUpper);
+      if (group) group.push(option);
+      else tableOptionsByDetailUpper.set(detailUpper, [option]);
+    }
     columnOptionsByTableUpper.set(
       upper,
       t.columns.map((c) => ({
@@ -206,6 +220,8 @@ function compileCompletionIndex(cache: SchemaCache | null): PrecomputedCompletio
     tableByUpper,
     tableNamesUpper,
     tableOptions,
+    tableLabelsUpper,
+    tableOptionsByDetailUpper,
     columnOptionsByTableUpper,
     allTopOptions: [...tableOptions, ...fallbackColumns, ...SQL_KEYWORDS],
   };
@@ -230,6 +246,46 @@ function extractAliasesFromStatement(stmtSql: string): Map<string, string> {
   return aliases;
 }
 
+/** Autocomplete analyses at most this many characters on each side of the cursor. */
+const COMPLETION_WINDOW = 8 * 1024;
+/** Re-filter the same option list while the user keeps typing identifier characters. */
+const COMPLETION_VALID_FOR = /^[\w$]*$/;
+const MAX_PREFILTERED_TABLES = 120;
+
+/**
+ * Returns the SQL of the statement around `pos`, scanning only a bounded window of the
+ * document (snapped to `;` boundaries) instead of splitting the entire script per keystroke.
+ */
+function statementAroundCursor(
+  state: CompletionContext["state"],
+  pos: number,
+  engine: DatabaseEngine,
+): string {
+  const docLen = state.doc.length;
+  let from = Math.max(0, pos - COMPLETION_WINDOW);
+  let to = Math.min(docLen, pos + COMPLETION_WINDOW);
+  let text = state.sliceDoc(from, to);
+  if (from > 0) {
+    // Start right after the first statement terminator so we don't begin mid-statement
+    const cut = text.indexOf(";");
+    if (cut >= 0 && from + cut < pos) {
+      text = text.slice(cut + 1);
+      from += cut + 1;
+    }
+  }
+  if (to < docLen) {
+    const cut = text.lastIndexOf(";");
+    if (cut >= 0 && from + cut >= pos) {
+      text = text.slice(0, cut + 1);
+      to = from + cut + 1;
+    }
+  }
+  const stmt = findStatementAtCursor(text, pos - from, engine);
+  if (stmt) return stmt.sql;
+  const rel = pos - from;
+  return text.slice(Math.max(0, rel - 500), rel + 500);
+}
+
 function buildSchemaCompletionSource(
   index: PrecomputedCompletions | null,
   engine: DatabaseEngine,
@@ -240,9 +296,7 @@ function buildSchemaCompletionSource(
     if (!word || (word.from === word.to && !context.explicit)) return null;
 
     // Scope analysis strictly to the current statement at cursor (U-10)
-    const docText = context.state.doc.toString();
-    const currentStmt = findStatementAtCursor(docText, context.pos, engine);
-    const stmtSql = currentStmt?.sql ?? docText.slice(Math.max(0, context.pos - 500), context.pos + 500);
+    const stmtSql = statementAroundCursor(context.state, context.pos, engine);
     const aliases = extractAliasesFromStatement(stmtSql);
 
     const text = word.text;
@@ -256,16 +310,16 @@ function buildSchemaCompletionSource(
         return {
           from: word.from + dotIdx + 1,
           options: cols,
+          validFor: COMPLETION_VALID_FOR,
         };
       }
       // Schema-qualified table names: `public.` -> tables in `public`
-      const schemaTables = index.tableOptions.filter(
-        (opt) => opt.detail?.toUpperCase() === qualifierUpper,
-      );
-      if (schemaTables.length > 0) {
+      const schemaTables = index.tableOptionsByDetailUpper.get(qualifierUpper);
+      if (schemaTables && schemaTables.length > 0) {
         return {
           from: word.from + dotIdx + 1,
           options: schemaTables,
+          validFor: COMPLETION_VALID_FOR,
         };
       }
     }
@@ -282,22 +336,36 @@ function buildSchemaCompletionSource(
 
     const prefixUpper = text.toUpperCase();
     // Pre-filter massive table lists (> 500 tables) to keep autocomplete < 30ms
-    const baseOptions =
-      index.tableCount > 500 && prefixUpper.length > 0
-        ? [
-            ...referencedCols,
-            ...index.tableOptions
-              .filter((o) => o.label.toUpperCase().includes(prefixUpper))
-              .slice(0, 120),
-            ...SQL_KEYWORDS,
-          ]
-        : [...referencedCols, ...index.allTopOptions];
+    if (index.tableCount > 500 && prefixUpper.length > 0) {
+      const matched: Completion[] = [];
+      let truncated = false;
+      const labels = index.tableLabelsUpper;
+      for (let i = 0; i < labels.length; i += 1) {
+        if (!labels[i].includes(prefixUpper)) continue;
+        if (matched.length >= MAX_PREFILTERED_TABLES) {
+          truncated = true;
+          break;
+        }
+        matched.push(index.tableOptions[i]);
+      }
+      return {
+        from: word.from,
+        options: [...referencedCols, ...matched, ...SQL_KEYWORDS],
+        // A truncated list must be recomputed as the prefix grows; a complete one can be re-filtered.
+        validFor: truncated ? undefined : COMPLETION_VALID_FOR,
+      };
+    }
 
-    return { from: word.from, options: baseOptions };
+    return {
+      from: word.from,
+      options: [...referencedCols, ...index.allTopOptions],
+      validFor: COMPLETION_VALID_FOR,
+    };
   };
 }
 
-export function SqlEditor({
+/** Memoized: only re-renders when its own props change (e.g. `value`), not on every parent render. */
+export const SqlEditor = memo(function SqlEditor({
   value,
   onChange,
   engine,
@@ -317,6 +385,12 @@ export function SqlEditor({
   const themeCompartment = useRef(new Compartment());
   const schemaCompartment = useRef(new Compartment());
   const completionIndexRef = useRef<PrecomputedCompletions | null>(null);
+  /** Inputs the current completion index was compiled for (avoids compiling twice on mount). */
+  const compiledForRef = useRef<{ cache: SchemaCache | null; engine: DatabaseEngine } | null>(
+    null,
+  );
+  /** Last text emitted through `onChange`, so echoing it back as `value` is a no-op. */
+  const lastEmittedRef = useRef<string>(value);
 
   const callbacksRef = useRef({ onChange, onRunCurrent, onRunAll, onCancel, onSave });
   callbacksRef.current = { onChange, onRunCurrent, onRunAll, onCancel, onSave };
@@ -373,6 +447,8 @@ export function SqlEditor({
     if (!containerRef.current) return;
 
     completionIndexRef.current = compileCompletionIndex(schemaCache);
+    compiledForRef.current = { cache: schemaCache, engine };
+    lastEmittedRef.current = value;
 
     const customKeymap = keymap.of([
       {
@@ -434,7 +510,9 @@ export function SqlEditor({
         keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
-            callbacksRef.current.onChange(update.state.doc.toString());
+            const text = update.state.doc.toString();
+            lastEmittedRef.current = text;
+            callbacksRef.current.onChange(text);
           }
         }),
         EditorView.theme({
@@ -465,7 +543,10 @@ export function SqlEditor({
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
+    // Typing echoes our own onChange back as `value`: skip the O(n) doc comparison.
+    if (value === lastEmittedRef.current) return;
     const current = view.state.doc.toString();
+    lastEmittedRef.current = value;
     if (current !== value) {
       view.dispatch({
         changes: { from: 0, to: current.length, insert: value },
@@ -486,7 +567,10 @@ export function SqlEditor({
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
+    const compiled = compiledForRef.current;
+    if (compiled && compiled.cache === schemaCache && compiled.engine === engine) return;
     completionIndexRef.current = compileCompletionIndex(schemaCache);
+    compiledForRef.current = { cache: schemaCache, engine };
     view.dispatch({
       effects: schemaCompartment.current.reconfigure(
         autocompletion({
@@ -523,4 +607,4 @@ export function SqlEditor({
       className="h-full w-full overflow-hidden bg-background"
     />
   );
-}
+});

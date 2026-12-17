@@ -77,6 +77,18 @@ function mergeSchemaCacheWithSharing(
     return t;
   });
 
+  // Nothing changed: keep the previous object so subscribers (autocomplete index,
+  // object tree) don't recompute or re-render.
+  const unchanged =
+    sharedTables.length === prev.tables.length &&
+    sharedTables.every((t, idx) => t === prev.tables[idx]) &&
+    (prev.database ?? null) === (next.database ?? null) &&
+    Boolean(prev.partial) === Boolean(next.partial) &&
+    (prev.error ?? null) === (next.error ?? null) &&
+    prev.schemas.length === next.schemas.length &&
+    prev.schemas.every((s, idx) => s === next.schemas[idx]);
+  if (unchanged) return prev;
+
   return { ...next, tables: sharedTables };
 }
 

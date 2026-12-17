@@ -33,8 +33,8 @@ use plc_db_core::{
     TableStructure, TableSummary, TransactionState, TruncatedKind, UniqueConstraintDef,
 };
 use plc_db_sql::{
-    build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset,
-    is_oracle_plsql_block, SqlDialect,
+    build_count_sql, build_estimated_count_sql, build_oracle_select_page_sql_bound,
+    build_select_page_sql_with_keyset, is_oracle_plsql_block, SqlDialect,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -62,13 +62,14 @@ impl DbDriver for OracleDriver {
 
     async fn connect(&self, config: &ConnectionConfig) -> DbResult<Arc<dyn DbSession>> {
         let conn = open_connection(config).await?;
-        let current_schema = query_current_schema(&conn).await.unwrap_or_else(|_| {
-            config
-                .username
-                .clone()
-                .unwrap_or_default()
-                .to_ascii_uppercase()
-        });
+        let fallback_user = config
+            .username
+            .clone()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let (current_schema, session_user) = query_schema_and_user(&conn)
+            .await
+            .unwrap_or_else(|_| (fallback_user.clone(), fallback_user));
         Ok(Arc::new(OracleSession {
             conn: RwLock::new(Arc::new(conn)),
             config: config.clone(),
@@ -76,7 +77,9 @@ impl DbDriver for OracleDriver {
             auto_commit: config.auto_commit,
             tx: Mutex::new(SessionTracker::default()),
             current_schema: Mutex::new(current_schema),
+            session_user,
             structure_cache: StructureCache::default(),
+            count_conn: tokio::sync::Mutex::new(None),
         }))
     }
 
@@ -137,10 +140,77 @@ async fn open_connection(config: &ConnectionConfig) -> DbResult<Connection> {
     Ok(conn)
 }
 
+const USER_COLUMNS_SQL: &str = "SELECT COLUMN_NAME, DATA_TYPE, CHAR_LENGTH, DATA_LENGTH, \
+     DATA_PRECISION, DATA_SCALE, NULLABLE, COLUMN_ID \
+     FROM USER_TAB_COLUMNS WHERE TABLE_NAME = :1 ORDER BY COLUMN_ID";
+
+const ALL_COLUMNS_SQL: &str = "SELECT COLUMN_NAME, DATA_TYPE, CHAR_LENGTH, DATA_LENGTH, \
+     DATA_PRECISION, DATA_SCALE, NULLABLE, COLUMN_ID \
+     FROM ALL_TAB_COLUMNS WHERE OWNER = :1 AND TABLE_NAME = :2 ORDER BY COLUMN_ID";
+
+/// PK / FK / UNIQUE columns ('C' rows) and index columns ('I' rows) of a table
+/// owned by the login user. Referenced (FK target) constraints may live in another
+/// schema, hence ALL_* for `r` / `rc`.
+const USER_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, cc.COLUMN_NAME, \
+            r.OWNER, r.TABLE_NAME, rc.COLUMN_NAME, c.DELETE_RULE, cc.POSITION \
+     FROM USER_CONSTRAINTS c \
+     JOIN USER_CONS_COLUMNS cc ON cc.CONSTRAINT_NAME = c.CONSTRAINT_NAME \
+     LEFT JOIN ALL_CONSTRAINTS r \
+       ON r.OWNER = c.R_OWNER AND r.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME \
+     LEFT JOIN ALL_CONS_COLUMNS rc \
+       ON rc.OWNER = r.OWNER AND rc.CONSTRAINT_NAME = r.CONSTRAINT_NAME \
+      AND rc.POSITION = cc.POSITION \
+     WHERE c.TABLE_NAME = :1 AND c.CONSTRAINT_TYPE IN ('P', 'R', 'U') \
+     UNION ALL \
+     SELECT 'I', i.INDEX_NAME, i.UNIQUENESS, ic.COLUMN_NAME, i.INDEX_TYPE, \
+            NULL, NULL, NULL, ic.COLUMN_POSITION \
+     FROM USER_INDEXES i \
+     JOIN USER_IND_COLUMNS ic ON ic.INDEX_NAME = i.INDEX_NAME \
+     WHERE i.TABLE_NAME = :2 AND i.TABLE_OWNER = USER \
+     ORDER BY 1, 2, 9";
+
+const ALL_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, cc.COLUMN_NAME, \
+            r.OWNER, r.TABLE_NAME, rc.COLUMN_NAME, c.DELETE_RULE, cc.POSITION \
+     FROM ALL_CONSTRAINTS c \
+     JOIN ALL_CONS_COLUMNS cc \
+       ON cc.OWNER = c.OWNER AND cc.CONSTRAINT_NAME = c.CONSTRAINT_NAME \
+     LEFT JOIN ALL_CONSTRAINTS r \
+       ON r.OWNER = c.R_OWNER AND r.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME \
+     LEFT JOIN ALL_CONS_COLUMNS rc \
+       ON rc.OWNER = r.OWNER AND rc.CONSTRAINT_NAME = r.CONSTRAINT_NAME \
+      AND rc.POSITION = cc.POSITION \
+     WHERE c.OWNER = :1 AND c.TABLE_NAME = :2 AND c.CONSTRAINT_TYPE IN ('P', 'R', 'U') \
+     UNION ALL \
+     SELECT 'I', i.INDEX_NAME, i.UNIQUENESS, ic.COLUMN_NAME, i.INDEX_TYPE, \
+            NULL, NULL, NULL, ic.COLUMN_POSITION \
+     FROM ALL_INDEXES i \
+     JOIN ALL_IND_COLUMNS ic ON ic.INDEX_OWNER = i.OWNER AND ic.INDEX_NAME = i.INDEX_NAME \
+     WHERE i.TABLE_OWNER = :3 AND i.TABLE_NAME = :4 \
+     ORDER BY 1, 2, 9";
+
 const NLS_ISO_SESSION: &str = "ALTER SESSION SET \
      NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' \
      NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6' \
      NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM'";
+
+async fn query_schema_and_user(conn: &Connection) -> DbResult<(String, String)> {
+    let res = conn
+        .query(
+            "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL",
+            &[],
+        )
+        .await
+        .map_err(map_err)?;
+    let row = res
+        .rows
+        .first()
+        .ok_or_else(|| DbError::Internal("CURRENT_SCHEMA unavailable".into()))?;
+    let get = |i: usize| row.get(i).and_then(Value::as_str).map(ToString::to_string);
+    match (get(0), get(1)) {
+        (Some(schema), Some(user)) => Ok((schema, user)),
+        _ => Err(DbError::Internal("CURRENT_SCHEMA unavailable".into())),
+    }
+}
 
 async fn query_current_schema(conn: &Connection) -> DbResult<String> {
     let res = conn
@@ -187,7 +257,12 @@ pub struct OracleSession {
     auto_commit: bool,
     tx: Mutex<SessionTracker>,
     current_schema: Mutex<String>,
+    /// Login user: its own objects are read through the cheaper USER_* views.
+    session_user: String,
     structure_cache: StructureCache,
+    /// Side connection for exact counts (opened lazily, reused, dropped on timeout
+    /// or error) and the number of COUNT texts it ran (cursor-leak recycle).
+    count_conn: tokio::sync::Mutex<Option<(Connection, usize)>>,
 }
 
 /// What a statement does to the transaction.
@@ -309,12 +384,31 @@ fn pad2(v: u8) -> String {
     format!("{v:02}")
 }
 
+/// Converts an owned Oracle value, moving strings / bytes instead of cloning them.
+/// `grid` turns large text / binary into previews without copying the whole value.
+fn into_db_value(val: Value, col: &ColumnInfo, grid: bool) -> DbValue {
+    match val {
+        Value::String(s) if grid => DbValue::text_for_grid(&s),
+        Value::String(s) => DbValue::Text(s),
+        Value::Bytes(b) if grid => DbValue::bytes_for_grid(&b),
+        Value::Bytes(b) => DbValue::bytes(&b),
+        Value::Json(j) if !grid => DbValue::Json(j.to_string()),
+        Value::Lob(LobValue::Inline(b)) if !grid && is_binary_lob(col) => DbValue::bytes(&b),
+        Value::Lob(LobValue::Inline(b)) if !grid => {
+            DbValue::Text(String::from_utf8_lossy(&b).into_owned())
+        }
+        Value::Vector(v) if !grid => DbValue::Text(format!("{v:?}")),
+        Value::Collection(c) if !grid => DbValue::Text(format!("{c:?}")),
+        other => to_db_value(&other, col),
+    }
+}
+
 /// Converts an Oracle value to a grid value (large text / binary as previews).
 fn to_db_value(val: &Value, col: &ColumnInfo) -> DbValue {
     match val {
         Value::Null => DbValue::Null,
-        Value::String(s) => DbValue::Text(s.clone()).into_grid_preview(),
-        Value::Bytes(b) => DbValue::bytes(b).into_grid_preview(),
+        Value::String(s) => DbValue::text_for_grid(s),
+        Value::Bytes(b) => DbValue::bytes_for_grid(b),
         Value::Integer(i) => DbValue::int64(*i),
         Value::Float(f) => DbValue::Float64(*f),
         Value::Number(n) => {
@@ -381,10 +475,8 @@ fn lob_to_db_value(lob: &LobValue, col: &ColumnInfo) -> DbValue {
         LobValue::Null => DbValue::Null,
         LobValue::Empty if is_binary_lob(col) => DbValue::bytes(&[]),
         LobValue::Empty => DbValue::Text(String::new()),
-        LobValue::Inline(bytes) if is_binary_lob(col) => DbValue::bytes(bytes).into_grid_preview(),
-        LobValue::Inline(bytes) => {
-            DbValue::Text(String::from_utf8_lossy(bytes).into_owned()).into_grid_preview()
-        }
+        LobValue::Inline(bytes) if is_binary_lob(col) => DbValue::bytes_for_grid(bytes),
+        LobValue::Inline(bytes) => DbValue::text_for_grid(&String::from_utf8_lossy(bytes)),
         // Not fetched inline: shown as a preview; Cell Inspector reads the full value.
         LobValue::Locator(_) => DbValue::Truncated {
             kind: if is_binary_lob(col) {
@@ -468,7 +560,13 @@ async fn fetch_rows(
     max_rows: Option<usize>,
     cancel: Option<&CancellationToken>,
 ) -> DbResult<FetchedRows> {
-    let first = conn.query(sql, params).await.map_err(map_err)?;
+    // `max_rows + 1` rows (the has-more probe) in the execute round-trip itself:
+    // a 100-row grid page no longer needs a second round-trip for its sentinel row.
+    let prefetch = max_rows.map_or(FETCH_BATCH, |m| m.saturating_add(1).min(FETCH_BATCH));
+    let first = conn
+        .query_with_prefetch(sql, params, prefetch as u32)
+        .await
+        .map_err(map_err)?;
     let columns = first.columns;
     let mut rows = first.rows;
     let mut server_more = first.has_more_rows;
@@ -638,17 +736,9 @@ impl OracleSession {
                 if kind == StmtKind::QueryForUpdate && !self.auto_commit {
                     self.mark_pending(1);
                 }
-                let rows = fetched
-                    .rows
-                    .iter()
-                    .map(|r| {
-                        r.values()
-                            .iter()
-                            .zip(&fetched.columns)
-                            .map(|(v, c)| to_db_value(v, c))
-                            .collect()
-                    })
-                    .collect();
+                let rows = self
+                    .convert_rows(&conn, fetched.rows, &fetched.columns, limits.full_values)
+                    .await?;
                 return Ok(QueryResult {
                     columns: fetched.columns.iter().map(column_meta).collect(),
                     rows,
@@ -722,6 +812,73 @@ impl OracleSession {
             elapsed_ms: start.elapsed().as_millis() as u64,
             has_more: false,
             message: Some(message),
+            result_id: None,
+        })
+    }
+
+    /// Consumes fetched rows (no raw + converted copies kept side by side). With
+    /// `full_values` (export) LOB locators are read in full instead of becoming
+    /// "open in Cell Inspector" placeholders.
+    async fn convert_rows(
+        &self,
+        conn: &Connection,
+        rows: Vec<Row>,
+        columns: &[ColumnInfo],
+        full_values: bool,
+    ) -> DbResult<Vec<Vec<DbValue>>> {
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut vals = Vec::with_capacity(columns.len());
+            for (v, c) in row.into_values().into_iter().zip(columns) {
+                vals.push(match v {
+                    Value::Lob(LobValue::Locator(_)) if full_values => {
+                        self.read_lob_value(conn, &v, c).await?
+                    }
+                    other => into_db_value(other, c, !full_values),
+                });
+            }
+            out.push(vals);
+        }
+        Ok(out)
+    }
+
+    /// Grid page with bind variables for OFFSET / FETCH and simple keyset values,
+    /// so all pages of a table share one SQL text (soft parse, cached cursor) and
+    /// paging no longer pushes the session towards the cursor-recycle reconnect.
+    async fn run_bound_page(
+        &self,
+        sql: &str,
+        binds: &[DbValue],
+        cancel: &CancellationToken,
+        max_rows: usize,
+    ) -> DbResult<QueryResult> {
+        let start = Instant::now();
+        let params: Vec<Value> = binds
+            .iter()
+            .map(|b| match b {
+                DbValue::Int64(s) => s
+                    .parse::<i64>()
+                    .map(Value::Integer)
+                    .unwrap_or_else(|_| Value::String(s.clone())),
+                DbValue::Text(s) | DbValue::Uuid(s) => Value::String(s.clone()),
+                _ => Value::Null,
+            })
+            .collect();
+        let conn = self.conn.read().await;
+        self.note_sql(sql);
+        let fetched = fetch_rows(&conn, sql, &params, Some(max_rows), Some(cancel)).await?;
+        let rows = self
+            .convert_rows(&conn, fetched.rows, &fetched.columns, false)
+            .await?;
+        Ok(QueryResult {
+            columns: fetched.columns.iter().map(column_meta).collect(),
+            rows,
+            rows_affected: None,
+            total_rows: None,
+            total_rows_estimated: false,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            has_more: fetched.has_more,
+            message: None,
             result_id: None,
         })
     }
@@ -881,59 +1038,38 @@ impl DbSession for OracleSession {
     ) -> DbResult<TableStructure> {
         let owner = self.resolve_schema(schema);
         let conn = self.conn.read().await;
-        let binds = [param(&owner), param(table)];
-
-        let cols = fetch_rows(
-            &conn,
-            "SELECT COLUMN_NAME, DATA_TYPE, CHAR_LENGTH, DATA_LENGTH, DATA_PRECISION, \
-                    DATA_SCALE, NULLABLE, COLUMN_ID \
-             FROM ALL_TAB_COLUMNS WHERE OWNER = :1 AND TABLE_NAME = :2 ORDER BY COLUMN_ID",
-            &binds,
-            None,
-            None,
-        )
-        .await?;
-        // PK / FK / UNIQUE in one round-trip.
-        let cons = fetch_rows(
-            &conn,
-            "SELECT c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, cc.COLUMN_NAME, r.OWNER, \
-                    r.TABLE_NAME, rc.COLUMN_NAME, c.DELETE_RULE \
-             FROM ALL_CONSTRAINTS c \
-             JOIN ALL_CONS_COLUMNS cc \
-               ON cc.OWNER = c.OWNER AND cc.CONSTRAINT_NAME = c.CONSTRAINT_NAME \
-             LEFT JOIN ALL_CONSTRAINTS r \
-               ON r.OWNER = c.R_OWNER AND r.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME \
-             LEFT JOIN ALL_CONS_COLUMNS rc \
-               ON rc.OWNER = r.OWNER AND rc.CONSTRAINT_NAME = r.CONSTRAINT_NAME \
-              AND rc.POSITION = cc.POSITION \
-             WHERE c.OWNER = :1 AND c.TABLE_NAME = :2 AND c.CONSTRAINT_TYPE IN ('P', 'R', 'U') \
-             ORDER BY c.CONSTRAINT_NAME, cc.POSITION",
-            &binds,
-            None,
-            None,
-        )
-        .await?;
-        let idx = fetch_rows(
-            &conn,
-            "SELECT i.INDEX_NAME, i.UNIQUENESS, i.INDEX_TYPE, ic.COLUMN_NAME \
-             FROM ALL_INDEXES i \
-             JOIN ALL_IND_COLUMNS ic ON ic.INDEX_OWNER = i.OWNER AND ic.INDEX_NAME = i.INDEX_NAME \
-             WHERE i.TABLE_OWNER = :1 AND i.TABLE_NAME = :2 \
-             ORDER BY i.INDEX_NAME, ic.COLUMN_POSITION",
-            &binds,
-            None,
-            None,
-        )
-        .await?;
+        // Own objects: USER_* views skip the privilege checks that make ALL_* slow
+        // on large dictionaries. Constraints + indexes come in ONE round-trip.
+        let own = owner == self.session_user;
+        let (cols_sql, keys_sql, cols_binds, keys_binds) = if own {
+            (
+                USER_COLUMNS_SQL,
+                USER_KEYS_SQL,
+                vec![param(table)],
+                vec![param(table), param(table)],
+            )
+        } else {
+            (
+                ALL_COLUMNS_SQL,
+                ALL_KEYS_SQL,
+                vec![param(&owner), param(table)],
+                vec![param(&owner), param(table), param(&owner), param(table)],
+            )
+        };
+        let cols = fetch_rows(&conn, cols_sql, &cols_binds, None, None).await?;
+        let keys = fetch_rows(&conn, keys_sql, &keys_binds, None, None).await?;
         drop(conn);
+        let (idx_rows, cons_rows): (Vec<Row>, Vec<Row>) =
+            keys.rows.into_iter().partition(|r| str_at(r, 0) == "I");
 
         let mut pk: Option<PrimaryKeyDef> = None;
         let mut fks: BTreeMap<String, ForeignKeyDef> = BTreeMap::new();
         let mut uniques: BTreeMap<String, UniqueConstraintDef> = BTreeMap::new();
-        for r in &cons.rows {
-            let name = str_at(r, 0);
-            let col = str_at(r, 2);
-            match str_at(r, 1).as_str() {
+        // Key rows: KIND, NAME, TYPE, COLUMN, R_OWNER, R_TABLE, R_COLUMN, DELETE_RULE.
+        for r in &cons_rows {
+            let name = str_at(r, 1);
+            let col = str_at(r, 3);
+            match str_at(r, 2).as_str() {
                 "P" => pk
                     .get_or_insert_with(|| PrimaryKeyDef {
                         name: Some(name.clone()),
@@ -945,14 +1081,14 @@ impl DbSession for OracleSession {
                     let fk = fks.entry(name.clone()).or_insert_with(|| ForeignKeyDef {
                         name,
                         columns: vec![],
-                        ref_schema: opt_str_at(r, 3),
-                        ref_table: str_at(r, 4),
+                        ref_schema: opt_str_at(r, 4),
+                        ref_table: str_at(r, 5),
                         ref_columns: vec![],
                         on_update: None,
-                        on_delete: opt_str_at(r, 6),
+                        on_delete: opt_str_at(r, 7),
                     });
                     fk.columns.push(col);
-                    fk.ref_columns.push(str_at(r, 5));
+                    fk.ref_columns.push(str_at(r, 6));
                 }
                 _ => uniques
                     .entry(name.clone())
@@ -995,14 +1131,15 @@ impl DbSession for OracleSession {
             .collect();
 
         let mut indexes: BTreeMap<String, IndexDef> = BTreeMap::new();
-        for r in &idx.rows {
-            let name = str_at(r, 0);
+        // Index rows: KIND, NAME, UNIQUENESS, COLUMN, INDEX_TYPE.
+        for r in &idx_rows {
+            let name = str_at(r, 1);
             indexes
                 .entry(name.clone())
                 .or_insert_with(|| IndexDef {
                     is_primary: pk.as_ref().and_then(|p| p.name.as_deref()) == Some(&name),
-                    is_unique: str_at(r, 1) == "UNIQUE",
-                    index_type: opt_str_at(r, 2),
+                    is_unique: str_at(r, 2) == "UNIQUE",
+                    index_type: opt_str_at(r, 4),
                     columns: vec![],
                     name,
                 })
@@ -1168,7 +1305,11 @@ impl DbSession for OracleSession {
         cancel: CancellationToken,
     ) -> DbResult<QueryResult> {
         let fetch_limit = request.limit.saturating_add(1);
-        let sql = build_select_page_sql_with_keyset(
+        if cancel.is_cancelled() {
+            return Err(DbError::Cancelled);
+        }
+        self.maybe_recycle().await?;
+        let (bound_sql, binds) = build_oracle_select_page_sql_bound(
             request.schema.as_deref(),
             &request.table,
             where_clause,
@@ -1176,19 +1317,38 @@ impl DbSession for OracleSession {
             fetch_limit,
             request.offset,
             request.keyset_cursor.as_ref(),
-            SqlDialect::Oracle,
         );
-        let mut page = self
-            .execute_statement(
-                &sql,
-                cancel.clone(),
-                FetchLimits {
-                    max_rows: Some(fetch_limit),
-                },
-            )
-            .await?
-            .pop()
-            .unwrap_or_else(empty_query_result);
+        let mut page = match self
+            .run_bound_page(&bound_sql, &binds, &cancel, fetch_limit as usize)
+            .await
+        {
+            Ok(page) => page,
+            Err(DbError::Cancelled) => return Err(DbError::Cancelled),
+            // Safety net: the literal form (previous behaviour) if binding fails.
+            Err(_) => {
+                let sql = build_select_page_sql_with_keyset(
+                    request.schema.as_deref(),
+                    &request.table,
+                    where_clause,
+                    &request.sorts,
+                    fetch_limit,
+                    request.offset,
+                    request.keyset_cursor.as_ref(),
+                    SqlDialect::Oracle,
+                );
+                self.execute_statement(
+                    &sql,
+                    cancel.clone(),
+                    FetchLimits {
+                        max_rows: Some(fetch_limit),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .pop()
+                .unwrap_or_else(empty_query_result)
+            }
+        };
         trim_page_sentinel(&mut page, request.limit);
 
         if let Ok(structure) = self
@@ -1263,19 +1423,40 @@ impl DbSession for OracleSession {
             }
         }
 
-        // Exact COUNT(*) on a dedicated short-lived connection: Oracle has no
-        // per-statement timeout, and abandoning a request mid-flight would
-        // desynchronise this session's connection. Dropping the side connection
-        // on timeout ends that server session instead.
+        // Exact COUNT(*) on a side connection: Oracle has no per-statement timeout,
+        // and abandoning a request mid-flight would desynchronise this session's
+        // connection. The side connection is kept for later counts (a login costs
+        // several round-trips) and dropped on timeout / error, which ends the
+        // server session running the abandoned COUNT.
         let count_sql = build_count_sql(Some(&owner), table, where_clause, SqlDialect::Oracle);
         let timeout = Duration::from_millis(timeout_ms.clamp(200, 30_000));
+        let mut slot = self.count_conn.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(|(_, used)| *used >= CURSOR_RECYCLE_THRESHOLD)
+        {
+            // oracle-rs never closes cursors: recycle like the main connection.
+            if let Some((old, _)) = slot.take() {
+                let _ = old.close().await;
+            }
+        }
         let side = tokio::time::timeout(timeout, async {
-            let conn = open_connection(&self.config).await?;
+            if slot.is_none() {
+                *slot = Some((open_connection(&self.config).await?, 0));
+            }
+            let (conn, used) = slot
+                .as_mut()
+                .ok_or_else(|| DbError::Internal("count connection unavailable".into()))?;
+            *used += 1;
             let res = conn.query(&count_sql, &[]).await.map_err(map_err)?;
-            let _ = conn.close().await;
             Ok::<_, DbError>(res.rows.first().and_then(|r| int_at(r, 0)))
         })
         .await;
+        if !matches!(side, Ok(Ok(_))) {
+            // Timed out (request abandoned mid-flight) or failed: never reuse it.
+            *slot = None;
+        }
+        drop(slot);
         match side {
             Ok(Ok(n)) => Ok(TableCountResult {
                 count: n.map(|v| v.max(0) as u64),

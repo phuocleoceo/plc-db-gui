@@ -575,6 +575,8 @@ export type RedisValuePayload =
 export interface RedisKeyDetail {
   info: RedisKeyInfo;
   value: RedisValuePayload;
+  /** Set when the value shown is partial / lossy: the editor must stay read-only. */
+  readOnlyReason?: string | null;
 }
 
 export interface MongoCollectionInfo {
@@ -591,6 +593,10 @@ export interface MongoQueryRequest {
   sortJson?: string | null;
   limit: number;
   skip: number;
+  /** Count matches too (default true); pass false when paging the same query. */
+  withCount?: boolean;
+  /** Shorten long strings / binaries / arrays for list display (default false). */
+  preview?: boolean;
 }
 
 export interface MongoDocumentsPage {

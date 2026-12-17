@@ -30,11 +30,20 @@ import {
   type QueryResult,
 } from "../lib/bindings";
 import { formatDbValue, formatRowCount } from "../lib/format";
+import { useEventCallback } from "../lib/useEventCallback";
 import { useChangesetStore } from "../stores/useChangesetStore";
 import { useConnectionStore } from "../stores/useConnectionStore";
 import { useTransactionStore } from "../stores/useTransactionStore";
 import { useUiStore } from "../stores/useUiStore";
 import { useWorkspaceStore, type WorkspaceTab } from "../stores/useWorkspaceStore";
+
+const EMPTY_COLUMNS: QueryResult["columns"] = [];
+const EMPTY_ROWS: DbValue[][] = [];
+const BACKGROUND_COUNT_TIMEOUT_MS = 3000;
+
+function hasActiveFilters(filters: ColumnFilter[]): boolean {
+  return filters.some((f) => f.expression.trim().length > 0);
+}
 
 export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
   const session = useConnectionStore((s) => s.activeSessions[tab.sessionId]);
@@ -79,7 +88,18 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
   const [rowCount, setRowCount] = useState<number | null>(null);
   const [rowCountEstimated, setRowCountEstimated] = useState<boolean>(true);
   const [countingExact, setCountingExact] = useState<boolean>(false);
+  /** Background exact count for a filtered view timed out: total stays unknown, paging uses `hasMore`. */
+  const [countTimedOut, setCountTimedOut] = useState<boolean>(false);
   const lastCountKeyRef = useRef<string>("");
+  /** Sequence guard so a stale count (old filter / unmounted tab) never overwrites the current one. */
+  const countSeqRef = useRef(0);
+
+  useEffect(
+    () => () => {
+      countSeqRef.current += 1;
+    },
+    [],
+  );
 
   // U-11: Keyset cursor stack for O(log N) forward/backward paging when sorted by Primary Key
   const keysetCursorsRef = useRef<Map<number, KeysetCursor>>(new Map());
@@ -148,8 +168,42 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
 
         if (needsCount) {
           lastCountKeyRef.current = countKey;
+          const seq = ++countSeqRef.current;
           setRowCount(res.totalRows ?? null);
           setRowCountEstimated(Boolean(res.totalRowsEstimated));
+          setCountTimedOut(false);
+          setCountingExact(false);
+
+          // Filtered views: the backend returns the page immediately without a total
+          // instead of blocking on COUNT(*); count exactly in the background (bounded).
+          if (res.totalRows == null && hasActiveFilters(appliedFilters)) {
+            setCountingExact(true);
+            const countFilters = appliedFilters;
+            void api
+              .countTableRows(
+                tab.sessionId,
+                tab.schema ?? null,
+                tableName,
+                countFilters,
+                true,
+                BACKGROUND_COUNT_TIMEOUT_MS,
+              )
+              .then((countRes) => {
+                if (seq !== countSeqRef.current) return;
+                if (countRes.timedOut || countRes.count == null) {
+                  setCountTimedOut(true);
+                } else {
+                  setRowCount(countRes.count);
+                  setRowCountEstimated(countRes.estimated);
+                }
+              })
+              .catch(() => {
+                if (seq === countSeqRef.current) setCountTimedOut(true);
+              })
+              .finally(() => {
+                if (seq === countSeqRef.current) setCountingExact(false);
+              });
+          }
         }
 
         // Save keyset cursor for the next page (pageIndex + 1) when sorted by PK (U-11)
@@ -238,6 +292,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
 
   // U-07: On-demand bounded exact count running in background on meta_session
   const handleExactCount = async () => {
+    const seq = ++countSeqRef.current;
     setCountingExact(true);
     try {
       const res = await api.countTableRows(
@@ -248,7 +303,9 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
         true,
         3000,
       );
+      if (seq !== countSeqRef.current) return;
       if (res.timedOut) {
+        setCountTimedOut(rowCount == null);
         pushToast({
           kind: "warning",
           title: `Exact count timed out (>3s) on ${tableName}`,
@@ -257,16 +314,19 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
       } else if (res.count != null) {
         setRowCount(res.count);
         setRowCountEstimated(res.estimated);
+        setCountTimedOut(false);
         setStatusMessage(`Exact count for ${tableName}: ${res.count.toLocaleString()} rows (${res.elapsedMs}ms)`);
       }
     } catch (err) {
-      pushToast({ kind: "error", title: "Exact count failed", detail: String(err) });
+      if (seq === countSeqRef.current) {
+        pushToast({ kind: "error", title: "Exact count failed", detail: String(err) });
+      }
     } finally {
-      setCountingExact(false);
+      if (seq === countSeqRef.current) setCountingExact(false);
     }
   };
 
-  const handleToggleSort = (column: string, multi: boolean) => {
+  const handleToggleSort = useEventCallback((column: string, multi: boolean) => {
     guardUnsavedChanges("Changing sort order", () => {
       keysetCursorsRef.current.clear();
       setPageIndex(0);
@@ -278,7 +338,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
         return others;
       });
     });
-  };
+  });
 
   const handlePreviewChangeset = async () => {
     const cs = toTableChangeSet(tab.id);
@@ -327,16 +387,49 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
     }
   };
 
-  const handleForeignKeyJump = (refTable: string, refColumn: string, val: DbValue) => {
-    openTableTab({
-      sessionId: tab.sessionId,
-      connectionId: tab.connectionId,
-      schema: tab.schema ?? null,
-      table: refTable,
-      initialFilters: [{ column: refColumn, expression: `=${formatDbValue(val)}` }],
-      preview: false,
-    });
-  };
+  const handleForeignKeyJump = useEventCallback(
+    (refTable: string, refColumn: string, val: DbValue) => {
+      openTableTab({
+        sessionId: tab.sessionId,
+        connectionId: tab.connectionId,
+        schema: tab.schema ?? null,
+        table: refTable,
+        initialFilters: [{ column: refColumn, expression: `=${formatDbValue(val)}` }],
+        preview: false,
+      });
+    },
+  );
+
+  // Stable grid callbacks keep the memoized DataGrid from re-rendering on unrelated state changes
+  const handleGridEditCell = useCallback(
+    (pk: Record<string, DbValue>, col: string, val: DbValue) =>
+      recordCellEdit(tab.id, pk, col, val),
+    [recordCellEdit, tab.id],
+  );
+  const handleGridEditInsertedCell = useCallback(
+    (rowId: string, col: string, val: DbValue) => updateInsertedRowCell(tab.id, rowId, col, val),
+    [updateInsertedRowCell, tab.id],
+  );
+  const handleGridToggleDeleteRow = useCallback(
+    (pk: Record<string, DbValue>) => toggleDeleteRow(tab.id, pk),
+    [toggleDeleteRow, tab.id],
+  );
+  const handleGridRevertRow = useCallback(
+    (pk: Record<string, DbValue>) => revertRow(tab.id, pk),
+    [revertRow, tab.id],
+  );
+  const handleGridRemoveInsertedRow = useCallback(
+    (rowId: string) => removeInsertedRow(tab.id, rowId),
+    [removeInsertedRow, tab.id],
+  );
+  const handleGridUndo = useEventCallback(() => {
+    if (undoLast(tab.id)) {
+      setStatusMessage("Undid last grid edit");
+    }
+  });
+  const handleGridSave = useEventCallback(() => {
+    if (totalPendingChanges > 0) void handleCommitChangeset();
+  });
 
   return (
     <div className="flex h-full flex-col bg-background">
@@ -408,7 +501,14 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
         {/* Pagination + Estimated / On-demand Exact Row Count (U-07 & U-11) */}
         <div className="flex items-center gap-2 text-muted">
           {usedKeyset && <Badge variant="dev">Keyset</Badge>}
-          {rowCount != null ? (
+          {rowCount == null && countingExact ? (
+            <span
+              className="text-[11px] text-muted"
+              title="Counting matching rows in the background (3s limit)"
+            >
+              Counting…
+            </span>
+          ) : rowCount != null ? (
             <span
               className="tabular-nums text-[11px] text-foreground"
               title={
@@ -418,6 +518,13 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
               }
             >
               {formatRowCount(rowCount, rowCountEstimated)}
+            </span>
+          ) : countTimedOut ? (
+            <span
+              className="text-[11px] text-muted"
+              title="Exact count timed out (>3s); use Next while more rows exist"
+            >
+              Total unknown{result?.hasMore ? " · more rows" : ""}
             </span>
           ) : (
             <span className="text-[11px] text-muted">Count unknown</span>
@@ -512,8 +619,8 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
           <Panel minSize={40}>
             <DataGrid
               tableName={tableName}
-              columns={result?.columns ?? []}
-              rows={result?.rows ?? []}
+              columns={result?.columns ?? EMPTY_COLUMNS}
+              rows={result?.rows ?? EMPTY_ROWS}
               sorts={sorts}
               editable={!readOnly}
               primaryKeyColumns={pkCols}
@@ -521,21 +628,13 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
               deletesByPk={bucket?.deletesByPk}
               insertedRows={bucket?.inserts}
               onToggleSort={handleToggleSort}
-              onEditCell={(pk, col, val) => recordCellEdit(tab.id, pk, col, val)}
-              onEditInsertedCell={(rowId, col, val) =>
-                updateInsertedRowCell(tab.id, rowId, col, val)
-              }
-              onToggleDeleteRow={(pk) => toggleDeleteRow(tab.id, pk)}
-              onRevertRow={(pk) => revertRow(tab.id, pk)}
-              onRemoveInsertedRow={(rowId) => removeInsertedRow(tab.id, rowId)}
-              onUndo={() => {
-                if (undoLast(tab.id)) {
-                  setStatusMessage("Undid last grid edit");
-                }
-              }}
-              onSave={() => {
-                if (totalPendingChanges > 0) void handleCommitChangeset();
-              }}
+              onEditCell={handleGridEditCell}
+              onEditInsertedCell={handleGridEditInsertedCell}
+              onToggleDeleteRow={handleGridToggleDeleteRow}
+              onRevertRow={handleGridRevertRow}
+              onRemoveInsertedRow={handleGridRemoveInsertedRow}
+              onUndo={handleGridUndo}
+              onSave={handleGridSave}
               onInspectCell={setInspected}
               onForeignKeyJump={handleForeignKeyJump}
             />

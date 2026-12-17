@@ -47,6 +47,9 @@ where
     let dialect = SqlDialect::from(session.engine());
 
     let mut buffer = String::new();
+    // `$$` markers in `buffer`, counted per line as it is appended: re-scanning
+    // the whole buffer on every line was quadratic in the buffer size.
+    let mut dollar_quotes = 0usize;
     let mut line = String::new();
     let mut bytes_processed = 0u64;
     let mut statements_executed = 0u64;
@@ -72,11 +75,12 @@ where
         let read_bytes = reader.read_line(&mut line)?;
         let eof = read_bytes == 0;
         bytes_processed += read_bytes as u64;
+        dollar_quotes += line.matches("$$").count();
         buffer.push_str(&line);
 
         // Flush buffer when a semicolon-terminated line arrives or on EOF / 256KB threshold
         let ready_to_flush = eof
-            || (buffer.trim_end().ends_with(';') && !inside_open_dollar_quote(&buffer))
+            || (buffer.trim_end().ends_with(';') && dollar_quotes.is_multiple_of(2))
             || buffer.len() >= 256 * 1024;
 
         if ready_to_flush && !buffer.trim().is_empty() {
@@ -86,7 +90,14 @@ where
                     break;
                 }
                 match session
-                    .execute_statement(&span.sql, cancel.clone(), FetchLimits { max_rows: Some(1) })
+                    .execute_statement(
+                        &span.sql,
+                        cancel.clone(),
+                        FetchLimits {
+                            max_rows: Some(1),
+                            ..Default::default()
+                        },
+                    )
                     .await
                 {
                     Ok(_) => {
@@ -112,6 +123,7 @@ where
                 }
             }
             buffer.clear();
+            dollar_quotes = 0;
 
             if last_emit.elapsed() >= Duration::from_millis(100) {
                 on_progress(IoProgressEvent {
@@ -149,9 +161,4 @@ where
     };
     on_progress(final_evt.clone());
     Ok(final_evt)
-}
-
-fn inside_open_dollar_quote(buf: &str) -> bool {
-    // Simple odd-count heuristic for `$$` blocks in PostgreSQL dump files
-    buf.matches("$$").count() % 2 == 1
 }

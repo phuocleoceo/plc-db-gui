@@ -11,7 +11,8 @@ import {
   ShieldAlert,
   Sun,
 } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { api, type ConnectionConfig } from "../../lib/bindings";
 import { cn } from "../../lib/cn";
@@ -20,7 +21,11 @@ import { useChangesetStore } from "../../stores/useChangesetStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
 import { useSchemaStore } from "../../stores/useSchemaStore";
 import { useUiStore } from "../../stores/useUiStore";
-import { useWorkspaceStore, type WorkspaceTab } from "../../stores/useWorkspaceStore";
+import {
+  getTabSql,
+  useWorkspaceStore,
+  type WorkspaceTab,
+} from "../../stores/useWorkspaceStore";
 import { TableDataTab } from "../../views/TableDataTab";
 import { ObjectTree } from "../ObjectTree/ObjectTree";
 import { Badge, Button } from "../ui/primitives";
@@ -68,22 +73,36 @@ function renderTabBody(tab: WorkspaceTab, isDark: boolean) {
     case "redis":
       return (
         <Suspense fallback={<div className="p-4 text-xs text-muted">Loading Redis view...</div>}>
-          <RedisView tab={tab} />
+          <RedisView tab={tab} isDark={isDark} />
         </Suspense>
       );
     case "mongo":
       return (
         <Suspense fallback={<div className="p-4 text-xs text-muted">Loading MongoDB view...</div>}>
-          <MongoView tab={tab} />
+          <MongoView tab={tab} isDark={isDark} />
         </Suspense>
       );
   }
 }
 
+/**
+ * Selects its own tab from the store so a change to one tab (dirty flag, title, ...)
+ * only re-renders that tab's body, not every mounted tab.
+ */
+const TabBody = memo(function TabBody({ tabId, isDark }: { tabId: string; isDark: boolean }) {
+  const tab = useWorkspaceStore((s) => s.tabs.find((t) => t.id === tabId));
+  if (!tab) return null;
+  return renderTabBody(tab, isDark);
+});
+
 export function AppShell({ isDark }: { isDark: boolean }) {
   const [lockingProd, setLockingProd] = useState(false);
 
-  const tabs = useWorkspaceStore((s) => s.tabs);
+  // Subscribe to tab IDs only (shallow) so tab content/flag changes don't re-render the shell
+  const tabIds = useWorkspaceStore(useShallow((s) => s.tabs.map((t) => t.id)));
+  const activeTabSessionId = useWorkspaceStore(
+    (s) => s.tabs.find((t) => t.id === s.activeTabId)?.sessionId ?? null,
+  );
   const activeTabId = useWorkspaceStore((s) => s.activeTabId);
   const splitTabId = useWorkspaceStore((s) => s.splitTabId);
   const lruTabIds = useWorkspaceStore((s) => s.lruTabIds);
@@ -118,18 +137,19 @@ export function AppShell({ isDark }: { isDark: boolean }) {
   const pushToast = useUiStore((s) => s.pushToast);
 
   const activeSession = selectedSessionId ? activeSessions[selectedSessionId] : undefined;
-  const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
-  const splitTab = splitTabId ? tabs.find((t) => t.id === splitTabId) ?? null : null;
+  const hasActiveTab = activeTabId !== null && tabIds.includes(activeTabId);
+  const hasSplitTab = splitTabId !== null && tabIds.includes(splitTabId);
 
   const effectiveSession =
-    (activeTab && activeSessions[activeTab.sessionId]) ?? activeSession;
+    (activeTabSessionId !== null ? activeSessions[activeTabSessionId] : undefined) ??
+    activeSession;
 
   const activeConnColor = effectiveSession?.color ?? null;
 
   // U-22: Safe close tab flow (Save / Discard / Cancel when dirty)
   const requestCloseTab = useCallback(
     (tabId: string) => {
-      const target = tabs.find((t) => t.id === tabId);
+      const target = useWorkspaceStore.getState().tabs.find((t) => t.id === tabId);
       if (!target) return;
 
       if (!target.dirty) {
@@ -150,7 +170,7 @@ export function AppShell({ isDark }: { isDark: boolean }) {
               name: target.title,
               folder: null,
               connectionId: target.connectionId,
-              sql: target.sql ?? "",
+              sql: getTabSql(target.id),
               createdAt: now,
               updatedAt: now,
             });
@@ -184,7 +204,7 @@ export function AppShell({ isDark }: { isDark: boolean }) {
 
       closeTab(tabId);
     },
-    [tabs, closeTab, discardChangesetTab, requestCloseTabPrompt, toTableChangeSet],
+    [closeTab, discardChangesetTab, requestCloseTabPrompt, toTableChangeSet],
   );
 
   // Global IDE keyboard shortcuts & UI Zoom (keyboard + Cmd/Ctrl wheel)
@@ -408,7 +428,7 @@ export function AppShell({ isDark }: { isDark: boolean }) {
 
       {/* Active Tab(s) Content with LRU keep-alive (U-42) & Onboarding Empty State (U-29) */}
       <div className="relative min-h-0 flex-1">
-        {!activeTab ? (
+        {!hasActiveTab || !activeTabId ? (
           <div className="flex h-full flex-col items-center justify-center gap-6 overflow-y-auto p-6 text-center">
             <div className="space-y-1.5">
               <div className="mx-auto mb-2 flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/10 text-primary">
@@ -531,19 +551,23 @@ export function AppShell({ isDark }: { isDark: boolean }) {
               </div>
             </div>
           </div>
-        ) : splitTab && splitTab.id !== activeTab.id ? (
+        ) : hasSplitTab && splitTabId && splitTabId !== activeTabId ? (
           <PanelGroup direction="horizontal">
-            <Panel minSize={30}>{renderTabBody(activeTab, isDark)}</Panel>
+            <Panel minSize={30}>
+              <TabBody tabId={activeTabId} isDark={isDark} />
+            </Panel>
             <PanelResizeHandle className="w-1 bg-border hover:bg-primary/60 transition-colors" />
-            <Panel minSize={30}>{renderTabBody(splitTab, isDark)}</Panel>
+            <Panel minSize={30}>
+              <TabBody tabId={splitTabId} isDark={isDark} />
+            </Panel>
           </PanelGroup>
         ) : (
           // U-42: Keep up to 5 LRU tabs mounted so switching preserves state/results
-          tabs
-            .filter((t) => mountedTabIds.has(t.id))
-            .map((t) => (
-              <div key={t.id} className={cn("h-full w-full", t.id !== activeTab.id && "hidden")}>
-                {renderTabBody(t, isDark)}
+          tabIds
+            .filter((id) => mountedTabIds.has(id))
+            .map((id) => (
+              <div key={id} className={cn("h-full w-full", id !== activeTabId && "hidden")}>
+                <TabBody tabId={id} isDark={isDark} />
               </div>
             ))
         )}
@@ -730,7 +754,7 @@ export function AppShell({ isDark }: { isDark: boolean }) {
         isDark={isDark}
         activeSession={effectiveSession}
         activeConnColor={activeConnColor}
-        openTabCount={tabs.length}
+        openTabCount={tabIds.length}
       />
     </div>
   );
