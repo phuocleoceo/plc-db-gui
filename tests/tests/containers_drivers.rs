@@ -5,8 +5,9 @@
 //! `cargo test -p plc-db-tests -- --ignored --test-threads=1`
 
 use plc_db_core::{
-    DatabaseEngine, DbDriver, DbError, DbResult, DbSession, DbValue, FetchLimits, MongoQueryRequest,
-    QueryResult, RedisValuePayload, RowDelete, RowIdentityMode, RowUpdate, SslMode, TableChangeSet,
+    DatabaseEngine, DbDriver, DbError, DbResult, DbSession, DbValue, FetchLimits,
+    MongoQueryRequest, QueryResult, RedisValuePayload, RowDelete, RowIdentityMode, RowUpdate,
+    SslMode, TableChangeSet,
 };
 use plc_db_drivers::{
     mongo::MongoDriver,
@@ -522,11 +523,7 @@ fn page_request(schema: Option<&str>, table: &str) -> plc_db_core::TableDataRequ
     }
 }
 
-async fn load_page(
-    session: &Arc<dyn DbSession>,
-    schema: Option<&str>,
-    table: &str,
-) -> QueryResult {
+async fn load_page(session: &Arc<dyn DbSession>, schema: Option<&str>, table: &str) -> QueryResult {
     session
         .query_table_page(
             &page_request(schema, table),
@@ -664,7 +661,10 @@ async fn postgres_tables_without_primary_key() {
     // `json` and `real` are left out of the WHERE clause.
     assert!(plan.warnings.iter().any(|w| w.contains("doc, score")));
     assert_eq!(commit(&s, &cs, SqlDialect::Postgres).await.unwrap(), 1);
-    assert_eq!(scalar(&s, "SELECT COUNT(*) FROM np WHERE b = 'A'").await, "1");
+    assert_eq!(
+        scalar(&s, "SELECT COUNT(*) FROM np WHERE b = 'A'").await,
+        "1"
+    );
     // The UPDATE moved the tuple (new ctid): replaying it matches 0 rows.
     match commit(&s, &cs, SqlDialect::Postgres).await {
         Err(DbError::AffectedRowsMismatch { actual: 0, .. }) => {}
@@ -696,7 +696,10 @@ async fn postgres_tables_without_primary_key() {
             "{table}"
         );
     }
-    let structure = s.get_table_structure(Some("public"), "uq_expr").await.unwrap();
+    let structure = s
+        .get_table_structure(Some("public"), "uq_expr")
+        .await
+        .unwrap();
     assert!(structure.indexes.iter().all(|i| i.is_partial));
 
     let view = load_page(&s, Some("public"), "np_view").await;
@@ -748,7 +751,10 @@ async fn mysql_tables_without_primary_key() {
         }) => {}
         other => panic!("expected a 2-row mismatch, got {other:?}"),
     }
-    assert_eq!(scalar(&s, "SELECT COUNT(*) FROM dup WHERE b = 'A'").await, "2");
+    assert_eq!(
+        scalar(&s, "SELECT COUNT(*) FROM dup WHERE b = 'A'").await,
+        "2"
+    );
 
     // The unique row (NULL compared with IS NULL) is updated.
     let mut cs = changeset_for(&p, None, "dup");

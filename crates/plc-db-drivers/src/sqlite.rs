@@ -1,6 +1,6 @@
 use crate::{
-    apply_page_structure, build_cell_inspector_payload, empty_query_result, fetch_page_with_row_ids,
-    full_cell_sql, row_id_page_sql, take_single_cell, trim_page_sentinel,
+    apply_page_structure, build_cell_inspector_payload, empty_query_result,
+    fetch_page_with_row_ids, full_cell_sql, row_id_page_sql, take_single_cell, trim_page_sentinel,
 };
 use async_trait::async_trait;
 use plc_db_core::{
@@ -569,11 +569,11 @@ impl DbSession for SqliteSession {
             };
             let without_rowid = create_sql.as_deref().is_some_and(is_without_rowid_sql);
             let hidden_row_id = if kind == TableKind::Table && !without_rowid {
-                sqlite_rowid_alias(cols.iter().map(|c: &ColumnDef| c.name.as_str())).map(
-                    |alias| HiddenRowIdKind::SqliteRowid {
+                sqlite_rowid_alias(cols.iter().map(|c: &ColumnDef| c.name.as_str())).map(|alias| {
+                    HiddenRowIdKind::SqliteRowid {
                         alias: alias.to_string(),
-                    },
-                )
+                    }
+                })
             } else {
                 None
             };
@@ -1299,10 +1299,22 @@ mod tests {
     #[tokio::test]
     async fn structure_reports_kind_rowid_alias_and_restricted_indexes() {
         let s = memory_session().await;
-        exec(&s, "CREATE TABLE t (a INT NOT NULL, b TEXT NOT NULL, c TEXT)").await;
-        exec(&s, "CREATE UNIQUE INDEX t_partial ON t (a) WHERE c IS NOT NULL").await;
+        exec(
+            &s,
+            "CREATE TABLE t (a INT NOT NULL, b TEXT NOT NULL, c TEXT)",
+        )
+        .await;
+        exec(
+            &s,
+            "CREATE UNIQUE INDEX t_partial ON t (a) WHERE c IS NOT NULL",
+        )
+        .await;
         exec(&s, "CREATE UNIQUE INDEX t_expr ON t (a, lower(b))").await;
-        exec(&s, "CREATE TABLE w (k TEXT PRIMARY KEY, v INT) WITHOUT ROWID").await;
+        exec(
+            &s,
+            "CREATE TABLE w (k TEXT PRIMARY KEY, v INT) WITHOUT ROWID",
+        )
+        .await;
         exec(&s, "CREATE TABLE r (rowid INT, _rowid_ INT, v TEXT)").await;
         exec(&s, "CREATE VIEW v AS SELECT a FROM t").await;
 
@@ -1356,7 +1368,10 @@ mod tests {
         upd.primary_key = BTreeMap::from([("email".to_string(), DbValue::Text("a@x".into()))]);
         cs.updates.push(upd);
         assert_eq!(commit(&s, &cs).await.unwrap(), 1);
-        assert_eq!(scalar(&s, "SELECT n FROM u WHERE email = 'a@x'").await, "10");
+        assert_eq!(
+            scalar(&s, "SELECT n FROM u WHERE email = 'a@x'").await,
+            "10"
+        );
 
         let pn = page(&s, "un").await;
         assert_eq!(pn.row_identity_mode, Some(RowIdentityMode::HiddenRowId));
@@ -1379,8 +1394,14 @@ mod tests {
         cs.updates
             .push(update_row(&p, 0, "b", DbValue::Text("B".into())));
         assert_eq!(commit(&s, &cs).await.unwrap(), 1);
-        assert_eq!(scalar(&s, "SELECT COUNT(*) FROM d WHERE b = 'B'").await, "1");
-        assert_eq!(scalar(&s, "SELECT COUNT(*) FROM d WHERE b = 'A'").await, "1");
+        assert_eq!(
+            scalar(&s, "SELECT COUNT(*) FROM d WHERE b = 'B'").await,
+            "1"
+        );
+        assert_eq!(
+            scalar(&s, "SELECT COUNT(*) FROM d WHERE b = 'A'").await,
+            "1"
+        );
     }
 
     #[tokio::test]
@@ -1441,16 +1462,18 @@ mod tests {
         let dup_rows: Vec<usize> = (0..p.rows.len())
             .filter(|i| p.rows[*i][3] == DbValue::Text("A".into()))
             .collect();
-        let null_row = (0..p.rows.len())
-            .find(|i| p.rows[*i][3].is_null())
-            .unwrap();
+        let null_row = (0..p.rows.len()).find(|i| p.rows[*i][3].is_null()).unwrap();
 
         // Updating one of two identical rows matches 2 rows -> rolled back.
         let mut cs = base_changeset(&p, "s");
         cs.updates
             .push(update_row(&p, dup_rows[0], "v", DbValue::Text("B".into())));
-        cs.updates
-            .push(update_row(&p, null_row, "v", DbValue::Text("was null".into())));
+        cs.updates.push(update_row(
+            &p,
+            null_row,
+            "v",
+            DbValue::Text("was null".into()),
+        ));
         match commit(&s, &cs).await {
             Err(DbError::AffectedRowsMismatch {
                 expected,
@@ -1463,13 +1486,23 @@ mod tests {
             }
             other => panic!("expected a mismatch, got {other:?}"),
         }
-        assert_eq!(scalar(&s, "SELECT COUNT(*) FROM s WHERE v = 'A'").await, "2");
-        assert_eq!(scalar(&s, "SELECT COUNT(*) FROM s WHERE v IS NULL").await, "1");
+        assert_eq!(
+            scalar(&s, "SELECT COUNT(*) FROM s WHERE v = 'A'").await,
+            "2"
+        );
+        assert_eq!(
+            scalar(&s, "SELECT COUNT(*) FROM s WHERE v IS NULL").await,
+            "1"
+        );
 
         // A unique row (with NULL) is updated fine.
         let mut cs = base_changeset(&p, "s");
-        cs.updates
-            .push(update_row(&p, null_row, "v", DbValue::Text("was null".into())));
+        cs.updates.push(update_row(
+            &p,
+            null_row,
+            "v",
+            DbValue::Text("was null".into()),
+        ));
         assert_eq!(commit(&s, &cs).await.unwrap(), 1);
 
         // Deleting both identical rows -> one DELETE expecting 2 rows.

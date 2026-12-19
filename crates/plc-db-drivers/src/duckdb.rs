@@ -1,7 +1,7 @@
 use crate::{
-    apply_page_structure, build_cell_inspector_payload, empty_query_result, fetch_page_with_row_ids,
-    full_cell_sql, group_cached_tables, row_id_page_sql, take_single_cell, trim_page_sentinel,
-    StructureCache,
+    apply_page_structure, build_cell_inspector_payload, empty_query_result,
+    fetch_page_with_row_ids, full_cell_sql, group_cached_tables, row_id_page_sql, take_single_cell,
+    trim_page_sentinel, StructureCache,
 };
 use async_trait::async_trait;
 use duckdb::{types::ValueRef, AccessMode, Config, Connection, InterruptHandle};

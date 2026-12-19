@@ -978,7 +978,9 @@ fn hidden_rowid_predicate(
                 return Err(invalid());
             };
             let (oid, block, offset) = parse_pg_row_locator(raw).ok_or_else(invalid)?;
-            Ok(format!("tableoid = {oid} AND ctid = '({block},{offset})'::tid"))
+            Ok(format!(
+                "tableoid = {oid} AND ctid = '({block},{offset})'::tid"
+            ))
         }
         SqlDialect::Oracle => {
             let DbValue::Text(raw) = locator else {
@@ -1505,9 +1507,13 @@ mod changeset_tests {
     #[test]
     fn primary_key_update_and_delete_expect_one_row() {
         let mut cs = changeset(RowIdentityMode::PrimaryKey, &["id"]);
-        cs.updates
-            .push(update(values(&[("id", DbValue::int64(1))]), "name", DbValue::Text("a".into())));
-        cs.deletes.push(delete(values(&[("id", DbValue::int64(2))])));
+        cs.updates.push(update(
+            values(&[("id", DbValue::int64(1))]),
+            "name",
+            DbValue::Text("a".into()),
+        ));
+        cs.deletes
+            .push(delete(values(&[("id", DbValue::int64(2))])));
         cs.inserts.push(RowInsert {
             client_row_id: "n1".into(),
             values: values(&[("id", DbValue::int64(3))]),
@@ -1542,7 +1548,10 @@ mod changeset_tests {
             plan.statements[0].sql,
             "DELETE FROM `t` WHERE `email` = 'a@b.c'"
         );
-        assert!(plan.warnings.iter().any(|w| w.contains("unique key (email)")));
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("unique key (email)")));
     }
 
     #[test]
@@ -1610,10 +1619,8 @@ mod changeset_tests {
     fn all_columns_without_comparable_column_is_blocked() {
         let mut cs = changeset(RowIdentityMode::AllColumns, &[]);
         cs.column_types = types(&[("payload", "BLOB")]);
-        cs.deletes.push(delete(values(&[(
-            "payload",
-            DbValue::bytes(&[1, 2, 3]),
-        )])));
+        cs.deletes
+            .push(delete(values(&[("payload", DbValue::bytes(&[1, 2, 3]))])));
         let err = build_changeset_plan(&cs, SqlDialect::Sqlite).unwrap_err();
         assert!(err.to_string().contains("No comparable columns"));
     }
@@ -1694,10 +1701,16 @@ mod changeset_tests {
         let bad = [
             (SqlDialect::Sqlite, DbValue::Text("1 OR 1=1".into())),
             (SqlDialect::Sqlite, DbValue::Int64("1 OR 1=1".into())),
-            (SqlDialect::Postgres, DbValue::Text("1:(0,1)' OR '1'='1".into())),
+            (
+                SqlDialect::Postgres,
+                DbValue::Text("1:(0,1)' OR '1'='1".into()),
+            ),
             (SqlDialect::Postgres, DbValue::Text("(0,1)".into())),
             (SqlDialect::Postgres, DbValue::int64(1)),
-            (SqlDialect::Oracle, DbValue::Text("AAAR3s') OR ('1'='1".into())),
+            (
+                SqlDialect::Oracle,
+                DbValue::Text("AAAR3s') OR ('1'='1".into()),
+            ),
             (SqlDialect::Oracle, DbValue::Text("AAAR3sAAEAAAACX".into())),
             (SqlDialect::MySql, DbValue::int64(1)),
         ];
@@ -1754,20 +1767,56 @@ mod changeset_tests {
     #[test]
     fn comparability_allowlist_per_dialect() {
         let text = DbValue::Text("x".into());
-        assert!(is_comparable_for_where(Some("varchar(10)"), &text, SqlDialect::MySql));
-        assert!(!is_comparable_for_where(Some("text"), &text, SqlDialect::MySql));
-        assert!(!is_comparable_for_where(Some("json"), &text, SqlDialect::MySql));
+        assert!(is_comparable_for_where(
+            Some("varchar(10)"),
+            &text,
+            SqlDialect::MySql
+        ));
+        assert!(!is_comparable_for_where(
+            Some("text"),
+            &text,
+            SqlDialect::MySql
+        ));
+        assert!(!is_comparable_for_where(
+            Some("json"),
+            &text,
+            SqlDialect::MySql
+        ));
         assert!(is_comparable_for_where(
             Some("int(11) unsigned"),
             &DbValue::int64(1),
             SqlDialect::MySql
         ));
-        assert!(!is_comparable_for_where(Some("ntext"), &text, SqlDialect::Mssql));
-        assert!(!is_comparable_for_where(Some("datetime"), &text, SqlDialect::Mssql));
-        assert!(is_comparable_for_where(Some("NVARCHAR2(20)"), &text, SqlDialect::Oracle));
-        assert!(!is_comparable_for_where(Some("CLOB"), &text, SqlDialect::Oracle));
-        assert!(!is_comparable_for_where(Some("json"), &text, SqlDialect::Postgres));
-        assert!(!is_comparable_for_where(Some("double precision"), &text, SqlDialect::Postgres));
+        assert!(!is_comparable_for_where(
+            Some("ntext"),
+            &text,
+            SqlDialect::Mssql
+        ));
+        assert!(!is_comparable_for_where(
+            Some("datetime"),
+            &text,
+            SqlDialect::Mssql
+        ));
+        assert!(is_comparable_for_where(
+            Some("NVARCHAR2(20)"),
+            &text,
+            SqlDialect::Oracle
+        ));
+        assert!(!is_comparable_for_where(
+            Some("CLOB"),
+            &text,
+            SqlDialect::Oracle
+        ));
+        assert!(!is_comparable_for_where(
+            Some("json"),
+            &text,
+            SqlDialect::Postgres
+        ));
+        assert!(!is_comparable_for_where(
+            Some("double precision"),
+            &text,
+            SqlDialect::Postgres
+        ));
         // No declared type: values compare exactly (floats are excluded per value).
         assert!(is_comparable_for_where(Some(""), &text, SqlDialect::Sqlite));
         assert!(!is_comparable_for_where(
@@ -1775,11 +1824,23 @@ mod changeset_tests {
             &DbValue::Float64(1.5),
             SqlDialect::Sqlite
         ));
-        assert!(is_comparable_for_where(Some("DATETIME"), &text, SqlDialect::Sqlite));
-        assert!(!is_comparable_for_where(Some("REAL"), &text, SqlDialect::Sqlite));
+        assert!(is_comparable_for_where(
+            Some("DATETIME"),
+            &text,
+            SqlDialect::Sqlite
+        ));
+        assert!(!is_comparable_for_where(
+            Some("REAL"),
+            &text,
+            SqlDialect::Sqlite
+        ));
         assert!(!is_comparable_for_where(None, &text, SqlDialect::Sqlite));
         // NULL only needs a known column.
-        assert!(is_comparable_for_where(Some("BLOB"), &DbValue::Null, SqlDialect::Sqlite));
+        assert!(is_comparable_for_where(
+            Some("BLOB"),
+            &DbValue::Null,
+            SqlDialect::Sqlite
+        ));
         // Large binary values are excluded even on an allowed type.
         assert!(!is_comparable_for_where(
             Some("bytea"),
@@ -1804,15 +1865,8 @@ mod changeset_tests {
 
     #[test]
     fn page_sql_gets_row_id_as_last_column() {
-        let sql = build_select_page_sql(
-            None,
-            "t",
-            Some("\"a\" = 1"),
-            &[],
-            51,
-            0,
-            SqlDialect::Sqlite,
-        );
+        let sql =
+            build_select_page_sql(None, "t", Some("\"a\" = 1"), &[], 51, 0, SqlDialect::Sqlite);
         assert_eq!(
             select_page_with_row_id(
                 &sql,
