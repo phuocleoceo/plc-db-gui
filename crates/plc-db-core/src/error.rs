@@ -138,9 +138,10 @@ pub struct ErrorPayload {
     pub line: Option<u32>,
     pub col: Option<u32>,
     pub detail: Option<String>,
-    /// Present only for `AFFECTED_ROWS_MISMATCH`.
+    /// Present only for `AFFECTED_ROWS_MISMATCH`. Boxed so `Result<_, ErrorPayload>`
+    /// stays small (clippy::result_large_err); serde/specta treat `Box<T>` as `T`.
     #[serde(default)]
-    pub affected_rows: Option<AffectedRowsMismatchInfo>,
+    pub affected_rows: Option<Box<AffectedRowsMismatchInfo>>,
 }
 
 impl From<DbError> for ErrorPayload {
@@ -298,13 +299,13 @@ impl From<DbError> for ErrorPayload {
                     line: None,
                     col: None,
                     detail: Some(sql_preview.clone()),
-                    affected_rows: Some(AffectedRowsMismatchInfo {
+                    affected_rows: Some(Box::new(AffectedRowsMismatchInfo {
                         statement_index,
                         row_key,
                         expected,
                         actual,
                         sql_preview,
-                    }),
+                    })),
                 }
             }
         }
