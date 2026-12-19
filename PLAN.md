@@ -27,7 +27,7 @@
    - **Vùng chọn dạng range (`CellRange`):** Lưu selection bằng danh sách hình chữ nhật `{ r1, c1, r2, c2 }` (kiểm tra `O(số range)` thay vì lưu từng ô), hỗ trợ Shift+mũi tên, Ctrl/Cmd+A, Ctrl/Cmd+click; copy vùng lớn (>1000 ô) xử lý trực tiếp tại Rust (`copy_result_range`) với nhiều định dạng (TSV, CSV, JSON, Markdown, SQL `INSERT`/`UPDATE`).
    - **Đếm dòng thông minh:** Không chạy `COUNT(*)` mỗi lần đổi trang — ưu tiên ước lượng catalog (`pg_class.reltuples`, `information_schema.TABLES.TABLE_ROWS`, `sys.dm_db_partition_stats`) hiển thị dạng `~1.2M rows` kèm nút **Count exact** chạy nền có timeout (`3s`).
    - Lọc dữ liệu trực tiếp theo từng cột (cú pháp lọc kiểu Excel như `=10`, `>100`, `~abc`, `NULL`, `IN (...)`, `BETWEEN ... AND ...`) kèm kiểm tra lỗi cú pháp ngay tại chỗ (chặn áp dụng filter lỗi) và sắp xếp đa cột (`ORDER BY`).
-   - **Chỉnh sửa dữ liệu tại chỗ (Inline Edit) theo cơ chế Changeset:** Đánh dấu rõ các ô bị sửa / dòng thêm mới / dòng xóa, hỗ trợ **Preview SQL Script** trước khi bấm Commit (`Cmd/Ctrl + S`), Revert từng dòng / Undo (`Cmd/Ctrl + Z`), hoặc Revert toàn bộ; cảnh báo rõ và khóa sửa khi bảng không có Primary Key.
+   - **Chỉnh sửa dữ liệu tại chỗ (Inline Edit) theo cơ chế Changeset:** Đánh dấu rõ các ô bị sửa / dòng thêm mới / dòng xóa, hỗ trợ **Preview SQL Script** trước khi bấm Commit (`Cmd/Ctrl + S`), Revert từng dòng / Undo (`Cmd/Ctrl + Z`), hoặc Revert toàn bộ; chỉnh sửa theo **thang nhận diện dòng**: Primary Key → Unique NOT NULL → System RowID (`rowid` / `tableoid+ctid` / `ROWID`, kèm optimistic check giá trị gốc) → All Comparable Columns (hoặc Virtual Key do người dùng chọn); mọi UPDATE/DELETE kiểm tra `rows_affected` và tự rollback khi lệch; khóa chỉnh sửa với View / Materialized View (UPGRADE-2).
    - Cell Inspector xem/sửa giá trị dài (Text, JSON format đẹp, Binary/Hex, `NULL` tách biệt hoàn toàn với chuỗi rỗng `""`).
    - Nhảy nhanh theo khóa ngoại (Foreign Key lookup / jump).
 4. **SQL / Script Editor & Query Runner**
@@ -182,10 +182,12 @@ plc-db-gui/
   - Các kết quả >500 dòng chỉ đẩy cửa sổ đầu tiên qua IPC `ResultSetReady`, phần còn lại đọc theo cửa sổ từ `ResultStore`; có thể tối ưu thêm bằng raw bytes/columnar nếu benchmark vượt 50ms/5000 dòng.
 
 ### 4.3. Cơ chế Changeset & An Toàn Dữ Liệu (Học hỏi từ DbGate)
-- Mọi thao tác sửa ô, thêm dòng, xóa dòng trên DataGrid được gom thành `TableChangeSet` (khóa theo Primary Key; cảnh báo rõ nếu bảng không có PK).
+- Mọi thao tác sửa ô, thêm dòng, xóa dòng trên DataGrid được gom thành `TableChangeSet`. Mỗi dòng có `rowKey` (khóa UI) tách khỏi điều kiện `WHERE` (`primaryKey` = match values, `rowLocator`); `identityMode` (`RowIdentityMode`) do `query_table_page` quyết định (`QueryResult.rowIdentityMode/rowIdentityColumns/rowLocators`), rowid **không** nằm trong `columns`/`rows`.
 - Frontend gửi `TableChangeSet` xuống `plc-db-sql` (Rust):
-  - `preview_changeset_sql(...)` → trả về danh sách câu lệnh SQL chuẩn theo từng dialect để người dùng kiểm tra trước.
-  - `commit_changeset(...)` → thực thi toàn bộ trong **1 Transaction (`BEGIN ... COMMIT`)**, tự động `ROLLBACK` nếu có lỗi.
+  - `preview_changeset_sql(...)` → trả về danh sách câu lệnh SQL chuẩn theo từng dialect (kèm `warnings`: cột bị loại khỏi WHERE, chế độ no-PK) để người dùng kiểm tra trước.
+  - `commit_changeset(...)` → `build_changeset_plan` sinh `CheckedStatement { sql, expected_rows, row_key }` và gọi `execute_checked_transaction` trong **1 Transaction**; câu UPDATE/DELETE nào tác động khác `expected_rows` (mặc định 1; N khi gộp N dòng trùng hệt hoặc người dùng xác nhận "Apply to all N") → rollback toàn bộ, lỗi `AFFECTED_ROWS_MISMATCH` (`ErrorPayload.affectedRows`). Oracle chỉ rollback về savepoint `PLC_BATCH`.
+- Driver implement `execute_checked_transaction`; `execute_transaction(&[String])` là default wrapper (import, DDL không kiểm). MySQL bật `CLIENT_FOUND_ROWS` (affected = matched rows, cả ở Query tab); MSSQL đếm bằng `@@ROWCOUNT` của chính câu lệnh (không cộng dòng do trigger).
+- Cột chỉ vào `WHERE` theo giá trị gốc khi kiểu nằm trong allowlist từng dialect và giá trị không `Truncated`/`Float64`/`Array`/binary > 1 KiB.
 
 ### 4.4. SQL Statement Splitter & Autocomplete
 - **SQL Splitter (Rust — `plc-db-sql`):** Tách script thành các câu lệnh riêng biệt, xử lý chuẩn chuỗi nháy đơn/kép, comment `--` / `/* */`, PostgreSQL dollar-quoting (`$$ ... $$`), MySQL `DELIMITER`, giúp tính năng **"Chạy câu lệnh tại con trỏ"** chính xác tuyệt đối.

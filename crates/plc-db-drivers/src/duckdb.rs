@@ -1,13 +1,16 @@
 use crate::{
-    annotate_columns, empty_query_result, group_cached_tables, trim_page_sentinel, StructureCache,
+    apply_page_structure, build_cell_inspector_payload, empty_query_result, fetch_page_with_row_ids,
+    full_cell_sql, group_cached_tables, row_id_page_sql, take_single_cell, trim_page_sentinel,
+    StructureCache,
 };
 use async_trait::async_trait;
 use duckdb::{types::ValueRef, AccessMode, Config, Connection, InterruptHandle};
 use plc_db_core::{
-    CachedColumnMeta, ColumnDef, ColumnMeta, ConnectionConfig, ConnectionTestResult, CountMode,
-    DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult, DbSession, DbValue, ExplainResult,
-    FetchLimits, PrimaryKeyDef, QueryResult, SchemaCache, SchemaInfo, TableCountResult,
-    TableDataRequest, TableKind, TableStructure, TableSummary,
+    CachedColumnMeta, CellInspectorPayload, CheckedStatement, ColumnDef, ColumnMeta,
+    ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
+    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, HiddenRowIdKind,
+    PrimaryKeyDef, QueryResult, RowLocator, SchemaCache, SchemaInfo, TableCountResult,
+    TableDataRequest, TableKind, TableStructure, TableSummary, UniqueConstraintDef,
 };
 use plc_db_sql::{build_count_sql, build_select_page_sql_with_keyset, SqlDialect};
 use std::sync::{Arc, Mutex};
@@ -280,17 +283,67 @@ impl DbSession for DuckDbSession {
                 name: Some(format!("{table_name}_pkey")),
                 columns: pk_cols,
             });
+            // UNIQUE constraints (U2-05): one row per key column with its position.
+            let mut unique_rows: Vec<(i64, String, i64)> = guard
+                .prepare(
+                    "SELECT constraint_index, unnest(constraint_column_names), \
+                            unnest(range(1, len(constraint_column_names) + 1)) \
+                     FROM duckdb_constraints() \
+                     WHERE constraint_type = 'UNIQUE' AND schema_name = ? AND table_name = ?",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([&target_schema, &table_name], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .collect()
+                })
+                .unwrap_or_default();
+            unique_rows.sort_by_key(|(idx, _, pos)| (*idx, *pos));
+            let mut unique_constraints: Vec<UniqueConstraintDef> = Vec::new();
+            let mut current: Option<i64> = None;
+            for (idx, col, _) in unique_rows {
+                if current != Some(idx) {
+                    current = Some(idx);
+                    unique_constraints.push(UniqueConstraintDef {
+                        name: format!("{table_name}_unique_{idx}"),
+                        columns: vec![],
+                    });
+                }
+                if let Some(unique) = unique_constraints.last_mut() {
+                    unique.columns.push(col);
+                }
+            }
+            // Views are read-only; tables expose the `rowid` pseudo-column unless
+            // a real column of that name shadows it (U2-01).
+            let table_type: String = guard
+                .query_row(
+                    "SELECT table_type FROM information_schema.tables \
+                     WHERE table_schema = ? AND table_name = ?",
+                    [&target_schema, &table_name],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| "VIEW".into());
+            // Views — and objects the lookup did not find — are read-only.
+            let kind = if table_type == "BASE TABLE" || table_type == "LOCAL TEMPORARY" {
+                TableKind::Table
+            } else {
+                TableKind::View
+            };
+            let rowid_shadowed = cols.iter().any(|c| c.name.eq_ignore_ascii_case("rowid"));
+            let hidden_row_id = (kind == TableKind::Table && !rowid_shadowed)
+                .then_some(HiddenRowIdKind::DuckDbRowid);
             Ok(TableStructure {
                 schema: Some(target_schema),
                 name: table_name,
-                kind: TableKind::Table,
+                kind,
                 columns: cols,
                 primary_key,
                 foreign_keys: vec![],
                 indexes: vec![],
-                unique_constraints: vec![],
+                unique_constraints,
                 triggers: vec![],
                 comment: None,
+                hidden_row_id,
             })
         })
         .await
@@ -443,6 +496,10 @@ impl DbSession for DuckDbSession {
                 has_more,
                 message: None,
                 result_id: None,
+                row_identity_mode: None,
+                row_identity_columns: vec![],
+                row_locators: None,
+                metadata_warning: None,
             }])
         })
         .await
@@ -451,9 +508,9 @@ impl DbSession for DuckDbSession {
         res?
     }
 
-    async fn execute_transaction(
+    async fn execute_checked_transaction(
         &self,
-        statements: &[String],
+        statements: &[CheckedStatement],
         _cancel: CancellationToken,
     ) -> DbResult<u64> {
         if self.read_only {
@@ -468,14 +525,26 @@ impl DbSession for DuckDbSession {
             let mut guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
             let tx = guard.transaction().map_err(query_failed)?;
             let mut total = 0u64;
-            for sql in &stmts {
-                let n = tx.execute(sql, []).map_err(|e| DbError::QueryFailed {
-                    message: e.to_string(),
-                    line: None,
-                    col: None,
-                    detail: Some(sql.clone()),
-                })?;
-                total += n as u64;
+            for (idx, stmt) in stmts.iter().enumerate() {
+                let n = tx
+                    .execute(&stmt.sql, [])
+                    .map_err(|e| DbError::QueryFailed {
+                        message: e.to_string(),
+                        line: None,
+                        col: None,
+                        detail: Some(stmt.sql.clone()),
+                    })? as u64;
+                if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
+                    let _ = tx.rollback();
+                    return Err(DbError::affected_rows_mismatch(
+                        idx,
+                        stmt.row_key.clone(),
+                        expected,
+                        n,
+                        &stmt.sql,
+                    ));
+                }
+                total += n;
             }
             tx.commit().map_err(query_failed)?;
             Ok(total)
@@ -502,27 +571,27 @@ impl DbSession for DuckDbSession {
             request.keyset_cursor.as_ref(),
             SqlDialect::DuckDb,
         );
-        let mut page = self
-            .execute_statement(
-                &sql,
-                cancel.clone(),
-                FetchLimits {
-                    max_rows: Some(fetch_limit),
-                    ..Default::default()
-                },
-            )
-            .await?
-            .pop()
-            .unwrap_or_else(empty_query_result);
-        trim_page_sentinel(&mut page, request.limit);
-
-        // PK annotations make the grid editable (cached: not re-read on every page).
-        if let Ok(structure) = self
+        let limits = FetchLimits {
+            max_rows: Some(fetch_limit),
+            ..Default::default()
+        };
+        // Structure first (cached: not re-read on every page): it decides whether
+        // the page also reads `rowid` (U2-06).
+        let structure = self
             .cached_table_structure(request.schema.as_deref(), &request.table)
-            .await
-        {
-            annotate_columns(&mut page.columns, &structure, true);
-        }
+            .await;
+        let rowid_sql = row_id_page_sql(&sql, request, structure.as_ref().ok());
+        let (mut page, has_row_ids) =
+            fetch_page_with_row_ids(&sql, rowid_sql, &request.table, |query| {
+                let cancel = cancel.clone();
+                async move {
+                    let mut results = self.execute_statement(&query, cancel, limits).await?;
+                    Ok::<_, DbError>(results.pop().unwrap_or_else(empty_query_result))
+                }
+            })
+            .await?;
+        trim_page_sentinel(&mut page, request.limit);
+        apply_page_structure(&mut page, &structure, true, has_row_ids, &request.table);
 
         let effective_mode = match request.count_mode {
             CountMode::None if request.include_total_count => CountMode::Estimated,
@@ -630,6 +699,29 @@ impl DbSession for DuckDbSession {
             }),
             Err(e) => Err(query_failed(e)),
         }
+    }
+
+    async fn fetch_full_cell(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        column: &str,
+        locator: &RowLocator,
+    ) -> DbResult<CellInspectorPayload> {
+        let sql = full_cell_sql(schema, table, column, locator, SqlDialect::DuckDb)?;
+        let mut results = self
+            .execute_statement(
+                &sql,
+                CancellationToken::new(),
+                FetchLimits {
+                    max_rows: Some(2),
+                    full_values: true,
+                },
+            )
+            .await?;
+        let rows = results.pop().map(|r| r.rows).unwrap_or_default();
+        let val = take_single_cell(rows)?;
+        Ok(build_cell_inspector_payload(column, val))
     }
 
     async fn explain(&self, sql: &str, cancel: CancellationToken) -> DbResult<ExplainResult> {
@@ -796,5 +888,86 @@ mod tests {
         assert!(err.is_err());
         let res = exec(&s, "SELECT count(*) FROM t").await;
         assert_eq!(res[0].rows[0][0], DbValue::int64(0));
+    }
+
+    fn page_request(table: &str) -> TableDataRequest {
+        TableDataRequest {
+            schema: None,
+            table: table.into(),
+            limit: 100,
+            offset: 0,
+            sorts: vec![],
+            filters: vec![],
+            include_total_count: false,
+            count_mode: CountMode::None,
+            keyset_cursor: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn rowid_and_unique_key_identify_rows_without_primary_key() {
+        use plc_db_core::{RowIdentityMode, RowUpdate, TableChangeSet};
+        use std::collections::BTreeMap;
+
+        let s = memory_session().await;
+        exec(&s, "CREATE TABLE d (a INT, b VARCHAR)").await;
+        exec(&s, "INSERT INTO d VALUES (1, 'A'), (1, 'A')").await;
+        exec(&s, "CREATE TABLE u (email VARCHAR NOT NULL UNIQUE, n INT)").await;
+        exec(&s, "CREATE VIEW v AS SELECT a FROM d").await;
+
+        let p = s
+            .query_table_page(&page_request("d"), None, None, CancellationToken::new())
+            .await
+            .expect("page");
+        assert_eq!(p.row_identity_mode, Some(RowIdentityMode::HiddenRowId));
+        assert_eq!(p.columns.len(), 2);
+        let locators = p.row_locators.clone().expect("row ids");
+        assert_eq!(locators.len(), 2);
+
+        let changeset = TableChangeSet {
+            schema: None,
+            table: "d".into(),
+            primary_key_columns: vec![],
+            identity_mode: RowIdentityMode::HiddenRowId,
+            column_types: p
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), c.data_type.clone()))
+                .collect(),
+            updates: vec![RowUpdate {
+                primary_key: p
+                    .columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .zip(p.rows[0].iter().cloned())
+                    .collect(),
+                changes: BTreeMap::from([("b".to_string(), DbValue::Text("B".into()))]),
+                row_key: None,
+                row_locator: Some(locators[0].clone()),
+                expected_rows: None,
+            }],
+            ..Default::default()
+        };
+        let plan = plc_db_sql::build_changeset_plan(&changeset, SqlDialect::DuckDb).unwrap();
+        let n = s
+            .execute_checked_transaction(&plan.statements, CancellationToken::new())
+            .await
+            .expect("update");
+        assert_eq!(n, 1);
+        let res = exec(&s, "SELECT count(*) FROM d WHERE b = 'B'").await;
+        assert_eq!(res[0].rows[0][0], DbValue::int64(1));
+
+        let pu = s
+            .query_table_page(&page_request("u"), None, None, CancellationToken::new())
+            .await
+            .expect("page");
+        assert_eq!(pu.row_identity_mode, Some(RowIdentityMode::UniqueKey));
+        assert_eq!(pu.row_identity_columns, vec!["email".to_string()]);
+
+        let pv = s
+            .query_table_page(&page_request("v"), None, None, CancellationToken::new())
+            .await
+            .expect("page");
+        assert_eq!(pv.row_identity_mode, Some(RowIdentityMode::ReadOnly));
     }
 }

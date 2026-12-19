@@ -19,8 +19,10 @@ pub(crate) mod tls;
 
 use plc_db_core::{
     CachedColumnMeta, CachedTableMeta, CellInspectorPayload, ColumnMeta, DatabaseEngine, DbDriver,
-    DbError, DbResult, DbValue, QueryResult, TableStructure, TableSummary,
+    DbError, DbResult, DbValue, QueryResult, RowIdentityMode, RowLocator, TableDataRequest,
+    TableKind, TableStructure, TableSummary,
 };
+use plc_db_sql::SqlDialect;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -101,6 +103,192 @@ pub(crate) fn trim_page_sentinel(page: &mut QueryResult, limit: u32) {
         page.rows.truncate(limit);
         page.has_more = true;
     }
+    if let Some(locators) = page.row_locators.as_mut() {
+        locators.truncate(limit);
+    }
+}
+
+/// Table-wide unique key usable as row identity (U2-05): a unique constraint or
+/// unique index (drivers only report full-table, non-partial, non-expression,
+/// non-prefix ones with their columns) whose columns all exist and are `NOT NULL`.
+/// Several candidates: fewest columns, then by column names (stable).
+pub(crate) fn pick_unique_not_null_key(structure: &TableStructure) -> Option<Vec<String>> {
+    let not_null = |name: &String| {
+        structure
+            .columns
+            .iter()
+            .any(|c| &c.name == name && !c.nullable)
+    };
+    structure
+        .unique_constraints
+        .iter()
+        .map(|u| &u.columns)
+        .chain(
+            structure
+                .indexes
+                .iter()
+                .filter(|i| i.is_unique && !i.is_primary && !i.is_partial)
+                .map(|i| &i.columns),
+        )
+        .filter(|cols| !cols.is_empty() && cols.iter().all(&not_null))
+        .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        .cloned()
+}
+
+/// Row identity ladder (UPGRADE-2 §2): read-only object -> primary key ->
+/// unique NOT NULL key -> physical row id -> all comparable columns.
+pub(crate) fn resolve_row_identity(structure: &TableStructure) -> (RowIdentityMode, Vec<String>) {
+    if structure.kind != TableKind::Table {
+        return (RowIdentityMode::ReadOnly, vec![]);
+    }
+    let pk_cols: Vec<String> = match &structure.primary_key {
+        Some(pk) if !pk.columns.is_empty() => pk.columns.clone(),
+        _ => structure
+            .columns
+            .iter()
+            .filter(|c| c.is_primary_key)
+            .map(|c| c.name.clone())
+            .collect(),
+    };
+    if !pk_cols.is_empty() {
+        return (RowIdentityMode::PrimaryKey, pk_cols);
+    }
+    if let Some(key) = pick_unique_not_null_key(structure) {
+        return (RowIdentityMode::UniqueKey, key);
+    }
+    if structure.hidden_row_id.is_some() {
+        return (RowIdentityMode::HiddenRowId, vec![]);
+    }
+    (RowIdentityMode::AllColumns, vec![])
+}
+
+/// The grid page SQL extended with the physical row id column, when the table
+/// structure resolves to `HiddenRowId` (U2-06). `None`: run `page_sql` as is.
+pub(crate) fn row_id_page_sql(
+    page_sql: &str,
+    request: &TableDataRequest,
+    structure: Option<&TableStructure>,
+) -> Option<String> {
+    let structure = structure?;
+    if resolve_row_identity(structure).0 != RowIdentityMode::HiddenRowId {
+        return None;
+    }
+    plc_db_sql::select_page_with_row_id(
+        page_sql,
+        request.schema.as_deref(),
+        &request.table,
+        structure.hidden_row_id.as_ref()?,
+    )
+}
+
+/// Whether a failed row-id page query should be retried without the row id
+/// (engine / object does not support it), rather than reported (timeouts,
+/// cancellation, lost connections are reported).
+pub(crate) fn is_missing_row_id_error(err: &DbError) -> bool {
+    let DbError::QueryFailed { message, .. } = err else {
+        return false;
+    };
+    let msg = message.to_ascii_lowercase();
+    [
+        "no such column",
+        "does not exist",
+        "invalid identifier",
+        "ora-00904",
+        "ora-01445",
+        "binder error",
+        "not found",
+        "rowid",
+        "ctid",
+        "tableoid",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
+}
+
+/// Runs a grid page query through `run`: with the trailing row-id column when
+/// `rowid_sql` is set, falling back to the plain `page_sql` when the engine or
+/// object rejects the row id (U2-06). Returns the page — row ids already moved
+/// into `row_locators` — and whether it carries them.
+pub(crate) async fn fetch_page_with_row_ids<F, Fut>(
+    page_sql: &str,
+    rowid_sql: Option<String>,
+    table: &str,
+    run: F,
+) -> DbResult<(QueryResult, bool)>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = DbResult<QueryResult>>,
+{
+    if let Some(rowid_sql) = rowid_sql {
+        match run(rowid_sql).await {
+            Ok(mut page) => {
+                split_row_locators(&mut page);
+                return Ok((page, true));
+            }
+            Err(err) if is_missing_row_id_error(&err) => {
+                tracing::warn!(
+                    table = %table,
+                    error = %err,
+                    "Row id unavailable; falling back to matching rows by value"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((run(page_sql.to_string()).await?, false))
+}
+
+/// Moves the trailing row-id column added by [`row_id_page_sql`] out of
+/// `columns` / `rows` into `row_locators`.
+pub(crate) fn split_row_locators(page: &mut QueryResult) {
+    if page.columns.pop().is_none() {
+        return;
+    }
+    let locators = page
+        .rows
+        .iter_mut()
+        .map(|row| row.pop().unwrap_or(DbValue::Null))
+        .collect();
+    page.row_locators = Some(locators);
+}
+
+/// Annotates a table page from its structure and sets its row identity; when
+/// the structure could not be read, the page is still returned but marked
+/// read-only with the reason instead of looking like "no primary key" (U2-10).
+/// `has_row_ids`: the page carries `row_locators` (a `HiddenRowId` table read
+/// without them falls back to `AllColumns`).
+pub(crate) fn apply_page_structure(
+    page: &mut QueryResult,
+    structure: &DbResult<TableStructure>,
+    declared_types: bool,
+    has_row_ids: bool,
+    table: &str,
+) {
+    match structure {
+        Ok(structure) => {
+            annotate_columns(&mut page.columns, structure, declared_types);
+            let (mut mode, columns) = resolve_row_identity(structure);
+            if mode == RowIdentityMode::HiddenRowId && !has_row_ids {
+                mode = RowIdentityMode::AllColumns;
+            }
+            if mode != RowIdentityMode::HiddenRowId {
+                page.row_locators = None;
+            }
+            page.row_identity_mode = Some(mode);
+            page.row_identity_columns = columns;
+        }
+        Err(err) => {
+            tracing::warn!(
+                table = %table,
+                error = %err,
+                "Failed to load table structure for grid annotations"
+            );
+            page.metadata_warning = Some(format!("Could not read table constraints: {err}"));
+            page.row_identity_mode = Some(RowIdentityMode::ReadOnly);
+            page.row_identity_columns = vec![];
+            page.row_locators = None;
+        }
+    }
 }
 
 /// Builds schema-cache entries from a table list plus ONE bulk column query
@@ -138,7 +326,53 @@ pub(crate) fn empty_query_result() -> QueryResult {
         has_more: false,
         message: None,
         result_id: None,
+        row_identity_mode: None,
+        row_identity_columns: vec![],
+        row_locators: None,
+        metadata_warning: None,
     }
+}
+
+/// `SELECT <column>` for the Cell Inspector, reading at most 2 rows located by
+/// the same rules as changeset statements (U2-08).
+pub(crate) fn full_cell_sql(
+    schema: Option<&str>,
+    table: &str,
+    column: &str,
+    locator: &RowLocator,
+    dialect: SqlDialect,
+) -> DbResult<String> {
+    let where_sql = plc_db_sql::build_row_locator_where(locator, dialect)?;
+    let target = dialect.quote_table(schema, table);
+    let col = dialect.quote_ident(column);
+    Ok(match dialect {
+        SqlDialect::Mssql => format!("SELECT TOP (2) {col} FROM {target} WHERE {where_sql}"),
+        SqlDialect::Oracle => {
+            format!("SELECT {col} FROM {target} WHERE {where_sql} FETCH FIRST 2 ROWS ONLY")
+        }
+        _ => format!("SELECT {col} FROM {target} WHERE {where_sql} LIMIT 2"),
+    })
+}
+
+/// The single cell value of a [`full_cell_sql`] result; an error unless exactly
+/// one row matched, so the inspector never shows another row's value.
+pub(crate) fn take_single_cell(rows: Vec<Vec<DbValue>>) -> DbResult<DbValue> {
+    let mut rows = rows.into_iter();
+    let message = match (rows.next(), rows.next()) {
+        (Some(mut row), None) => return Ok(row.pop().unwrap_or(DbValue::Null)),
+        (None, _) => {
+            "The row no longer exists or was modified by another session. Refresh the data."
+        }
+        (Some(_), Some(_)) => {
+            "Several rows match this row's values, so the full value cannot be read safely."
+        }
+    };
+    Err(DbError::QueryFailed {
+        message: message.into(),
+        line: None,
+        col: None,
+        detail: None,
+    })
 }
 
 /// Registry of all statically compiled database engine drivers.

@@ -76,6 +76,11 @@ pub struct IndexDef {
     pub is_unique: bool,
     pub is_primary: bool,
     pub index_type: Option<String>,
+    /// Partial / filtered (`WHERE`), expression / function-based, prefix-length,
+    /// disabled or invalid index: `columns` alone are not guaranteed unique over
+    /// all rows, so it never serves as a row identity key (U2-05).
+    #[serde(default)]
+    pub is_partial: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -104,6 +109,23 @@ pub struct RoutineDef {
     pub return_type: Option<String>,
 }
 
+/// Physical row locator an engine exposes for a table (U2-01). Drivers fill it
+/// once in `get_table_structure`; the SQL is derived from this kind on the Rust
+/// side only, never accepted from the client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum HiddenRowIdKind {
+    /// SQLite rowid table; `alias` is the first of `_rowid_`, `rowid`, `oid`
+    /// that is not shadowed by a real column.
+    SqliteRowid { alias: String },
+    /// PostgreSQL heap / partitioned table: `tableoid` + `ctid`.
+    PgCtid,
+    /// Oracle `ROWID`.
+    OracleRowid,
+    /// DuckDB `rowid` pseudo-column.
+    DuckDbRowid,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TableStructure {
@@ -117,6 +139,10 @@ pub struct TableStructure {
     pub unique_constraints: Vec<UniqueConstraintDef>,
     pub triggers: Vec<TriggerDef>,
     pub comment: Option<String>,
+    /// Physical row id usable to locate rows of a table without a key
+    /// (`None` = not available: views, `WITHOUT ROWID`, foreign tables, MySQL, MSSQL).
+    #[serde(default)]
+    pub hidden_row_id: Option<HiddenRowIdKind>,
 }
 
 /// Lightweight schema metadata shipped to frontend CodeMirror 6 autocomplete.

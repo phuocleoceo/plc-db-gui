@@ -1,4 +1,5 @@
 use crate::{
+    changeset::{CheckedStatement, RowLocator},
     connection::{ConnectionConfig, ConnectionTestResult, DatabaseEngine},
     error::{DbError, DbResult},
     query::{
@@ -13,7 +14,7 @@ use crate::{
     value::{CellInspectorPayload, DbValue},
 };
 use async_trait::async_trait;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -99,11 +100,35 @@ pub trait DbSession: Send + Sync {
     ) -> DbResult<Vec<QueryResult>>;
 
     /// Executes a sequence of SQL statements atomically inside a single transaction.
+    ///
+    /// Thin wrapper over [`DbSession::execute_checked_transaction`] with every
+    /// statement unchecked (imports, DDL, scripts).
     async fn execute_transaction(
         &self,
         statements: &[String],
         cancel: CancellationToken,
-    ) -> DbResult<u64>;
+    ) -> DbResult<u64> {
+        let checked: Vec<CheckedStatement> = statements
+            .iter()
+            .map(|sql| CheckedStatement::unchecked(sql.as_str()))
+            .collect();
+        self.execute_checked_transaction(&checked, cancel).await
+    }
+
+    /// Executes statements atomically inside a single transaction. After each
+    /// statement with `expected_rows = Some(n)`, the transaction is rolled back
+    /// and [`DbError::AffectedRowsMismatch`] returned unless exactly `n` rows
+    /// were affected (U2-03). Returns the total number of affected rows.
+    async fn execute_checked_transaction(
+        &self,
+        _statements: &[CheckedStatement],
+        _cancel: CancellationToken,
+    ) -> DbResult<u64> {
+        Err(DbError::Unsupported {
+            engine: self.engine().display_name().into(),
+            operation: "transactions".into(),
+        })
+    }
 
     /// High-throughput bulk row import (U-44). Drivers may override with native
     /// `COPY FROM STDIN` (Postgres) or multi-row batched inserts.
@@ -151,12 +176,13 @@ pub trait DbSession: Send + Sync {
     }
 
     /// Fetches the full, non-truncated value of a single cell for Cell Inspector.
+    /// Implementations must fail unless the locator matches exactly one row.
     async fn fetch_full_cell(
         &self,
         _schema: Option<&str>,
         _table: &str,
         _column: &str,
-        _primary_key: &BTreeMap<String, DbValue>,
+        _locator: &RowLocator,
     ) -> DbResult<CellInspectorPayload> {
         Err(DbError::Unsupported {
             engine: self.engine().display_name().into(),

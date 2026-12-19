@@ -1,16 +1,18 @@
 use crate::{
-    annotate_columns, build_cell_inspector_payload, empty_query_result, tls::build_rustls_config,
-    trim_page_sentinel, StructureCache,
+    apply_page_structure, build_cell_inspector_payload, empty_query_result, fetch_page_with_row_ids,
+    full_cell_sql, row_id_page_sql, take_single_cell, tls::build_rustls_config, trim_page_sentinel,
+    StructureCache,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures::{pin_mut, SinkExt, TryStreamExt};
 use plc_db_core::{
-    CachedColumnMeta, CachedTableMeta, CellInspectorPayload, ColumnDef, ColumnMeta,
-    ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
-    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
-    PrimaryKeyDef, QueryResult, RoutineDef, SchemaCache, SchemaInfo, SslMode, TableCountResult,
-    TableDataRequest, TableKind, TableStructure, TableSummary, TriggerDef, TruncatedKind,
+    CachedColumnMeta, CachedTableMeta, CellInspectorPayload, CheckedStatement, ColumnDef,
+    ColumnMeta, ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo,
+    DbDriver, DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
+    HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RoutineDef, RowLocator, SchemaCache,
+    SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind, TableStructure,
+    TableSummary, TriggerDef, TruncatedKind,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
@@ -745,8 +747,31 @@ const PG_FK_SQL: &str = "SELECT con.conname, a.attname, rn.nspname, rc.relname, 
                            WHERE n.nspname = $1 AND c.relname = $2) \
      ORDER BY con.conname, k.ord";
 
-const PG_INDEXES_SQL: &str =
-    "SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = $1 AND tablename = $2";
+/// Indexes with their key columns in `indkey` order (U2-05). `restricted` marks
+/// indexes that cannot serve as a row identity: partial (`indpred`), expression
+/// key parts (`indkey` 0), invalid, or deferrable (`NOT indimmediate`).
+const PG_INDEXES_SQL: &str = "SELECT ic.relname, i.indisunique, i.indisprimary, \
+            (i.indpred IS NOT NULL OR NOT i.indisvalid OR NOT i.indimmediate \
+             OR 0 = ANY (i.indkey::int2[])) AS restricted, \
+            ARRAY(SELECT a.attname::text \
+                  FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
+                  JOIN pg_catalog.pg_attribute a \
+                    ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+                  ORDER BY k.ord) AS cols, \
+            am.amname::text \
+     FROM pg_catalog.pg_index i \
+     JOIN pg_catalog.pg_class c ON c.oid = i.indrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \
+     JOIN pg_catalog.pg_am am ON am.oid = ic.relam \
+     WHERE n.nspname = $1 AND c.relname = $2 \
+     ORDER BY ic.relname";
+
+/// Relation kind (`r`, `p`, `v`, `m`, `f`, …) of the inspected object (U2-01).
+const PG_RELKIND_SQL: &str = "SELECT c.relkind::text \
+     FROM pg_catalog.pg_class c \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE n.nspname = $1 AND c.relname = $2";
 
 fn pg_fk_action(code: &str) -> Option<String> {
     match code {
@@ -992,15 +1017,22 @@ impl DbSession for PostgresSession {
         let text_params: [(&(dyn ToSql + Sync), PgType); 2] =
             [(&target_schema, PgType::TEXT), (&table, PgType::TEXT)];
 
-        // All four lookups are independent: issue them together so
+        // All five lookups are independent: issue them together so
         // tokio-postgres pipelines them on the connection (1 RTT total instead
-        // of 4 × prepare + execute).
-        let (pk_rows, col_rows, fk_rows, idx_rows) = tokio::try_join!(
+        // of 5 × prepare + execute).
+        let (pk_rows, col_rows, fk_rows, idx_rows, kind_rows) = tokio::try_join!(
             self.catalog(PG_PK_SQL, &name_params),
             self.catalog(PG_COLUMNS_SQL, &text_params),
             self.catalog(PG_FK_SQL, &name_params),
             self.catalog(PG_INDEXES_SQL, &name_params),
+            self.catalog(PG_RELKIND_SQL, &name_params),
         )?;
+        // Not found (e.g. a view outside `public` opened without a schema):
+        // treated as a view, i.e. read-only, never as an editable table.
+        let relkind: String = kind_rows
+            .first()
+            .map(|r| r.get(0))
+            .unwrap_or_else(|| "v".into());
 
         let mut pk_name: Option<String> = None;
         let pk_cols: Vec<String> = pk_rows
@@ -1068,14 +1100,14 @@ impl DbSession for PostgresSession {
         let indexes: Vec<IndexDef> = idx_rows
             .into_iter()
             .map(|r| {
-                let name: String = r.get(0);
-                let def: String = r.get(1);
+                let am: String = r.get(5);
                 IndexDef {
-                    is_primary: pk_name.as_deref() == Some(name.as_str()),
-                    is_unique: def.contains("UNIQUE INDEX"),
-                    name,
-                    columns: vec![],
-                    index_type: Some("BTREE".into()),
+                    name: r.get(0),
+                    is_unique: r.get(1),
+                    is_primary: r.get(2),
+                    is_partial: r.get(3),
+                    columns: r.get(4),
+                    index_type: Some(am.to_ascii_uppercase()),
                 }
             })
             .collect();
@@ -1089,10 +1121,15 @@ impl DbSession for PostgresSession {
             })
         };
 
+        // `ctid` is only unique within one heap: `tableoid` disambiguates
+        // partitions / inheritance children. Foreign tables have no usable ctid.
+        let hidden_row_id =
+            matches!(relkind.as_str(), "r" | "p").then_some(HiddenRowIdKind::PgCtid);
+
         Ok(TableStructure {
             schema: Some(target_schema.to_string()),
             name: table.to_string(),
-            kind: TableKind::Table,
+            kind: pg_relkind_to_table_kind(&relkind),
             columns,
             primary_key,
             foreign_keys,
@@ -1100,6 +1137,7 @@ impl DbSession for PostgresSession {
             unique_constraints: vec![],
             triggers: vec![],
             comment: None,
+            hidden_row_id,
         })
     }
 
@@ -1268,6 +1306,10 @@ impl DbSession for PostgresSession {
                         has_more: false,
                         message: Some(format!("{affected} row(s) affected")),
                         result_id: None,
+                        row_identity_mode: None,
+                        row_identity_columns: vec![],
+                        row_locators: None,
+                        metadata_warning: None,
                     })
                 } else {
                     let columns: Vec<ColumnMeta> = stmt
@@ -1336,6 +1378,10 @@ impl DbSession for PostgresSession {
                         has_more,
                         message: None,
                         result_id: None,
+                        row_identity_mode: None,
+                        row_identity_columns: vec![],
+                        row_locators: None,
+                        metadata_warning: None,
                     })
                 }
             }
@@ -1455,9 +1501,9 @@ impl DbSession for PostgresSession {
         final_res
     }
 
-    async fn execute_transaction(
+    async fn execute_checked_transaction(
         &self,
-        statements: &[String],
+        statements: &[CheckedStatement],
         cancel: CancellationToken,
     ) -> DbResult<u64> {
         if self.read_only {
@@ -1471,9 +1517,24 @@ impl DbSession for PostgresSession {
             .map_err(pg_error_to_db_error)?;
 
         let mut total = 0u64;
-        for sql in statements {
-            match self.client.execute(sql, &[]).await {
-                Ok(n) => total += n,
+        for (idx, stmt) in statements.iter().enumerate() {
+            match self.client.execute(stmt.sql.as_str(), &[]).await {
+                // The command tag excludes rows changed by triggers. A `BEFORE`
+                // trigger returning NULL reports 0 rows (and trips the guard).
+                Ok(n) => {
+                    if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
+                        let _ = self.client.batch_execute("ROLLBACK").await;
+                        watcher.abort();
+                        return Err(DbError::affected_rows_mismatch(
+                            idx,
+                            stmt.row_key.clone(),
+                            expected,
+                            n,
+                            &stmt.sql,
+                        ));
+                    }
+                    total += n;
+                }
                 Err(err) => {
                     let _ = self.client.batch_execute("ROLLBACK").await;
                     watcher.abort();
@@ -1510,27 +1571,28 @@ impl DbSession for PostgresSession {
         // ourselves: hitting `max_rows` would fire a cancel request (a brand-new
         // TCP/TLS connection) for a query that has already finished — and a late
         // cancel can abort the next statement on this connection.
-        //
-        // The SELECT and the (cached) structure lookup are awaited together:
-        // tokio-postgres pipelines concurrent requests over one connection, so
-        // the round-trips overlap instead of adding up.
-        let (results, structure) = tokio::join!(
-            self.execute_statement(
-                &sql,
-                cancel.clone(),
-                FetchLimits {
-                    max_rows: Some(fetch_limit),
-                    ..Default::default()
-                },
-            ),
-            self.cached_table_structure(request.schema.as_deref(), &request.table),
-        );
-        let mut results = results?;
-        let mut page = results.pop().unwrap_or_else(empty_query_result);
+        let limits = FetchLimits {
+            max_rows: Some(fetch_limit),
+            ..Default::default()
+        };
+        // The structure decides whether the SELECT also reads `tableoid` + `ctid`
+        // (U2-06), so it is fetched first: one extra round trip on a cache miss
+        // (60 s TTL), none for the following pages.
+        let structure = self
+            .cached_table_structure(request.schema.as_deref(), &request.table)
+            .await;
+        let rowid_sql = row_id_page_sql(&sql, request, structure.as_ref().ok());
+        let (mut page, has_row_ids) =
+            fetch_page_with_row_ids(&sql, rowid_sql, &request.table, |query| {
+                let cancel = cancel.clone();
+                async move {
+                    let mut results = self.execute_statement(&query, cancel, limits).await?;
+                    Ok::<_, DbError>(results.pop().unwrap_or_else(empty_query_result))
+                }
+            })
+            .await?;
         trim_page_sentinel(&mut page, request.limit);
-        if let Ok(structure) = structure {
-            annotate_columns(&mut page.columns, &structure, false);
-        }
+        apply_page_structure(&mut page, &structure, false, has_row_ids, &request.table);
 
         let effective_mode = match request.count_mode {
             CountMode::None if request.include_total_count => CountMode::Estimated,
@@ -1681,27 +1743,19 @@ impl DbSession for PostgresSession {
         schema: Option<&str>,
         table: &str,
         column: &str,
-        primary_key: &BTreeMap<String, DbValue>,
+        locator: &RowLocator,
     ) -> DbResult<CellInspectorPayload> {
-        let dialect = SqlDialect::Postgres;
-        let target = dialect.quote_table(schema, table);
-        let col = dialect.quote_ident(column);
-        let where_parts: Vec<String> = primary_key
-            .iter()
-            .map(|(k, v)| format!("{} = {}", dialect.quote_ident(k), dialect.format_literal(v)))
-            .collect();
-        let sql = format!(
-            "SELECT {col} FROM {target} WHERE {} LIMIT 1",
-            where_parts.join(" AND ")
-        );
-        let row = self
+        let sql = full_cell_sql(schema, table, column, locator, SqlDialect::Postgres)?;
+        let rows = self
             .client
-            .query_typed_opt(&sql, &[])
+            .query_typed(&sql, &[])
             .await
             .map_err(pg_error_to_db_error)?;
-        let val = row
-            .map(|r| decode_pg_value(&r, 0, false))
-            .unwrap_or(DbValue::Null);
+        let val = take_single_cell(
+            rows.iter()
+                .map(|r| vec![decode_pg_value(r, 0, false)])
+                .collect(),
+        )?;
         Ok(build_cell_inspector_payload(column, val))
     }
 

@@ -1,17 +1,20 @@
 use crate::{
-    annotate_columns, build_cell_inspector_payload, empty_query_result, trim_page_sentinel,
+    apply_page_structure, build_cell_inspector_payload, empty_query_result, fetch_page_with_row_ids,
+    full_cell_sql, row_id_page_sql, take_single_cell, trim_page_sentinel,
 };
 use async_trait::async_trait;
 use plc_db_core::{
-    CachedColumnMeta, CachedTableMeta, CellInspectorPayload, ColumnDef, ColumnMeta,
-    ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
-    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
-    PrimaryKeyDef, QueryResult, SchemaCache, SchemaInfo, TableCountResult, TableDataRequest,
-    TableKind, TableStructure, TableSummary, TriggerDef,
+    CachedColumnMeta, CachedTableMeta, CellInspectorPayload, CheckedStatement, ColumnDef,
+    ColumnMeta, ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo,
+    DbDriver, DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
+    HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RowLocator, SchemaCache, SchemaInfo,
+    TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary, TriggerDef,
 };
-use plc_db_sql::{build_count_sql, build_select_page_sql_with_keyset, SqlDialect};
+use plc_db_sql::{
+    build_count_sql, build_select_page_sql_with_keyset, sqlite_rowid_alias, SqlDialect,
+};
 use rusqlite::{types::ValueRef, Connection, InterruptHandle, OpenFlags};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -118,6 +121,17 @@ fn sqlite_stat1_rows(conn: &Connection, table: &str) -> Option<i64> {
     stat.split_whitespace().next()?.parse().ok()
 }
 
+/// Whether a `CREATE TABLE` statement declares a `WITHOUT ROWID` table (no
+/// rowid to locate rows by). A false positive only downgrades to `AllColumns`.
+fn is_without_rowid_sql(create_sql: &str) -> bool {
+    create_sql
+        .to_ascii_uppercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .contains("WITHOUT ROWID")
+}
+
 fn sqlite_val_to_db_value(v: ValueRef<'_>, grid: bool) -> DbValue {
     match v {
         ValueRef::Null => DbValue::Null,
@@ -163,6 +177,10 @@ fn run_query_sync(
             has_more: false,
             message: Some(format!("{affected} row(s) affected")),
             result_id: None,
+            row_identity_mode: None,
+            row_identity_columns: vec![],
+            row_locators: None,
+            metadata_warning: None,
         });
     }
 
@@ -245,6 +263,10 @@ fn run_query_sync(
         has_more,
         message: None,
         result_id: None,
+        row_identity_mode: None,
+        row_identity_columns: vec![],
+        row_locators: None,
+        metadata_warning: None,
     })
 }
 
@@ -472,41 +494,94 @@ impl DbSession for SqliteSession {
                 let mut stmt = guard
                     .prepare(&format!("PRAGMA index_list(\"{escaped}\")"))
                     .map_err(|e| DbError::Internal(e.to_string()))?;
-                let idx_rows: Vec<(String, bool, String)> = stmt
+                let idx_rows: Vec<(String, bool, String, bool)> = stmt
                     .query_map([], |r| {
                         let name: String = r.get(1)?;
                         let unique: i32 = r.get(2)?;
                         let origin: String = r.get(3)?;
-                        Ok((name, unique != 0, origin))
+                        let partial: i32 = r.get(4)?;
+                        Ok((name, unique != 0, origin, partial != 0))
                     })
                     .map_err(|e| DbError::Internal(e.to_string()))?
-                    .filter_map(Result::ok)
-                    .collect();
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| DbError::Internal(e.to_string()))?;
 
-                for (idx_name, is_unique, origin) in idx_rows {
+                for (idx_name, is_unique, origin, partial) in idx_rows {
                     let idx_esc = idx_name.replace('"', "\"\"");
+                    // `index_xinfo` also reports expression key parts (cid = -2,
+                    // name NULL) that `index_info` + `filter_map(Result::ok)` used to
+                    // drop silently, making `UNIQUE (a, lower(b))` look like `UNIQUE (a)`.
                     let mut col_stmt = guard
-                        .prepare(&format!("PRAGMA index_info(\"{idx_esc}\")"))
+                        .prepare(&format!("PRAGMA index_xinfo(\"{idx_esc}\")"))
                         .map_err(|e| DbError::Internal(e.to_string()))?;
-                    let idx_cols: Vec<String> = col_stmt
-                        .query_map([], |r| r.get::<_, String>(2))
+                    let key_parts: Vec<(i64, Option<String>)> = col_stmt
+                        .query_map([], |r| {
+                            let cid: i64 = r.get(1)?;
+                            let name: Option<String> = r.get(2)?;
+                            let key: i32 = r.get(5)?;
+                            Ok((cid, name, key != 0))
+                        })
                         .map_err(|e| DbError::Internal(e.to_string()))?
-                        .filter_map(Result::ok)
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| DbError::Internal(e.to_string()))?
+                        .into_iter()
+                        .filter(|(_, _, key)| *key)
+                        .map(|(cid, name, _)| (cid, name))
                         .collect();
+                    let has_expression = key_parts
+                        .iter()
+                        .any(|(cid, name)| *cid == -2 || name.is_none());
                     indexes.push(IndexDef {
                         name: idx_name,
-                        columns: idx_cols,
+                        columns: key_parts.into_iter().filter_map(|(_, n)| n).collect(),
                         is_unique,
                         is_primary: origin == "pk",
                         index_type: Some("BTREE".into()),
+                        is_partial: partial || has_expression,
                     });
                 }
             }
 
+            // Object type and `WITHOUT ROWID` (U2-01): the schema's own catalog,
+            // then temp objects. An object found in neither is read-only.
+            let catalogs: Vec<String> = match schema_name.as_deref() {
+                Some(s) if s != "main" && s != "temp" => {
+                    vec![format!("\"{}\".sqlite_master", s.replace('"', "\"\""))]
+                }
+                Some("temp") => vec!["sqlite_temp_master".into()],
+                _ => vec!["sqlite_master".into(), "sqlite_temp_master".into()],
+            };
+            let found: Option<(String, Option<String>)> = catalogs.iter().find_map(|catalog| {
+                guard
+                    .query_row(
+                        &format!(
+                            "SELECT type, sql FROM {catalog} \
+                             WHERE name = ?1 AND type IN ('table', 'view') LIMIT 1"
+                        ),
+                        [&table_name],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok()
+            });
+            let (kind, create_sql) = match found {
+                Some((object_type, sql)) if object_type == "table" => (TableKind::Table, sql),
+                _ => (TableKind::View, None),
+            };
+            let without_rowid = create_sql.as_deref().is_some_and(is_without_rowid_sql);
+            let hidden_row_id = if kind == TableKind::Table && !without_rowid {
+                sqlite_rowid_alias(cols.iter().map(|c: &ColumnDef| c.name.as_str())).map(
+                    |alias| HiddenRowIdKind::SqliteRowid {
+                        alias: alias.to_string(),
+                    },
+                )
+            } else {
+                None
+            };
+
             Ok(TableStructure {
                 schema: schema_name,
                 name: table_name,
-                kind: TableKind::Table,
+                kind,
                 columns: cols,
                 primary_key,
                 foreign_keys,
@@ -514,6 +589,7 @@ impl DbSession for SqliteSession {
                 unique_constraints: vec![],
                 triggers: vec![],
                 comment: None,
+                hidden_row_id,
             })
         })
         .await
@@ -691,9 +767,9 @@ impl DbSession for SqliteSession {
         result.map(|r| vec![r])
     }
 
-    async fn execute_transaction(
+    async fn execute_checked_transaction(
         &self,
-        statements: &[String],
+        statements: &[CheckedStatement],
         _cancel: CancellationToken,
     ) -> DbResult<u64> {
         if self.read_only {
@@ -710,14 +786,27 @@ impl DbSession for SqliteSession {
                 detail: None,
             })?;
             let mut total = 0u64;
-            for sql in &stmts {
-                let n = tx.execute(sql, []).map_err(|e| DbError::QueryFailed {
-                    message: e.to_string(),
-                    line: None,
-                    col: None,
-                    detail: Some(sql.clone()),
-                })?;
-                total += n as u64;
+            for (idx, stmt) in stmts.iter().enumerate() {
+                let n = tx
+                    .execute(&stmt.sql, [])
+                    .map_err(|e| DbError::QueryFailed {
+                        message: e.to_string(),
+                        line: None,
+                        col: None,
+                        detail: Some(stmt.sql.clone()),
+                    })? as u64;
+                // `changes()` excludes rows changed by triggers. Returning early
+                // drops `tx`, which rolls the whole batch back.
+                if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
+                    return Err(DbError::affected_rows_mismatch(
+                        idx,
+                        stmt.row_key.clone(),
+                        expected,
+                        n,
+                        &stmt.sql,
+                    ));
+                }
+                total += n;
             }
             tx.commit().map_err(|e| DbError::QueryFailed {
                 message: e.to_string(),
@@ -803,26 +892,27 @@ impl DbSession for SqliteSession {
             request.keyset_cursor.as_ref(),
             SqlDialect::Sqlite,
         );
-        let mut results = self
-            .execute_statement(
-                &sql,
-                cancel.clone(),
-                FetchLimits {
-                    max_rows: Some(fetch_limit),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let mut page = results.pop().unwrap_or_else(empty_query_result);
-        trim_page_sentinel(&mut page, request.limit);
-
-        // Enrich column metadata with PK and FK info (local PRAGMAs: cheap, no cache needed)
-        if let Ok(structure) = self
+        let limits = FetchLimits {
+            max_rows: Some(fetch_limit),
+            ..Default::default()
+        };
+        // Structure first (local PRAGMAs: cheap, no cache needed): a table without
+        // a usable key is read with its rowid as an extra trailing column (U2-06).
+        let structure = self
             .get_table_structure(request.schema.as_deref(), &request.table)
-            .await
-        {
-            annotate_columns(&mut page.columns, &structure, true);
-        }
+            .await;
+        let rowid_sql = row_id_page_sql(&sql, request, structure.as_ref().ok());
+        let (mut page, has_row_ids) =
+            fetch_page_with_row_ids(&sql, rowid_sql, &request.table, |query| {
+                let cancel = cancel.clone();
+                async move {
+                    let mut results = self.execute_statement(&query, cancel, limits).await?;
+                    Ok::<_, DbError>(results.pop().unwrap_or_else(empty_query_result))
+                }
+            })
+            .await?;
+        trim_page_sentinel(&mut page, request.limit);
+        apply_page_structure(&mut page, &structure, true, has_row_ids, &request.table);
 
         let effective_mode = match request.count_mode {
             CountMode::None if request.include_total_count => CountMode::Estimated,
@@ -955,19 +1045,9 @@ impl DbSession for SqliteSession {
         schema: Option<&str>,
         table: &str,
         column: &str,
-        primary_key: &BTreeMap<String, DbValue>,
+        locator: &RowLocator,
     ) -> DbResult<CellInspectorPayload> {
-        let dialect = SqlDialect::Sqlite;
-        let target = dialect.quote_table(schema, table);
-        let col = dialect.quote_ident(column);
-        let where_parts: Vec<String> = primary_key
-            .iter()
-            .map(|(k, v)| format!("{} = {}", dialect.quote_ident(k), dialect.format_literal(v)))
-            .collect();
-        let sql = format!(
-            "SELECT {col} FROM {target} WHERE {} LIMIT 1",
-            where_parts.join(" AND ")
-        );
+        let sql = full_cell_sql(schema, table, column, locator, SqlDialect::Sqlite)?;
         let conn = Arc::clone(&self.conn);
         let col_name = column.to_string();
         let val = tokio::task::spawn_blocking(move || {
@@ -977,18 +1057,12 @@ impl DbSession for SqliteSession {
                 &sql,
                 false,
                 FetchLimits {
-                    max_rows: Some(1),
+                    max_rows: Some(2),
                     ..Default::default()
                 },
                 &CancellationToken::new(),
             )?;
-            Ok::<DbValue, DbError>(
-                res.rows
-                    .into_iter()
-                    .next()
-                    .and_then(|mut r| r.pop())
-                    .unwrap_or(DbValue::Null),
-            )
+            take_single_cell(res.rows)
         })
         .await
         .map_err(|e| DbError::Internal(e.to_string()))??;
@@ -1137,5 +1211,299 @@ mod tests {
             .await
             .expect("full");
         assert_eq!(full[0].rows[0][0], DbValue::Text(big));
+    }
+
+    // ---------------------------------------------------------------------
+    // UPGRADE-2: editing tables without a primary key
+    // ---------------------------------------------------------------------
+
+    use plc_db_core::{RowDelete, RowIdentityMode, RowUpdate, TableChangeSet};
+    use std::collections::BTreeMap;
+
+    fn page_request(table: &str) -> TableDataRequest {
+        TableDataRequest {
+            schema: None,
+            table: table.into(),
+            limit: 100,
+            offset: 0,
+            sorts: vec![],
+            filters: vec![],
+            include_total_count: false,
+            count_mode: CountMode::None,
+            keyset_cursor: None,
+        }
+    }
+
+    async fn page(s: &Arc<dyn DbSession>, table: &str) -> QueryResult {
+        s.query_table_page(&page_request(table), None, None, CancellationToken::new())
+            .await
+            .expect("page")
+    }
+
+    async fn scalar(s: &Arc<dyn DbSession>, sql: &str) -> String {
+        let res = s
+            .execute_statement(sql, CancellationToken::new(), FetchLimits::default())
+            .await
+            .expect(sql);
+        res[0].rows[0][0].to_display_string()
+    }
+
+    fn match_values(page: &QueryResult, row: usize) -> BTreeMap<String, DbValue> {
+        page.columns
+            .iter()
+            .map(|c| c.name.clone())
+            .zip(page.rows[row].iter().cloned())
+            .collect()
+    }
+
+    fn base_changeset(page: &QueryResult, table: &str) -> TableChangeSet {
+        TableChangeSet {
+            schema: None,
+            table: table.into(),
+            primary_key_columns: page.row_identity_columns.clone(),
+            identity_mode: page.row_identity_mode.expect("identity mode"),
+            column_types: page
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), c.data_type.clone()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn update_row(page: &QueryResult, row: usize, col: &str, value: DbValue) -> RowUpdate {
+        RowUpdate {
+            primary_key: match_values(page, row),
+            changes: BTreeMap::from([(col.to_string(), value)]),
+            row_key: Some(format!("row:{row}")),
+            row_locator: page.row_locators.as_ref().map(|l| l[row].clone()),
+            expected_rows: None,
+        }
+    }
+
+    fn delete_row(page: &QueryResult, row: usize) -> RowDelete {
+        RowDelete {
+            primary_key: match_values(page, row),
+            row_key: Some(format!("row:{row}")),
+            row_locator: page.row_locators.as_ref().map(|l| l[row].clone()),
+            expected_rows: None,
+        }
+    }
+
+    async fn commit(s: &Arc<dyn DbSession>, cs: &TableChangeSet) -> DbResult<u64> {
+        let plan = plc_db_sql::build_changeset_plan(cs, SqlDialect::Sqlite)?;
+        s.execute_checked_transaction(&plan.statements, CancellationToken::new())
+            .await
+    }
+
+    #[tokio::test]
+    async fn structure_reports_kind_rowid_alias_and_restricted_indexes() {
+        let s = memory_session().await;
+        exec(&s, "CREATE TABLE t (a INT NOT NULL, b TEXT NOT NULL, c TEXT)").await;
+        exec(&s, "CREATE UNIQUE INDEX t_partial ON t (a) WHERE c IS NOT NULL").await;
+        exec(&s, "CREATE UNIQUE INDEX t_expr ON t (a, lower(b))").await;
+        exec(&s, "CREATE TABLE w (k TEXT PRIMARY KEY, v INT) WITHOUT ROWID").await;
+        exec(&s, "CREATE TABLE r (rowid INT, _rowid_ INT, v TEXT)").await;
+        exec(&s, "CREATE VIEW v AS SELECT a FROM t").await;
+
+        let t = s.get_table_structure(None, "t").await.unwrap();
+        assert_eq!(t.kind, TableKind::Table);
+        assert_eq!(
+            t.hidden_row_id,
+            Some(HiddenRowIdKind::SqliteRowid {
+                alias: "_rowid_".into()
+            })
+        );
+        assert_eq!(t.indexes.len(), 2);
+        assert!(t.indexes.iter().all(|i| i.is_unique && i.is_partial));
+        assert_eq!(
+            crate::resolve_row_identity(&t).0,
+            RowIdentityMode::HiddenRowId
+        );
+
+        let w = s.get_table_structure(None, "w").await.unwrap();
+        assert_eq!(w.hidden_row_id, None);
+
+        let r = s.get_table_structure(None, "r").await.unwrap();
+        assert_eq!(
+            r.hidden_row_id,
+            Some(HiddenRowIdKind::SqliteRowid {
+                alias: "oid".into()
+            })
+        );
+
+        let v = s.get_table_structure(None, "v").await.unwrap();
+        assert_eq!(v.kind, TableKind::View);
+        assert_eq!(crate::resolve_row_identity(&v).0, RowIdentityMode::ReadOnly);
+        let vp = page(&s, "v").await;
+        assert_eq!(vp.row_identity_mode, Some(RowIdentityMode::ReadOnly));
+        assert!(vp.row_locators.is_none());
+    }
+
+    #[tokio::test]
+    async fn unique_not_null_key_is_used_but_nullable_unique_is_not() {
+        let s = memory_session().await;
+        exec(&s, "CREATE TABLE u (email TEXT NOT NULL UNIQUE, n INT)").await;
+        exec(&s, "CREATE TABLE un (email TEXT UNIQUE, n INT)").await;
+        exec(&s, "INSERT INTO u VALUES ('a@x', 1), ('b@x', 2)").await;
+
+        let p = page(&s, "u").await;
+        assert_eq!(p.row_identity_mode, Some(RowIdentityMode::UniqueKey));
+        assert_eq!(p.row_identity_columns, vec!["email".to_string()]);
+        assert!(p.row_locators.is_none());
+        let mut cs = base_changeset(&p, "u");
+        let mut upd = update_row(&p, 0, "n", DbValue::int64(10));
+        upd.primary_key = BTreeMap::from([("email".to_string(), DbValue::Text("a@x".into()))]);
+        cs.updates.push(upd);
+        assert_eq!(commit(&s, &cs).await.unwrap(), 1);
+        assert_eq!(scalar(&s, "SELECT n FROM u WHERE email = 'a@x'").await, "10");
+
+        let pn = page(&s, "un").await;
+        assert_eq!(pn.row_identity_mode, Some(RowIdentityMode::HiddenRowId));
+    }
+
+    #[tokio::test]
+    async fn hidden_rowid_edits_exactly_one_of_two_identical_rows() {
+        let s = memory_session().await;
+        exec(&s, "CREATE TABLE d (a INT, b TEXT)").await;
+        exec(&s, "INSERT INTO d VALUES (1, 'A'), (1, 'A')").await;
+
+        let p = page(&s, "d").await;
+        assert_eq!(p.row_identity_mode, Some(RowIdentityMode::HiddenRowId));
+        // The rowid never shows up as a user column.
+        assert_eq!(p.columns.len(), 2);
+        assert!(p.rows.iter().all(|r| r.len() == 2));
+        assert_eq!(p.row_locators.as_ref().map(Vec::len), Some(2));
+
+        let mut cs = base_changeset(&p, "d");
+        cs.updates
+            .push(update_row(&p, 0, "b", DbValue::Text("B".into())));
+        assert_eq!(commit(&s, &cs).await.unwrap(), 1);
+        assert_eq!(scalar(&s, "SELECT COUNT(*) FROM d WHERE b = 'B'").await, "1");
+        assert_eq!(scalar(&s, "SELECT COUNT(*) FROM d WHERE b = 'A'").await, "1");
+    }
+
+    #[tokio::test]
+    async fn reused_rowid_never_edits_another_row() {
+        let s = memory_session().await;
+        exec(&s, "CREATE TABLE g (a INT, b TEXT)").await;
+        exec(&s, "INSERT INTO g VALUES (1, 'x'), (2, 'y'), (3, 'z')").await;
+        let p = page(&s, "g").await;
+        let row = p
+            .rows
+            .iter()
+            .position(|r| r[0] == DbValue::int64(2))
+            .expect("row a=2");
+
+        // Another session deletes the row and its rowid is handed to a new row
+        // (what VACUUM renumbering does to tables without INTEGER PRIMARY KEY).
+        let rowid = p.row_locators.as_ref().unwrap()[row].to_display_string();
+        exec(&s, "DELETE FROM g WHERE a = 2").await;
+        exec(
+            &s,
+            &format!("INSERT INTO g (rowid, a, b) VALUES ({rowid}, 9, 'q')"),
+        )
+        .await;
+
+        let mut cs = base_changeset(&p, "g");
+        cs.updates
+            .push(update_row(&p, row, "b", DbValue::Text("changed".into())));
+        match commit(&s, &cs).await {
+            Err(DbError::AffectedRowsMismatch {
+                expected, actual, ..
+            }) => assert_eq!((expected, actual), (1, 0)),
+            other => panic!("expected a mismatch, got {other:?}"),
+        }
+        assert_eq!(scalar(&s, "SELECT b FROM g WHERE a = 9").await, "q");
+        assert_eq!(
+            scalar(&s, "SELECT COUNT(*) FROM g WHERE b = 'changed'").await,
+            "0"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_columns_guard_rolls_back_duplicates_and_merges_deletes() {
+        let s = memory_session().await;
+        // Every rowid alias is shadowed by a real column -> AllColumns.
+        exec(
+            &s,
+            "CREATE TABLE s (rowid INT, _rowid_ INT, oid INT, v TEXT, blob_col BLOB)",
+        )
+        .await;
+        exec(
+            &s,
+            "INSERT INTO s VALUES (1, 1, 1, 'A', x'00'), (1, 1, 1, 'A', x'00'), \
+             (2, 2, 2, NULL, x'01')",
+        )
+        .await;
+        let p = page(&s, "s").await;
+        assert_eq!(p.row_identity_mode, Some(RowIdentityMode::AllColumns));
+        let dup_rows: Vec<usize> = (0..p.rows.len())
+            .filter(|i| p.rows[*i][3] == DbValue::Text("A".into()))
+            .collect();
+        let null_row = (0..p.rows.len())
+            .find(|i| p.rows[*i][3].is_null())
+            .unwrap();
+
+        // Updating one of two identical rows matches 2 rows -> rolled back.
+        let mut cs = base_changeset(&p, "s");
+        cs.updates
+            .push(update_row(&p, dup_rows[0], "v", DbValue::Text("B".into())));
+        cs.updates
+            .push(update_row(&p, null_row, "v", DbValue::Text("was null".into())));
+        match commit(&s, &cs).await {
+            Err(DbError::AffectedRowsMismatch {
+                expected,
+                actual,
+                row_key,
+                ..
+            }) => {
+                assert_eq!((expected, actual), (1, 2));
+                assert_eq!(row_key, Some(format!("row:{}", dup_rows[0])));
+            }
+            other => panic!("expected a mismatch, got {other:?}"),
+        }
+        assert_eq!(scalar(&s, "SELECT COUNT(*) FROM s WHERE v = 'A'").await, "2");
+        assert_eq!(scalar(&s, "SELECT COUNT(*) FROM s WHERE v IS NULL").await, "1");
+
+        // A unique row (with NULL) is updated fine.
+        let mut cs = base_changeset(&p, "s");
+        cs.updates
+            .push(update_row(&p, null_row, "v", DbValue::Text("was null".into())));
+        assert_eq!(commit(&s, &cs).await.unwrap(), 1);
+
+        // Deleting both identical rows -> one DELETE expecting 2 rows.
+        let mut cs = base_changeset(&p, "s");
+        cs.deletes.push(delete_row(&p, dup_rows[0]));
+        cs.deletes.push(delete_row(&p, dup_rows[1]));
+        let plan = plc_db_sql::build_changeset_plan(&cs, SqlDialect::Sqlite).unwrap();
+        assert_eq!(plan.statements.len(), 1);
+        assert_eq!(plan.statements[0].expected_rows, Some(2));
+        assert!(plan.warnings.iter().any(|w| w.contains("blob_col")));
+        assert_eq!(commit(&s, &cs).await.unwrap(), 2);
+        assert_eq!(scalar(&s, "SELECT COUNT(*) FROM s").await, "1");
+    }
+
+    #[tokio::test]
+    async fn full_cell_requires_exactly_one_matching_row() {
+        let s = memory_session().await;
+        exec(&s, "CREATE TABLE f (a INT, b TEXT)").await;
+        exec(&s, "INSERT INTO f VALUES (1, 'A'), (1, 'A')").await;
+        let p = page(&s, "f").await;
+        let locator = RowLocator {
+            mode: RowIdentityMode::HiddenRowId,
+            match_values: match_values(&p, 0),
+            row_locator: p.row_locators.as_ref().map(|l| l[0].clone()),
+            column_types: base_changeset(&p, "f").column_types,
+        };
+        let cell = s.fetch_full_cell(None, "f", "b", &locator).await.unwrap();
+        assert_eq!(cell.value, DbValue::Text("A".into()));
+
+        let ambiguous = RowLocator {
+            mode: RowIdentityMode::AllColumns,
+            row_locator: None,
+            ..locator
+        };
+        assert!(s.fetch_full_cell(None, "f", "b", &ambiguous).await.is_err());
     }
 }

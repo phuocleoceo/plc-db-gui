@@ -122,6 +122,17 @@ impl SqlDialect {
             DbValue::Timestamp(s) if self == Self::Oracle => {
                 oracle_datetime_literal(s, true).unwrap_or_else(|| self.quote_string(s))
             }
+            // SQL Server: N'…' keeps characters outside the database code page
+            // (e.g. Vietnamese on a Latin1 collation) instead of turning them into '?'.
+            DbValue::Text(s)
+            | DbValue::Date(s)
+            | DbValue::Time(s)
+            | DbValue::Timestamp(s)
+            | DbValue::Uuid(s)
+                if self == Self::Mssql =>
+            {
+                format!("N{}", self.quote_string(s))
+            }
             DbValue::Text(s)
             | DbValue::Date(s)
             | DbValue::Time(s)

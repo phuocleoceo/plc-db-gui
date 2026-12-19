@@ -16,8 +16,9 @@ import {
 } from "../components/DataGrid/CellInspector";
 import { ChangesetBar } from "../components/DataGrid/ChangesetBar";
 import { TransactionControls } from "../components/Transaction/TransactionControls";
-import { DataGrid } from "../components/DataGrid/DataGrid";
+import { DataGrid, type GridRowIdentity } from "../components/DataGrid/DataGrid";
 import { FilterBar } from "../components/DataGrid/FilterBar";
+import { VirtualKeyPicker } from "../components/DataGrid/VirtualKeyPicker";
 import { SqlPreviewModal } from "../components/Modals/SqlPreviewModal";
 import { Badge, Button, Select } from "../components/ui/primitives";
 import {
@@ -26,12 +27,14 @@ import {
   type ColumnFilter,
   type ColumnSort,
   type DbValue,
+  type ErrorPayload,
   type KeysetCursor,
   type QueryResult,
+  type RowIdentityMode,
 } from "../lib/bindings";
 import { formatDbValue, formatRowCount } from "../lib/format";
 import { useEventCallback } from "../lib/useEventCallback";
-import { useChangesetStore } from "../stores/useChangesetStore";
+import { useChangesetStore, type RowRef } from "../stores/useChangesetStore";
 import { useConnectionStore } from "../stores/useConnectionStore";
 import { useTransactionStore } from "../stores/useTransactionStore";
 import { useUiStore } from "../stores/useUiStore";
@@ -43,6 +46,19 @@ const BACKGROUND_COUNT_TIMEOUT_MS = 3000;
 
 function hasActiveFilters(filters: ColumnFilter[]): boolean {
   return filters.some((f) => f.expression.trim().length > 0);
+}
+
+/** Key columns usable for keyset paging: primary key or unique NOT NULL key only. */
+function keysetColumnsOf(res: QueryResult | null): string[] {
+  if (!res) return [];
+  const mode = res.rowIdentityMode;
+  return mode === "primaryKey" || mode === "uniqueKey" ? (res.rowIdentityColumns ?? []) : [];
+}
+
+function errorMessage(err: unknown): string {
+  return typeof err === "object" && err && "message" in err
+    ? String((err as { message: unknown }).message)
+    : String(err);
 }
 
 export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
@@ -65,6 +81,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
   const recordCellEdit = useChangesetStore((s) => s.recordCellEdit);
   const toggleDeleteRow = useChangesetStore((s) => s.toggleDeleteRow);
   const revertRow = useChangesetStore((s) => s.revertRow);
+  const setExpectedRows = useChangesetStore((s) => s.setExpectedRows);
   const addInsertedRow = useChangesetStore((s) => s.addInsertedRow);
   const updateInsertedRowCell = useChangesetStore((s) => s.updateInsertedRowCell);
   const removeInsertedRow = useChangesetStore((s) => s.removeInsertedRow);
@@ -83,6 +100,10 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
   const [inspected, setInspected] = useState<InspectedCellTarget | null>(null);
   const [previewModal, setPreviewModal] = useState<ChangesetPreview | null>(null);
   const [committing, setCommitting] = useState(false);
+  /** Row whose statement failed the affected-rows guard on the last save (highlighted). */
+  const [errorRowKey, setErrorRowKey] = useState<string | null>(null);
+  /** U2-09: columns the user picked as a virtual key for this tab (in memory). */
+  const [virtualKey, setVirtualKey] = useState<string[]>([]);
 
   // U-07: Cached row count per filter set (never runs COUNT(*) on every page flip)
   const [rowCount, setRowCount] = useState<number | null>(null);
@@ -111,11 +132,40 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
   const accentColor = session?.color ?? connection?.color ?? null;
   const connName = session?.connectionName ?? connection?.name ?? "Connection";
 
-  const pkCols = useMemo(() => bucket?.primaryKeyColumns ?? [], [bucket?.primaryKeyColumns]);
+  // Row identity (UPGRADE-2): decided by the backend per page, or a user-picked virtual key.
+  const serverMode: RowIdentityMode | null = result ? (result.rowIdentityMode ?? "readOnly") : null;
+  const canUseVirtualKey = serverMode === "allColumns" || serverMode === "hiddenRowId";
+  const activeVirtualKey = useMemo(() => {
+    const names = new Set(result?.columns.map((c) => c.name) ?? []);
+    return canUseVirtualKey ? virtualKey.filter((c) => names.has(c)) : [];
+  }, [canUseVirtualKey, virtualKey, result?.columns]);
+  const rowIdentity = useMemo<GridRowIdentity | undefined>(() => {
+    if (!result || !serverMode) return undefined;
+    if (activeVirtualKey.length > 0) {
+      return { mode: "virtualKey", columns: activeVirtualKey, locators: null };
+    }
+    return {
+      mode: serverMode,
+      columns: result.rowIdentityColumns ?? [],
+      locators: result.rowLocators ?? null,
+    };
+  }, [result, serverMode, activeVirtualKey]);
+  const identityLocked = serverMode === "readOnly";
+
+  useEffect(() => {
+    if (!result || !rowIdentity) return;
+    initTabChangeset(tab.id, tab.schema ?? null, tableName, {
+      mode: rowIdentity.mode,
+      columns: rowIdentity.columns,
+      columnTypes: Object.fromEntries(result.columns.map((c) => [c.name, c.dataType])),
+    });
+  }, [result, rowIdentity, initTabChangeset, tab.id, tab.schema, tableName]);
+
+  const pkCols = useMemo(() => keysetColumnsOf(result), [result]);
   const counts = {
     inserts: bucket?.inserts.length ?? 0,
-    updates: Object.keys(bucket?.updatesByPk ?? {}).length,
-    deletes: Object.keys(bucket?.deletesByPk ?? {}).length,
+    updates: Object.keys(bucket?.updatesByRow ?? {}).length,
+    deletes: Object.keys(bucket?.deletesByRow ?? {}).length,
   };
   const totalPendingChanges = counts.inserts + counts.updates + counts.deletes;
 
@@ -162,9 +212,10 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
           keysetCursor: cursor,
         });
         setResult(res);
+        setErrorRowKey(null);
 
-        const detectedPkCols = res.columns.filter((c) => c.isPrimaryKey).map((c) => c.name);
-        initTabChangeset(tab.id, tab.schema ?? null, tableName, detectedPkCols);
+        // Keyset paging needs a non-null unique key: primary key or unique NOT NULL key.
+        const detectedPkCols = keysetColumnsOf(res);
 
         if (needsCount) {
           lastCountKeyRef.current = countKey;
@@ -251,7 +302,6 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
       pageSize,
       sorts,
       appliedFilters,
-      initTabChangeset,
       setStatusMessage,
       pushToast,
     ],
@@ -347,8 +397,61 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
       const preview = await api.previewChangeset(tab.sessionId, cs);
       setPreviewModal(preview);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
+  };
+
+  /**
+   * A checked statement matched 0 or several rows and the whole batch was rolled
+   * back (U2-08). Edits are kept and the row is highlighted; for several matches
+   * the user may explicitly apply the change to all of them (expected = N).
+   */
+  const handleAffectedRowsMismatch = (err: Partial<ErrorPayload>) => {
+    const info = err.affectedRows;
+    if (!info) return false;
+    setErrorRowKey(info.rowKey ?? null);
+    setPreviewModal(null);
+    const statementNo = info.statementIndex + 1;
+    if (info.actual === 0) {
+      const msg =
+        "Row was modified or deleted by another session (0 rows affected). " +
+        "All changes were rolled back. Refresh data and retry.";
+      setError(`${msg} (statement #${statementNo})`);
+      pushToast({ kind: "error", title: `Nothing saved to ${tableName}`, detail: msg });
+      return true;
+    }
+    const msg = `Statement #${statementNo} matched ${info.actual} rows instead of ${info.expected}, so the transaction was rolled back for safety.`;
+    setError(msg);
+    const rowKey = info.rowKey;
+    if (!rowKey) {
+      pushToast({ kind: "error", title: `Nothing saved to ${tableName}`, detail: msg });
+      return true;
+    }
+    requestDangerConfirm({
+      title: `${info.actual} rows match one edited row`,
+      description: `${msg} The rows are indistinguishable by the columns used to identify them. Keep editing (for example pick a Virtual Key), or apply this change to every matching row.`,
+      connectionId: tab.connectionId,
+      connectionName: connName,
+      connectionColor: accentColor,
+      environment,
+      readOnly,
+      confirmLabel: `Apply to all ${info.actual} matching rows`,
+      requireTypeObject: tableName,
+      warnings: [
+        {
+          kind: "AFFECTED_ROWS_MISMATCH",
+          line: 0,
+          reason: `Expected ${info.expected} row, matched ${info.actual}. If the number of matching rows changes before saving, the save is rolled back again.`,
+          statementPreview: info.sqlPreview,
+          targetObject: tableName,
+        },
+      ],
+      onConfirm: () => {
+        setExpectedRows(tab.id, rowKey, info.actual);
+        void handleCommitChangeset();
+      },
+    });
+    return true;
   };
 
   const handleCommitChangeset = async () => {
@@ -376,10 +479,14 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
           ? "Press Commit to make them permanent, or Rollback to undo."
           : `${res.statementsExecuted} statement(s), ${res.totalRowsAffected} row(s) affected`,
       });
+      // Always reload: a physical row id (Postgres ctid) changes on UPDATE.
       await fetchData(true);
     } catch (err) {
-      const msg =
-        typeof err === "object" && err && "message" in err ? String(err.message) : String(err);
+      const payload = (typeof err === "object" && err ? err : {}) as Partial<ErrorPayload>;
+      if (payload.code === "AFFECTED_ROWS_MISMATCH" && handleAffectedRowsMismatch(payload)) {
+        return;
+      }
+      const msg = errorMessage(err);
       setError(msg);
       pushToast({ kind: "error", title: `Failed to save changes to ${tableName}`, detail: msg });
     } finally {
@@ -402,8 +509,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
 
   // Stable grid callbacks keep the memoized DataGrid from re-rendering on unrelated state changes
   const handleGridEditCell = useCallback(
-    (pk: Record<string, DbValue>, col: string, val: DbValue) =>
-      recordCellEdit(tab.id, pk, col, val),
+    (row: RowRef, col: string, val: DbValue) => recordCellEdit(tab.id, row, col, val),
     [recordCellEdit, tab.id],
   );
   const handleGridEditInsertedCell = useCallback(
@@ -411,11 +517,11 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
     [updateInsertedRowCell, tab.id],
   );
   const handleGridToggleDeleteRow = useCallback(
-    (pk: Record<string, DbValue>) => toggleDeleteRow(tab.id, pk),
+    (row: RowRef) => toggleDeleteRow(tab.id, row),
     [toggleDeleteRow, tab.id],
   );
   const handleGridRevertRow = useCallback(
-    (pk: Record<string, DbValue>) => revertRow(tab.id, pk),
+    (row: RowRef) => revertRow(tab.id, row),
     [revertRow, tab.id],
   );
   const handleGridRemoveInsertedRow = useCallback(
@@ -450,7 +556,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
             Refresh
           </Button>
           <TransactionControls sessionId={tab.sessionId} compact />
-          {!readOnly && (
+          {!readOnly && !identityLocked && (
             <Button
               variant="outline"
               size="xs"
@@ -481,6 +587,19 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
             <Wrench className="h-3.5 w-3.5" />
             Structure
           </Button>
+          {!readOnly && canUseVirtualKey && result && (
+            <VirtualKeyPicker
+              columns={result.columns}
+              value={activeVirtualKey}
+              disabled={loading}
+              onChange={(next) =>
+                guardUnsavedChanges("Changing the virtual key", () => {
+                  setVirtualKey(next);
+                  setErrorRowKey(null);
+                })
+              }
+            />
+          )}
           <Button
             variant="ghost"
             size="xs"
@@ -622,10 +741,11 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
               columns={result?.columns ?? EMPTY_COLUMNS}
               rows={result?.rows ?? EMPTY_ROWS}
               sorts={sorts}
-              editable={!readOnly}
-              primaryKeyColumns={pkCols}
-              updatesByPk={bucket?.updatesByPk}
-              deletesByPk={bucket?.deletesByPk}
+              editable={!readOnly && !identityLocked}
+              rowIdentity={rowIdentity}
+              updatesByRow={bucket?.updatesByRow}
+              deletesByRow={bucket?.deletesByRow}
+              errorRowKey={errorRowKey}
               insertedRows={bucket?.inserts}
               onToggleSort={handleToggleSort}
               onEditCell={handleGridEditCell}
@@ -649,10 +769,10 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
                   schema={tab.schema ?? null}
                   table={tableName}
                   target={inspected}
-                  editable={!readOnly && Boolean(inspected.primaryKey)}
+                  editable={!readOnly && !identityLocked && Boolean(inspected.rowRef)}
                   onSaveValue={(newVal) => {
-                    if (inspected.primaryKey) {
-                      recordCellEdit(tab.id, inspected.primaryKey, inspected.columnName, newVal);
+                    if (inspected.rowRef) {
+                      recordCellEdit(tab.id, inspected.rowRef, inspected.columnName, newVal);
                       setInspected({ ...inspected, value: newVal });
                     }
                   }}
@@ -669,12 +789,17 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
         inserts={counts.inserts}
         updates={counts.updates}
         deletes={counts.deletes}
-        hasPrimaryKey={pkCols.length > 0}
+        identityMode={rowIdentity?.mode ?? null}
+        identityColumns={rowIdentity?.columns ?? []}
+        metadataWarning={result?.metadataWarning ?? null}
         readOnly={readOnly}
         committing={committing}
         onPreviewSql={handlePreviewChangeset}
         onCommit={handleCommitChangeset}
-        onDiscard={() => discardTab(tab.id)}
+        onDiscard={() => {
+          discardTab(tab.id);
+          setErrorRowKey(null);
+        }}
       />
 
       {/* Preview Changeset SQL Modal (U-20: clearly labeled Save Changes) */}

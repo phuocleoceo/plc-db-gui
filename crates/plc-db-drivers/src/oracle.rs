@@ -19,18 +19,20 @@
 
 use crate::tls::ensure_crypto_provider;
 use crate::{
-    annotate_columns, build_cell_inspector_payload, empty_query_result, group_cached_tables,
-    trim_page_sentinel, StructureCache,
+    apply_page_structure, build_cell_inspector_payload, empty_query_result, fetch_page_with_row_ids,
+    full_cell_sql, group_cached_tables, row_id_page_sql, take_single_cell, trim_page_sentinel,
+    StructureCache,
 };
 use async_trait::async_trait;
 use oracle_rs::types::LobValue;
 use oracle_rs::{ColumnInfo, Config, Connection, OracleType, Row, TlsConfig, TlsMode, Value};
 use plc_db_core::{
-    CachedColumnMeta, CellInspectorPayload, ColumnDef, ColumnMeta, ConnectionConfig,
-    ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult,
-    DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef, PrimaryKeyDef,
-    QueryResult, SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind,
-    TableStructure, TableSummary, TransactionState, TruncatedKind, UniqueConstraintDef,
+    CachedColumnMeta, CellInspectorPayload, CheckedStatement, ColumnDef, ColumnMeta,
+    ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
+    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
+    HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RowLocator, SchemaCache, SchemaInfo,
+    SslMode, TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary,
+    TransactionState, TruncatedKind, UniqueConstraintDef,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_oracle_select_page_sql_bound,
@@ -161,6 +163,9 @@ const USER_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, c
        ON rc.OWNER = r.OWNER AND rc.CONSTRAINT_NAME = r.CONSTRAINT_NAME \
       AND rc.POSITION = cc.POSITION \
      WHERE c.TABLE_NAME = :1 AND c.CONSTRAINT_TYPE IN ('P', 'R', 'U') \
+       AND (c.CONSTRAINT_TYPE <> 'U' \
+            OR (c.STATUS = 'ENABLED' AND c.VALIDATED = 'VALIDATED' \
+                AND c.DEFERRABLE = 'NOT DEFERRABLE')) \
      UNION ALL \
      SELECT 'I', i.INDEX_NAME, i.UNIQUENESS, ic.COLUMN_NAME, i.INDEX_TYPE, \
             NULL, NULL, NULL, ic.COLUMN_POSITION \
@@ -180,6 +185,9 @@ const ALL_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, cc
        ON rc.OWNER = r.OWNER AND rc.CONSTRAINT_NAME = r.CONSTRAINT_NAME \
       AND rc.POSITION = cc.POSITION \
      WHERE c.OWNER = :1 AND c.TABLE_NAME = :2 AND c.CONSTRAINT_TYPE IN ('P', 'R', 'U') \
+       AND (c.CONSTRAINT_TYPE <> 'U' \
+            OR (c.STATUS = 'ENABLED' AND c.VALIDATED = 'VALIDATED' \
+                AND c.DEFERRABLE = 'NOT DEFERRABLE')) \
      UNION ALL \
      SELECT 'I', i.INDEX_NAME, i.UNIQUENESS, ic.COLUMN_NAME, i.INDEX_TYPE, \
             NULL, NULL, NULL, ic.COLUMN_POSITION \
@@ -187,6 +195,12 @@ const ALL_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, cc
      JOIN ALL_IND_COLUMNS ic ON ic.INDEX_OWNER = i.OWNER AND ic.INDEX_NAME = i.INDEX_NAME \
      WHERE i.TABLE_OWNER = :3 AND i.TABLE_NAME = :4 \
      ORDER BY 1, 2, 9";
+
+/// Object types of a name (a materialized view has a TABLE and a MATERIALIZED
+/// VIEW object), to tell tables from views (U2-01).
+const OBJECT_TYPE_SQL: &str = "SELECT OBJECT_TYPE FROM ALL_OBJECTS \
+     WHERE OWNER = :1 AND OBJECT_NAME = :2 \
+       AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')";
 
 const NLS_ISO_SESSION: &str = "ALTER SESSION SET \
      NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' \
@@ -749,6 +763,10 @@ impl OracleSession {
                     has_more: fetched.has_more,
                     message: None,
                     result_id: None,
+                    row_identity_mode: None,
+                    row_identity_columns: vec![],
+                    row_locators: None,
+                    metadata_warning: None,
                 });
             }
             StmtKind::Commit => {
@@ -813,6 +831,10 @@ impl OracleSession {
             has_more: false,
             message: Some(message),
             result_id: None,
+            row_identity_mode: None,
+            row_identity_columns: vec![],
+            row_locators: None,
+            metadata_warning: None,
         })
     }
 
@@ -840,6 +862,37 @@ impl OracleSession {
             out.push(vals);
         }
         Ok(out)
+    }
+
+    /// A grid page with bind variables, or — if binding fails — the literal
+    /// form of the same query (anything but a cancellation is retried).
+    async fn bound_page_or_literal(
+        &self,
+        bound_sql: &str,
+        binds: &[DbValue],
+        literal_sql: &str,
+        cancel: &CancellationToken,
+        fetch_limit: u32,
+    ) -> DbResult<QueryResult> {
+        match self
+            .run_bound_page(bound_sql, binds, cancel, fetch_limit as usize)
+            .await
+        {
+            Ok(page) => Ok(page),
+            Err(DbError::Cancelled) => Err(DbError::Cancelled),
+            Err(_) => Ok(self
+                .execute_statement(
+                    literal_sql,
+                    cancel.clone(),
+                    FetchLimits {
+                        max_rows: Some(fetch_limit),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .pop()
+                .unwrap_or_else(empty_query_result)),
+        }
     }
 
     /// Grid page with bind variables for OFFSET / FETCH and simple keyset values,
@@ -880,6 +933,10 @@ impl OracleSession {
             has_more: fetched.has_more,
             message: None,
             result_id: None,
+            row_identity_mode: None,
+            row_identity_columns: vec![],
+            row_locators: None,
+            metadata_warning: None,
         })
     }
 
@@ -1058,7 +1115,24 @@ impl DbSession for OracleSession {
         };
         let cols = fetch_rows(&conn, cols_sql, &cols_binds, None, None).await?;
         let keys = fetch_rows(&conn, keys_sql, &keys_binds, None, None).await?;
+        let object_types = fetch_rows(
+            &conn,
+            OBJECT_TYPE_SQL,
+            &[param(&owner), param(table)],
+            None,
+            None,
+        )
+        .await?;
         drop(conn);
+        let types: Vec<String> = object_types.rows.iter().map(|r| str_at(r, 0)).collect();
+        // Not found (e.g. reached through a synonym): read-only, never a table.
+        let kind = if types.iter().any(|t| t == "MATERIALIZED VIEW") {
+            TableKind::MaterializedView
+        } else if types.iter().any(|t| t == "TABLE") {
+            TableKind::Table
+        } else {
+            TableKind::View
+        };
         let (idx_rows, cons_rows): (Vec<Row>, Vec<Row>) =
             keys.rows.into_iter().partition(|r| str_at(r, 0) == "I");
 
@@ -1134,23 +1208,26 @@ impl DbSession for OracleSession {
         // Index rows: KIND, NAME, UNIQUENESS, COLUMN, INDEX_TYPE.
         for r in &idx_rows {
             let name = str_at(r, 1);
-            indexes
-                .entry(name.clone())
-                .or_insert_with(|| IndexDef {
-                    is_primary: pk.as_ref().and_then(|p| p.name.as_deref()) == Some(&name),
-                    is_unique: str_at(r, 2) == "UNIQUE",
-                    index_type: opt_str_at(r, 4),
-                    columns: vec![],
-                    name,
-                })
-                .columns
-                .push(str_at(r, 3));
+            let col = str_at(r, 3);
+            let entry = indexes.entry(name.clone()).or_insert_with(|| IndexDef {
+                is_primary: pk.as_ref().and_then(|p| p.name.as_deref()) == Some(&name),
+                is_unique: str_at(r, 2) == "UNIQUE",
+                // Function-based indexes key on hidden `SYS_NC…$` expressions.
+                is_partial: opt_str_at(r, 4).is_some_and(|t| t.starts_with("FUNCTION-BASED")),
+                index_type: opt_str_at(r, 4),
+                columns: vec![],
+                name,
+            });
+            if col.starts_with("SYS_NC") {
+                entry.is_partial = true;
+            }
+            entry.columns.push(col);
         }
 
         Ok(TableStructure {
             schema: Some(owner),
             name: table.to_string(),
-            kind: TableKind::Table,
+            kind,
             columns,
             primary_key: pk,
             foreign_keys: fks.into_values().collect(),
@@ -1158,6 +1235,8 @@ impl DbSession for OracleSession {
             unique_constraints: uniques.into_values().collect(),
             triggers: vec![],
             comment: None,
+            // Materialized views have a ROWID too, but stay read-only.
+            hidden_row_id: (kind == TableKind::Table).then_some(HiddenRowIdKind::OracleRowid),
         })
     }
 
@@ -1228,9 +1307,9 @@ impl DbSession for OracleSession {
     /// Grid changesets / imports. In manual-commit mode the changes join the
     /// pending transaction (COMMIT / ROLLBACK from the UI); a failure rolls back
     /// only this batch, via a savepoint, keeping earlier pending work intact.
-    async fn execute_transaction(
+    async fn execute_checked_transaction(
         &self,
-        statements: &[String],
+        statements: &[CheckedStatement],
         cancel: CancellationToken,
     ) -> DbResult<u64> {
         if self.read_only {
@@ -1238,17 +1317,32 @@ impl DbSession for OracleSession {
         }
         self.maybe_recycle().await?;
         let conn = self.conn.read().await;
+        // Rolling back to the savepoint keeps pending work of a manual-commit
+        // transaction intact when this batch fails (U2-03).
         conn.savepoint("PLC_BATCH").await.map_err(map_err)?;
         let mut total = 0u64;
-        for stmt in statements {
+        for (idx, stmt) in statements.iter().enumerate() {
             if cancel.is_cancelled() {
                 let _ = conn.rollback_to_savepoint("PLC_BATCH").await;
                 return Err(DbError::Cancelled);
             }
-            let (text, _) = prepare_statement(stmt);
+            let (text, _) = prepare_statement(&stmt.sql);
             self.note_sql(&text);
             match conn.execute(&text, &[]).await {
-                Ok(res) => total += res.rows_affected,
+                Ok(res) => {
+                    let n = res.rows_affected;
+                    if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
+                        let _ = conn.rollback_to_savepoint("PLC_BATCH").await;
+                        return Err(DbError::affected_rows_mismatch(
+                            idx,
+                            stmt.row_key.clone(),
+                            expected,
+                            n,
+                            &stmt.sql,
+                        ));
+                    }
+                    total += n;
+                }
                 Err(err) => {
                     let _ = conn.rollback_to_savepoint("PLC_BATCH").await;
                     return Err(map_err(err));
@@ -1318,45 +1412,45 @@ impl DbSession for OracleSession {
             request.offset,
             request.keyset_cursor.as_ref(),
         );
-        let mut page = match self
-            .run_bound_page(&bound_sql, &binds, &cancel, fetch_limit as usize)
-            .await
-        {
-            Ok(page) => page,
-            Err(DbError::Cancelled) => return Err(DbError::Cancelled),
-            // Safety net: the literal form (previous behaviour) if binding fails.
-            Err(_) => {
-                let sql = build_select_page_sql_with_keyset(
-                    request.schema.as_deref(),
-                    &request.table,
-                    where_clause,
-                    &request.sorts,
-                    fetch_limit,
-                    request.offset,
-                    request.keyset_cursor.as_ref(),
-                    SqlDialect::Oracle,
-                );
-                self.execute_statement(
-                    &sql,
-                    cancel.clone(),
-                    FetchLimits {
-                        max_rows: Some(fetch_limit),
-                        ..Default::default()
-                    },
-                )
-                .await?
-                .pop()
-                .unwrap_or_else(empty_query_result)
-            }
-        };
-        trim_page_sentinel(&mut page, request.limit);
-
-        if let Ok(structure) = self
+        // Literal form: safety net if binding fails (previous behaviour).
+        let literal_sql = build_select_page_sql_with_keyset(
+            request.schema.as_deref(),
+            &request.table,
+            where_clause,
+            &request.sorts,
+            fetch_limit,
+            request.offset,
+            request.keyset_cursor.as_ref(),
+            SqlDialect::Oracle,
+        );
+        // The structure decides whether the page also reads `ROWIDTOCHAR(ROWID)`
+        // (U2-06); it is cached, so only a cache miss costs a round trip.
+        let structure = self
             .cached_table_structure(request.schema.as_deref(), &request.table)
-            .await
-        {
-            annotate_columns(&mut page.columns, &structure, true);
-        }
+            .await;
+        let rowid_pair = structure.as_ref().ok().and_then(|s| {
+            Some((
+                row_id_page_sql(&bound_sql, request, Some(s))?,
+                row_id_page_sql(&literal_sql, request, Some(s))?,
+            ))
+        });
+        let rowid_bound = rowid_pair.as_ref().map(|(bound, _)| bound.clone());
+        let (mut page, has_row_ids) =
+            fetch_page_with_row_ids(&bound_sql, rowid_bound, &request.table, |query| {
+                let literal = match &rowid_pair {
+                    Some((bound, literal)) if *bound == query => literal.clone(),
+                    _ => literal_sql.clone(),
+                };
+                let binds = &binds;
+                let cancel = &cancel;
+                async move {
+                    self.bound_page_or_literal(&query, binds, &literal, cancel, fetch_limit)
+                        .await
+                }
+            })
+            .await?;
+        trim_page_sentinel(&mut page, request.limit);
+        apply_page_structure(&mut page, &structure, true, has_row_ids, &request.table);
 
         let wants_count = match request.count_mode {
             CountMode::None => request.include_total_count,
@@ -1479,22 +1573,14 @@ impl DbSession for OracleSession {
         schema: Option<&str>,
         table: &str,
         column: &str,
-        primary_key: &BTreeMap<String, DbValue>,
+        locator: &RowLocator,
     ) -> DbResult<CellInspectorPayload> {
-        let dialect = SqlDialect::Oracle;
-        let where_parts: Vec<String> = primary_key
-            .iter()
-            .map(|(k, v)| format!("{} = {}", dialect.quote_ident(k), dialect.format_literal(v)))
-            .collect();
-        let sql = format!(
-            "SELECT {} FROM {} WHERE {} FETCH FIRST 1 ROWS ONLY",
-            dialect.quote_ident(column),
-            dialect.quote_table(schema, table),
-            where_parts.join(" AND ")
-        );
+        let sql = full_cell_sql(schema, table, column, locator, SqlDialect::Oracle)?;
         let conn = self.conn.read().await;
         self.note_sql(&sql);
-        let fetched = fetch_rows(&conn, &sql, &[], Some(1), None).await?;
+        let fetched = fetch_rows(&conn, &sql, &[], Some(2), None).await?;
+        // Exactly one row must match (same errors as the other engines).
+        take_single_cell(fetched.rows.iter().map(|_| Vec::new()).collect())?;
         let val = match (fetched.rows.first(), fetched.columns.first()) {
             (Some(row), Some(col)) => {
                 let raw = row.get(0).cloned().unwrap_or(Value::Null);

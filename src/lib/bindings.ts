@@ -36,7 +36,39 @@ export interface ErrorPayload {
   line?: number | null;
   col?: number | null;
   detail?: string | null;
+  /** Present only for `AFFECTED_ROWS_MISMATCH` (UPGRADE-2). */
+  affectedRows?: AffectedRowsMismatchInfo | null;
 }
+
+/** A checked UPDATE / DELETE matched an unexpected number of rows; the batch was rolled back. */
+export interface AffectedRowsMismatchInfo {
+  /** Zero-based statement index in the batch. */
+  statementIndex: number;
+  /** UI row key sent with the edit (`RowUpdate.rowKey` / `RowDelete.rowKey`). */
+  rowKey?: string | null;
+  expected: number;
+  actual: number;
+  sqlPreview: string;
+}
+
+/**
+ * How existing grid rows are identified for UPDATE / DELETE (row identity ladder):
+ * primary key → unique NOT NULL key → system row id (+ original values) → all comparable columns.
+ */
+export type RowIdentityMode =
+  | "primaryKey"
+  | "uniqueKey"
+  | "hiddenRowId"
+  | "allColumns"
+  | "virtualKey"
+  | "readOnly";
+
+/** Physical row locator a table exposes (`TableStructure.hiddenRowId`). */
+export type HiddenRowIdKind =
+  | { kind: "sqliteRowid"; alias: string }
+  | { kind: "pgCtid" }
+  | { kind: "oracleRowid" }
+  | { kind: "duckDbRowid" };
 
 export type DbValue =
   | { type: "null" }
@@ -208,6 +240,8 @@ export interface IndexDef {
   isUnique: boolean;
   isPrimary: boolean;
   indexType?: string | null;
+  /** Partial / expression / prefix / disabled index: never used as a row key. */
+  isPartial?: boolean;
 }
 
 export interface UniqueConstraintDef {
@@ -241,6 +275,7 @@ export interface TableStructure {
   uniqueConstraints: UniqueConstraintDef[];
   triggers: TriggerDef[];
   comment?: string | null;
+  hiddenRowId?: HiddenRowIdKind | null;
 }
 
 export interface CachedColumnMeta {
@@ -310,6 +345,14 @@ export interface QueryResult {
   hasMore: boolean;
   message?: string | null;
   resultId?: string | null;
+  /** Row identity of a table page (`null` for ad-hoc query results). */
+  rowIdentityMode?: RowIdentityMode | null;
+  /** Key columns for `primaryKey` / `uniqueKey`. */
+  rowIdentityColumns?: string[];
+  /** Physical row ids parallel to `rows` (`hiddenRowId` only; never part of `columns`). */
+  rowLocators?: DbValue[] | null;
+  /** Table constraints could not be read: editing is disabled for this page. */
+  metadataWarning?: string | null;
 }
 
 export interface CellRange {
@@ -435,21 +478,43 @@ export interface RowInsert {
 }
 
 export interface RowUpdate {
+  /** Match values used in WHERE: key columns, or original values (no-PK modes). */
   primaryKey: Record<string, DbValue>;
   changes: Record<string, DbValue>;
+  /** UI row key, echoed back in `AFFECTED_ROWS_MISMATCH`. */
+  rowKey?: string | null;
+  /** Physical row id (`hiddenRowId` mode). */
+  rowLocator?: DbValue | null;
+  /** Rows this statement must affect (default 1); set after "apply to all N rows". */
+  expectedRows?: number | null;
 }
 
 export interface RowDelete {
   primaryKey: Record<string, DbValue>;
+  rowKey?: string | null;
+  rowLocator?: DbValue | null;
+  expectedRows?: number | null;
 }
 
 export interface TableChangeSet {
   schema?: string | null;
   table: string;
+  /** Key columns (primary / unique / virtual key). */
   primaryKeyColumns: string[];
   inserts: RowInsert[];
   updates: RowUpdate[];
   deletes: RowDelete[];
+  identityMode?: RowIdentityMode;
+  /** Column name → declared type (decides which columns may appear in WHERE). */
+  columnTypes?: Record<string, string>;
+}
+
+/** Locates the single row a Cell Inspector read targets (same rules as changesets). */
+export interface RowLocator {
+  mode: RowIdentityMode;
+  matchValues: Record<string, DbValue>;
+  rowLocator?: DbValue | null;
+  columnTypes: Record<string, string>;
 }
 
 export interface ChangesetPreview {
@@ -719,14 +784,14 @@ export const api = {
     schema: string | null,
     table: string,
     column: string,
-    primaryKey: Record<string, DbValue>,
+    locator: RowLocator,
   ) =>
     invoke<CellInspectorPayload>("fetch_full_cell", {
       sessionId,
       schema,
       table,
       column,
-      primaryKey,
+      locator,
     }),
 
   // Changeset Data Editing
