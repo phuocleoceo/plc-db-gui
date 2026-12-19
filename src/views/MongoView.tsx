@@ -68,11 +68,19 @@ type EditorState =
   | { kind: "insert" };
 
 const errorText = (err: unknown) =>
-  typeof err === "object" && err && "message" in err ? String(err.message) : String(err);
+  typeof err === "object" && err && "message" in err
+    ? String(err.message)
+    : String(err);
 
 const fmtCount = (n: number) => n.toLocaleString();
 
-export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }) {
+export function MongoView({
+  tab,
+  isDark,
+}: {
+  tab: WorkspaceTab;
+  isDark: boolean;
+}) {
   const setStatusMessage = useUiStore((s) => s.setStatusMessage);
   const pushToast = useUiStore((s) => s.pushToast);
   const requestDangerConfirm = useUiStore((s) => s.requestDangerConfirm);
@@ -84,7 +92,9 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
   const [dbLoading, setDbLoading] = useState(false);
   const [dbError, setDbError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [collections, setCollections] = useState<Record<string, CollectionsState>>({});
+  const [collections, setCollections] = useState<
+    Record<string, CollectionsState>
+  >({});
   const [sidebarFilter, setSidebarFilter] = useState("");
   const [selected, setSelected] = useState<SelectedCollection | null>(null);
   const autoExpandedRef = useRef(false);
@@ -100,9 +110,15 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
       try {
         const list = await api.mongoListCollections(tab.sessionId, db);
         list.sort((a, b) => a.name.localeCompare(b.name));
-        setCollections((c) => ({ ...c, [db]: { status: "ready", items: list } }));
+        setCollections((c) => ({
+          ...c,
+          [db]: { status: "ready", items: list },
+        }));
       } catch (err) {
-        setCollections((c) => ({ ...c, [db]: { status: "error", error: errorText(err) } }));
+        setCollections((c) => ({
+          ...c,
+          [db]: { status: "error", error: errorText(err) },
+        }));
       }
     },
     [tab.sessionId],
@@ -131,8 +147,11 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
       if (!autoExpandedRef.current) {
         autoExpandedRef.current = true;
         const preferred =
-          tab.database || list.find((d) => d.isDefault && d.name !== "admin")?.name || null;
-        if (preferred && list.some((d) => d.name === preferred)) toggleDb(preferred, true);
+          tab.database ||
+          list.find((d) => d.isDefault && d.name !== "admin")?.name ||
+          null;
+        if (preferred && list.some((d) => d.name === preferred))
+          toggleDb(preferred, true);
       }
     } catch (err) {
       setDbError(errorText(err));
@@ -172,8 +191,13 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
     setLoading(true);
     setQueryError(null);
     const filter = queryRef.current.filterJson.trim() || "{}";
-    const countKey = JSON.stringify([selected.database, selected.collection, filter]);
-    const counted = countedRef.current?.key === countKey ? countedRef.current : null;
+    const countKey = JSON.stringify([
+      selected.database,
+      selected.collection,
+      filter,
+    ]);
+    const counted =
+      countedRef.current?.key === countKey ? countedRef.current : null;
     try {
       const res = await api.mongoFindDocuments(tab.sessionId, {
         database: selected.database,
@@ -221,7 +245,8 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
   };
 
   const selectCollection = (database: string, collection: string) => {
-    if (selected?.database === database && selected.collection === collection) return;
+    if (selected?.database === database && selected.collection === collection)
+      return;
     setSelected({ database, collection });
     setPage(0);
     setResult(null);
@@ -230,19 +255,26 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
   };
 
   const totalCount = result?.totalCount ?? null;
-  const pageCount = totalCount != null ? Math.max(1, Math.ceil(totalCount / pageSize)) : null;
+  const pageCount =
+    totalCount != null ? Math.max(1, Math.ceil(totalCount / pageSize)) : null;
   const firstRow = result && result.docs.length ? page * pageSize + 1 : 0;
   const lastRow = result ? page * pageSize + result.docs.length : 0;
   const hasNext =
-    pageCount != null ? page + 1 < pageCount : (result?.docs.length ?? 0) === pageSize;
+    pageCount != null
+      ? page + 1 < pageCount
+      : (result?.docs.length ?? 0) === pageSize;
 
   // ─── Mutations ─────────────────────────────────────────────────────────────
   const idFilter = (doc: JsonObject) => JSON.stringify({ _id: doc._id });
 
   const handleSaveDocument = async (original: JsonObject, value: JsonValue) => {
     if (!selected) return;
-    if (!isPlainObject(value)) throw new Error("A MongoDB document must be a JSON object");
-    if ("_id" in value && JSON.stringify(value._id) !== JSON.stringify(original._id)) {
+    if (!isPlainObject(value))
+      throw new Error("A MongoDB document must be a JSON object");
+    if (
+      "_id" in value &&
+      JSON.stringify(value._id) !== JSON.stringify(original._id)
+    ) {
       throw new Error("_id cannot be changed. Insert a new document instead.");
     }
     const modified = await api.mongoReplaceDocument(
@@ -263,7 +295,8 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
 
   const handleInsertDocument = async (value: JsonValue) => {
     if (!selected) return;
-    if (!isPlainObject(value)) throw new Error("A MongoDB document must be a JSON object");
+    if (!isPlainObject(value))
+      throw new Error("A MongoDB document must be a JSON object");
     const insertedId = await api.mongoInsertDocument(
       tab.sessionId,
       selected.database,
@@ -278,7 +311,11 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
     } catch {
       /* keep raw */
     }
-    pushToast({ kind: "success", title: "Document inserted", detail: `_id: ${idText}` });
+    pushToast({
+      kind: "success",
+      title: "Document inserted",
+      detail: `_id: ${idText}`,
+    });
     await loadDocuments();
     void loadCollections(selected.database);
   };
@@ -316,11 +353,19 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
               idFilter(doc),
             );
             countedRef.current = null;
-            pushToast({ kind: "success", title: "Document deleted", detail: `_id: ${idText}` });
+            pushToast({
+              kind: "success",
+              title: "Document deleted",
+              detail: `_id: ${idText}`,
+            });
             await loadDocuments();
             void loadCollections(target.database);
           } catch (err) {
-            pushToast({ kind: "error", title: "Delete failed", detail: errorText(err) });
+            pushToast({
+              kind: "error",
+              title: "Delete failed",
+              detail: errorText(err),
+            });
           }
         })();
       },
@@ -331,7 +376,9 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
    * The list holds previews (long values shortened), so editing / copying first
    * re-reads the whole document by `_id`.
    */
-  const fetchFullDocument = async (doc: JsonObject): Promise<JsonObject | null> => {
+  const fetchFullDocument = async (
+    doc: JsonObject,
+  ): Promise<JsonObject | null> => {
     if (!selected || !("_id" in doc)) return doc;
     try {
       const res = await api.mongoFindDocuments(tab.sessionId, {
@@ -345,13 +392,21 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
         preview: false,
       });
       if (!res.documents.length) {
-        pushToast({ kind: "warning", title: "Document no longer exists", detail: previewJson(doc._id) });
+        pushToast({
+          kind: "warning",
+          title: "Document no longer exists",
+          detail: previewJson(doc._id),
+        });
         return null;
       }
       const full = JSON.parse(res.documents[0]) as JsonValue;
       return isPlainObject(full) ? full : null;
     } catch (err) {
-      pushToast({ kind: "error", title: "Failed to load document", detail: errorText(err) });
+      pushToast({
+        kind: "error",
+        title: "Failed to load document",
+        detail: errorText(err),
+      });
       return null;
     }
   };
@@ -370,7 +425,9 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
   const openDoc = async (doc: JsonObject) => {
     const full = await fetchFullDocument(doc);
     if (!full) return;
-    setEditor(readOnly ? { kind: "view", doc: full } : { kind: "edit", doc: full });
+    setEditor(
+      readOnly ? { kind: "view", doc: full } : { kind: "edit", doc: full },
+    );
   };
 
   // ─── Render ────────────────────────────────────────────────────────────────
@@ -384,7 +441,9 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                 <Database className="h-3.5 w-3.5 text-emerald-500" />
                 Databases
                 {databases.length > 0 && (
-                  <span className="font-normal text-muted">({databases.length})</span>
+                  <span className="font-normal text-muted">
+                    ({databases.length})
+                  </span>
                 )}
               </span>
               <Button
@@ -394,7 +453,9 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                 disabled={dbLoading}
                 title="Refresh databases & collections"
               >
-                <RefreshCw className={cn("h-3.5 w-3.5", dbLoading && "animate-spin")} />
+                <RefreshCw
+                  className={cn("h-3.5 w-3.5", dbLoading && "animate-spin")}
+                />
               </Button>
             </div>
             <div className="border-b border-border p-1.5">
@@ -419,12 +480,16 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                 const state = collections[db.name];
                 const open = !!expanded[db.name];
                 const items = state?.status === "ready" ? state.items : [];
-                const dbMatches = !filterLower || db.name.toLowerCase().includes(filterLower);
+                const dbMatches =
+                  !filterLower || db.name.toLowerCase().includes(filterLower);
                 const visibleItems =
                   filterLower && !dbMatches
-                    ? items.filter((c) => c.name.toLowerCase().includes(filterLower))
+                    ? items.filter((c) =>
+                        c.name.toLowerCase().includes(filterLower),
+                      )
                     : items;
-                if (filterLower && !dbMatches && visibleItems.length === 0) return null;
+                if (filterLower && !dbMatches && visibleItems.length === 0)
+                  return null;
                 // A filter hit inside a collapsed (but already loaded) database shows too.
                 const showChildren = open || (!!filterLower && !dbMatches);
                 return (
@@ -444,7 +509,11 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                           "truncate text-foreground",
                           db.isDefault && "font-semibold",
                         )}
-                        title={db.isDefault ? `${db.name} (connection default)` : db.name}
+                        title={
+                          db.isDefault
+                            ? `${db.name} (connection default)`
+                            : db.name
+                        }
                       >
                         {db.name}
                       </span>
@@ -459,16 +528,22 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                     {showChildren && (
                       <div className="ml-3 border-l border-border pl-1">
                         {state?.status === "error" && (
-                          <div className="px-2 py-1 text-danger" title={state.error}>
+                          <div
+                            className="px-2 py-1 text-danger"
+                            title={state.error}
+                          >
                             {state.error}
                           </div>
                         )}
                         {state?.status === "ready" && items.length === 0 && (
-                          <div className="px-2 py-1 italic text-muted">No collections</div>
+                          <div className="px-2 py-1 italic text-muted">
+                            No collections
+                          </div>
                         )}
                         {visibleItems.map((c) => {
                           const active =
-                            selected?.database === db.name && selected.collection === c.name;
+                            selected?.database === db.name &&
+                            selected.collection === c.name;
                           return (
                             <div
                               key={c.name}
@@ -507,7 +582,10 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
           {!selected ? (
             <div className="flex h-full flex-col items-center justify-center gap-2 text-muted">
               <Database className="h-8 w-8 opacity-40" />
-              <span>Select a collection from the database list to browse its documents.</span>
+              <span>
+                Select a collection from the database list to browse its
+                documents.
+              </span>
             </div>
           ) : (
             <div className="flex h-full flex-col">
@@ -542,13 +620,19 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                     ))}
                   </div>
                   {!readOnly && (
-                    <Button variant="outline" size="xs" onClick={() => setEditor({ kind: "insert" })}>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => setEditor({ kind: "insert" })}
+                    >
                       <Plus className="h-3.5 w-3.5" /> Insert
                     </Button>
                   )}
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="w-9 shrink-0 font-medium text-muted">Filter</span>
+                  <span className="w-9 shrink-0 font-medium text-muted">
+                    Filter
+                  </span>
                   <Input
                     value={filterJson}
                     onChange={(e) => setFilterJson(e.target.value)}
@@ -570,8 +654,17 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                     placeholder='{"_id": -1}'
                     spellCheck={false}
                   />
-                  <Button variant="primary" size="xs" onClick={runQuery} disabled={loading}>
-                    {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    onClick={runQuery}
+                    disabled={loading}
+                  >
+                    {loading ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Search className="h-3.5 w-3.5" />
+                    )}
                     Find
                   </Button>
                   {(filterJson.trim() !== "{}" || sortJson.trim() !== "") && (
@@ -597,11 +690,12 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                 {queryError ? (
                   <div className="m-3 flex items-start gap-2 rounded border border-danger/40 bg-danger/10 p-2.5 text-danger">
                     <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span className="break-words">{queryError}</span>
+                    <span className="wrap-break-word">{queryError}</span>
                   </div>
                 ) : !result ? (
                   <div className="flex h-full items-center justify-center gap-2 text-muted">
-                    <Loader2 className="h-4 w-4 animate-spin" /> Loading documents…
+                    <Loader2 className="h-4 w-4 animate-spin" /> Loading
+                    documents…
                   </div>
                 ) : result.docs.length === 0 ? (
                   <div className="flex h-full items-center justify-center text-muted">
@@ -650,28 +744,51 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                     setPageSize(Number(v));
                     setPage(0);
                   }}
-                  options={PAGE_SIZES.map((n) => ({ value: String(n), label: String(n) }))}
+                  options={PAGE_SIZES.map((n) => ({
+                    value: String(n),
+                    label: String(n),
+                  }))}
                   className="w-16"
                   aria-label="Page size"
                 />
                 <div className="flex items-center gap-0.5">
-                  <Button variant="ghost" size="xs" disabled={page === 0 || loading} onClick={() => setPage(0)} title="First page">
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={page === 0 || loading}
+                    onClick={() => setPage(0)}
+                    title="First page"
+                  >
                     <ChevronsLeft className="h-3.5 w-3.5" />
                   </Button>
-                  <Button variant="ghost" size="xs" disabled={page === 0 || loading} onClick={() => setPage((p) => p - 1)} title="Previous page">
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={page === 0 || loading}
+                    onClick={() => setPage((p) => p - 1)}
+                    title="Previous page"
+                  >
                     <ChevronLeft className="h-3.5 w-3.5" />
                   </Button>
                   <span className="px-1 tabular-nums text-foreground">
                     {page + 1}
                     {pageCount != null && ` / ${fmtCount(pageCount)}`}
                   </span>
-                  <Button variant="ghost" size="xs" disabled={!hasNext || loading} onClick={() => setPage((p) => p + 1)} title="Next page">
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={!hasNext || loading}
+                    onClick={() => setPage((p) => p + 1)}
+                    title="Next page"
+                  >
                     <ChevronRight className="h-3.5 w-3.5" />
                   </Button>
                   <Button
                     variant="ghost"
                     size="xs"
-                    disabled={pageCount == null || page + 1 >= pageCount || loading}
+                    disabled={
+                      pageCount == null || page + 1 >= pageCount || loading
+                    }
                     onClick={() => pageCount != null && setPage(pageCount - 1)}
                     title="Last page"
                   >
@@ -694,9 +811,13 @@ export function MongoView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                 : "Edit document"
           }
           subtitle={`${selected.database}.${selected.collection}${
-            editor.kind !== "insert" ? ` · _id: ${previewJson(editor.doc._id ?? null, 80)}` : ""
+            editor.kind !== "insert"
+              ? ` · _id: ${previewJson(editor.doc._id ?? null, 80)}`
+              : ""
           }`}
-          initialText={editor.kind === "insert" ? NEW_DOCUMENT : formatJson(editor.doc)}
+          initialText={
+            editor.kind === "insert" ? NEW_DOCUMENT : formatJson(editor.doc)
+          }
           initialMode={editor.kind === "insert" ? "text" : "tree"}
           readOnly={editor.kind === "view"}
           isDark={isDark}
@@ -738,19 +859,40 @@ function DocumentCard({
       >
         <span className="tabular-nums">#{fmtCount(index)}</span>
         {"_id" in doc && (
-          <span className="truncate font-mono text-foreground/80">{previewJson(doc._id, 80)}</span>
+          <span className="truncate font-mono text-foreground/80">
+            {previewJson(doc._id, 80)}
+          </span>
         )}
         <div className="flex-1" />
         <div className="flex gap-0.5 opacity-60 transition-opacity group-hover:opacity-100">
-          <Button variant="ghost" size="xs" onClick={onOpen} title={readOnly ? "View" : "Edit"}>
-            {readOnly ? <Eye className="h-3 w-3" /> : <Pencil className="h-3 w-3" />}
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={onOpen}
+            title={readOnly ? "View" : "Edit"}
+          >
+            {readOnly ? (
+              <Eye className="h-3 w-3" />
+            ) : (
+              <Pencil className="h-3 w-3" />
+            )}
             {readOnly ? "View" : "Edit"}
           </Button>
-          <Button variant="ghost" size="xs" onClick={onCopy} title="Copy as JSON">
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={onCopy}
+            title="Copy as JSON"
+          >
             <Copy className="h-3 w-3" />
           </Button>
           {!readOnly && (
-            <Button variant="ghost" size="xs" onClick={onDelete} title="Delete document">
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={onDelete}
+              title="Delete document"
+            >
               <Trash2 className="h-3 w-3 text-danger" />
             </Button>
           )}
@@ -790,8 +932,13 @@ function DocumentsTable({
   }, [docs]);
 
   return (
-    <table className={cn("min-w-full border-collapse font-mono text-[11.5px]", dimmed && "opacity-60")}>
-      <thead className="sticky top-0 z-[1] bg-surface">
+    <table
+      className={cn(
+        "min-w-full border-collapse font-mono text-[11px]",
+        dimmed && "opacity-60",
+      )}
+    >
+      <thead className="sticky top-0 z-1 bg-surface">
         <tr>
           <th className="border-b border-r border-border px-2 py-1 text-right font-sans font-medium text-muted">
             #
@@ -822,7 +969,11 @@ function DocumentsTable({
                 key={c}
                 className="max-w-[320px] truncate whitespace-nowrap border-b border-r border-border px-2 py-0.5"
               >
-                {c in doc ? <CellValue value={doc[c]} /> : <span className="text-muted/50">—</span>}
+                {c in doc ? (
+                  <CellValue value={doc[c]} />
+                ) : (
+                  <span className="text-muted/50">—</span>
+                )}
               </td>
             ))}
           </tr>
@@ -843,7 +994,9 @@ function CellValue({ value }: { value: JsonValue }) {
           ? "text-[var(--json-number)]"
           : typeof value === "boolean"
             ? "text-[var(--json-bool)]"
-            : isPlainObject(value) && Object.keys(value).length === 1 && Object.keys(value)[0].startsWith("$")
+            : isPlainObject(value) &&
+                Object.keys(value).length === 1 &&
+                Object.keys(value)[0].startsWith("$")
               ? "text-[var(--json-ext)]"
               : "text-muted";
   return <span className={color}>{value === null ? "null" : text}</span>;

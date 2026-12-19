@@ -234,6 +234,25 @@ impl Error {
         )
     }
 
+    /// Check if this error leaves the connection unusable (local patch,
+    /// PATCHES.md #4): a connection error, or a malformed or cut-off response
+    /// after which packets may still be unread, so the next call would read
+    /// the wrong response.
+    pub fn breaks_connection(&self) -> bool {
+        self.is_connection_error()
+            || matches!(
+                self,
+                Error::InvalidPacketType(_)
+                    | Error::InvalidMessageType(_)
+                    | Error::PacketTooShort { .. }
+                    | Error::UnexpectedPacketType { .. }
+                    | Error::Protocol(_)
+                    | Error::ProtocolError(_)
+                    | Error::BufferUnderflow { .. }
+                    | Error::InvalidLengthIndicator(_)
+            )
+    }
+
     /// Check if this error is recoverable (can retry)
     pub fn is_recoverable(&self) -> bool {
         matches!(self, Error::ConnectionTimeout(_) | Error::ConnectionClosed)
@@ -269,5 +288,23 @@ mod tests {
         }
         .is_connection_error());
         assert!(!Error::NoDataFound.is_connection_error());
+    }
+
+    #[test]
+    fn test_breaks_connection() {
+        assert!(Error::ConnectionClosed.breaks_connection());
+        assert!(Error::BufferUnderflow {
+            needed: 11,
+            available: 2,
+        }
+        .breaks_connection());
+        assert!(Error::Protocol("unexpected TTC message type".to_string()).breaks_connection());
+        assert!(Error::InvalidLengthIndicator(8).breaks_connection());
+        assert!(!Error::OracleError {
+            code: 942,
+            message: "ORA-00942".to_string(),
+        }
+        .breaks_connection());
+        assert!(!Error::NoDataFound.breaks_connection());
     }
 }

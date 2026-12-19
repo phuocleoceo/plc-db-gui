@@ -61,7 +61,7 @@ function chromeTheme(isDark: boolean) {
     {
       "&": {
         height: "100%",
-        fontSize: "12.5px",
+        fontSize: "11px",
         backgroundColor: "var(--input-bg)",
         color: "var(--fg)",
       },
