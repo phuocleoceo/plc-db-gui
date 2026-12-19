@@ -17,7 +17,9 @@ import {
   type ColumnSort,
   type CopyFormat,
   type DbValue,
+  type RowIdentityMode,
   type RowInsert,
+  type RowLocator,
 } from "../../lib/bindings";
 import { cn } from "../../lib/cn";
 import {
@@ -26,7 +28,7 @@ import {
   parseEditedCellValue,
 } from "../../lib/format";
 import { isModKey } from "../../lib/shortcuts";
-import { serializePk } from "../../stores/useChangesetStore";
+import { serializePk, type RowRef } from "../../stores/useChangesetStore";
 import { useUiStore } from "../../stores/useUiStore";
 import type { InspectedCellTarget } from "./CellInspector";
 import { buildColumnPrefixLayout, computeAutoColumnWidths } from "./columnSizing";
@@ -49,7 +51,6 @@ const ROW_NUM_COL_WIDTH = 48;
 // Module-level constants keep memoized cells/props referentially stable (U-08).
 const NULL_VALUE: DbValue = { type: "null" };
 const EMPTY_SORTS: ColumnSort[] = [];
-const EMPTY_PK_COLUMNS: string[] = [];
 const EMPTY_UPDATES: Record<string, { changes: Record<string, DbValue> }> = {};
 const EMPTY_DELETES: Record<string, unknown> = {};
 const EMPTY_INSERTS: RowInsert[] = [];
@@ -72,21 +73,40 @@ interface DataGridProps {
   totalRowCount?: number;
   sorts?: ColumnSort[];
   editable?: boolean;
-  primaryKeyColumns?: string[];
-  updatesByPk?: Record<string, { changes: Record<string, DbValue> }>;
-  deletesByPk?: Record<string, unknown>;
+  /** How existing rows are identified (table pages only; query results stay read-only). */
+  rowIdentity?: GridRowIdentity;
+  /** Pending edits keyed by `RowRef.rowKey`. */
+  updatesByRow?: Record<string, { changes: Record<string, DbValue> }>;
+  deletesByRow?: Record<string, unknown>;
+  /** Row whose statement failed the affected-rows guard (highlighted). */
+  errorRowKey?: string | null;
   insertedRows?: RowInsert[];
   onToggleSort?: (column: string, multi: boolean) => void;
-  onEditCell?: (pk: Record<string, DbValue>, column: string, newValue: DbValue) => void;
+  onEditCell?: (row: RowRef, column: string, newValue: DbValue) => void;
   onEditInsertedCell?: (clientRowId: string, column: string, newValue: DbValue) => void;
-  onToggleDeleteRow?: (pk: Record<string, DbValue>) => void;
-  onRevertRow?: (pk: Record<string, DbValue>) => void;
+  onToggleDeleteRow?: (row: RowRef) => void;
+  onRevertRow?: (row: RowRef) => void;
   onRemoveInsertedRow?: (clientRowId: string) => void;
   onUndo?: () => void;
   onSave?: () => void;
   onInspectCell?: (target: InspectedCellTarget) => void;
   onForeignKeyJump?: (refTable: string, refColumn: string, value: DbValue) => void;
 }
+
+/** Row identity of a table page (UPGRADE-2): mode, key columns and physical row ids. */
+export interface GridRowIdentity {
+  mode: RowIdentityMode;
+  /** Key columns for `primaryKey` / `uniqueKey` / `virtualKey`. */
+  columns: string[];
+  /** Physical row ids parallel to `rows` (`hiddenRowId`). */
+  locators?: DbValue[] | null;
+}
+
+const KEY_MODES: ReadonlySet<RowIdentityMode> = new Set<RowIdentityMode>([
+  "primaryKey",
+  "uniqueKey",
+  "virtualKey",
+]);
 
 interface GridCellProps {
   rowIdx: number;
@@ -219,9 +239,10 @@ export const DataGrid = React.memo(function DataGrid({
   totalRowCount,
   sorts = EMPTY_SORTS,
   editable = false,
-  primaryKeyColumns = EMPTY_PK_COLUMNS,
-  updatesByPk = EMPTY_UPDATES,
-  deletesByPk = EMPTY_DELETES,
+  rowIdentity,
+  updatesByRow = EMPTY_UPDATES,
+  deletesByRow = EMPTY_DELETES,
+  errorRowKey = null,
   insertedRows = EMPTY_INSERTS,
   onToggleSort,
   onEditCell,
@@ -287,16 +308,75 @@ export const DataGrid = React.memo(function DataGrid({
   );
   const colLayout = useMemo(() => buildColumnPrefixLayout(effectiveWidths), [effectiveWidths]);
 
-  const pkIndices = useMemo(
-    () =>
-      primaryKeyColumns
-        .map((pkName) => ({ name: pkName, idx: columns.findIndex((c) => c.name === pkName) }))
-        .filter((x) => x.idx >= 0),
-    [primaryKeyColumns, columns],
+  const identityMode: RowIdentityMode | null = rowIdentity?.mode ?? null;
+  const identityColumns = rowIdentity?.columns;
+  const rowLocators = rowIdentity?.locators ?? null;
+  const keyIndices = useMemo(() => {
+    if (!identityMode || !KEY_MODES.has(identityMode) || !identityColumns) return null;
+    const found = identityColumns.map((name) => ({
+      name,
+      idx: columns.findIndex((c) => c.name === name),
+    }));
+    // Every key column must be present in the result, or rows cannot be located.
+    return found.length > 0 && found.every((x) => x.idx >= 0) ? found : null;
+  }, [identityMode, identityColumns, columns]);
+  const columnTypes = useMemo(
+    () => Object.fromEntries(columns.map((c) => [c.name, c.dataType])),
+    [columns],
   );
 
-  // U-08: pkKey cache per row array so `serializePk` (JSON.stringify) runs once per row, not per render
-  const pkKeyCache = useMemo(() => new WeakMap<DbValue[], string>(), [pkIndices]);
+  // U-08: key cache per row array so `serializePk` (JSON.stringify) runs once per row, not per render
+  const pkKeyCache = useMemo(() => new WeakMap<DbValue[], string>(), [keyIndices]);
+
+  /** UI row key (U2-07): never shared by two identical rows of a table without a key. */
+  const rowKeyOf = useCallback(
+    (existingIdx: number, cells: DbValue[]): string | undefined => {
+      switch (identityMode) {
+        case "primaryKey":
+        case "uniqueKey": {
+          if (!keyIndices) return undefined;
+          let key = pkKeyCache.get(cells);
+          if (key === undefined) {
+            const pk: Record<string, DbValue> = {};
+            for (const item of keyIndices) pk[item.name] = cells[item.idx] ?? NULL_VALUE;
+            key = serializePk(pk);
+            pkKeyCache.set(cells, key);
+          }
+          return key;
+        }
+        case "hiddenRowId": {
+          const locator = rowLocators?.[existingIdx];
+          if (!locator || locator.type === "null") return undefined;
+          return `rid:${"value" in locator ? String(locator.value) : ""}`;
+        }
+        case "virtualKey":
+          return keyIndices ? `row:${existingIdx}` : undefined;
+        case "allColumns":
+          return `row:${existingIdx}`;
+        default:
+          return undefined;
+      }
+    },
+    [identityMode, keyIndices, pkKeyCache, rowLocators],
+  );
+
+  /** Values identifying the row in WHERE: key columns, or every complete original value. */
+  const matchValuesOf = useCallback(
+    (cells: DbValue[]): Record<string, DbValue> => {
+      const values: Record<string, DbValue> = {};
+      if (keyIndices) {
+        for (const item of keyIndices) values[item.name] = cells[item.idx] ?? NULL_VALUE;
+        return values;
+      }
+      columns.forEach((col, idx) => {
+        const val = cells[idx] ?? NULL_VALUE;
+        // Truncated previews never match the stored value; Rust filters the rest by type.
+        if (val.type !== "truncated") values[col.name] = val;
+      });
+      return values;
+    },
+    [keyIndices, columns],
+  );
 
   // Extract row cells + PK on demand for visible rows only (zero upfront O(N) model allocation!)
   const resolveRow = useCallback(
@@ -309,8 +389,7 @@ export const DataGrid = React.memo(function DataGrid({
           existingIdx: -1,
           clientRowId: ins.clientRowId,
           cells: columns.map((c) => ins.values[c.name] ?? NULL_VALUE),
-          pk: undefined as Record<string, DbValue> | undefined,
-          pkKey: undefined as string | undefined,
+          rowKey: undefined as string | undefined,
           loading: false,
         };
       }
@@ -323,23 +402,9 @@ export const DataGrid = React.memo(function DataGrid({
           existingIdx,
           clientRowId: undefined,
           cells: undefined,
-          pk: undefined,
-          pkKey: undefined,
+          rowKey: undefined,
           loading: true,
         };
-      }
-      let pk: Record<string, DbValue> | undefined;
-      let pkKey: string | undefined;
-      if (pkIndices.length > 0) {
-        pk = {};
-        for (const item of pkIndices) {
-          pk[item.name] = cells[item.idx] ?? NULL_VALUE;
-        }
-        pkKey = pkKeyCache.get(cells);
-        if (pkKey === undefined) {
-          pkKey = serializePk(pk);
-          pkKeyCache.set(cells, pkKey);
-        }
       }
       return {
         kind: "existing" as const,
@@ -347,12 +412,46 @@ export const DataGrid = React.memo(function DataGrid({
         existingIdx,
         clientRowId: undefined,
         cells,
-        pk,
-        pkKey,
+        rowKey: rowKeyOf(existingIdx, cells),
         loading: false,
       };
     },
-    [insertedRows, columns, getRow, pkIndices, pkKeyCache],
+    [insertedRows, columns, getRow, rowKeyOf],
+  );
+
+  /** The changeset view of an existing row; `undefined` when it cannot be edited. */
+  const rowRefOf = useCallback(
+    (model: ReturnType<typeof resolveRow>): RowRef | undefined => {
+      if (model.kind !== "existing" || !model.cells || !model.rowKey) return undefined;
+      return {
+        rowKey: model.rowKey,
+        matchValues: matchValuesOf(model.cells),
+        rowLocator: identityMode === "hiddenRowId" ? rowLocators?.[model.existingIdx] : null,
+      };
+    },
+    [matchValuesOf, identityMode, rowLocators],
+  );
+
+  /**
+   * How the Cell Inspector reads a full (truncated) value. Read-only objects are
+   * located by their values too: the backend still requires exactly one match.
+   */
+  const inspectorLocatorOf = useCallback(
+    (model: ReturnType<typeof resolveRow>): RowLocator | undefined => {
+      if (!identityMode || model.kind !== "existing" || !model.cells) return undefined;
+      const ref = rowRefOf(model);
+      if (ref) {
+        return {
+          mode: identityMode,
+          matchValues: ref.matchValues,
+          rowLocator: ref.rowLocator ?? null,
+          columnTypes,
+        };
+      }
+      if (identityMode !== "readOnly") return undefined;
+      return { mode: "readOnly", matchValues: matchValuesOf(model.cells), columnTypes };
+    },
+    [identityMode, rowRefOf, matchValuesOf, columnTypes],
   );
 
   const rowVirtualizer = useVirtualizer({
@@ -439,14 +538,14 @@ export const DataGrid = React.memo(function DataGrid({
       const model = resolveRow(displayRowIdx);
       if (!model.cells) return undefined;
       const baseVal = model.cells[colIdx] ?? NULL_VALUE;
-      if (model.kind === "existing" && model.pkKey) {
+      if (model.kind === "existing" && model.rowKey) {
         const colName = columns[colIdx]?.name;
-        const patch = colName ? updatesByPk[model.pkKey]?.changes[colName] : undefined;
+        const patch = colName ? updatesByRow[model.rowKey]?.changes[colName] : undefined;
         if (patch !== undefined) return patch;
       }
       return baseVal;
     },
-    [resolveRow, columns, updatesByPk],
+    [resolveRow, columns, updatesByRow],
   );
 
   const commitCellValue = useCallback(
@@ -456,11 +555,12 @@ export const DataGrid = React.memo(function DataGrid({
       if (!col) return;
       if (model.kind === "inserted" && model.clientRowId) {
         onEditInsertedCell?.(model.clientRowId, col.name, nextVal);
-      } else if (model.kind === "existing" && model.pk) {
-        onEditCell?.(model.pk, col.name, nextVal);
+        return;
       }
+      const ref = rowRefOf(model);
+      if (ref) onEditCell?.(ref, col.name, nextVal);
     },
-    [resolveRow, columns, onEditInsertedCell, onEditCell],
+    [resolveRow, rowRefOf, columns, onEditInsertedCell, onEditCell],
   );
 
   // Latest value helpers for the stable edit callbacks below
@@ -494,7 +594,7 @@ export const DataGrid = React.memo(function DataGrid({
       if (!editable) return;
       const model = resolveRow(rowIdx);
       if (model.loading) return;
-      if (model.kind === "existing" && !model.pk) return;
+      if (model.kind === "existing" && !model.rowKey) return;
       const val = getDisplayCellValue(rowIdx, colIdx);
       setEditingCell({
         row: rowIdx,
@@ -596,10 +696,11 @@ export const DataGrid = React.memo(function DataGrid({
         columnName: col.name,
         value: val,
         rowIndex: rowIdx,
-        primaryKey: model.pk,
+        rowRef: rowRefOf(model),
+        locator: inspectorLocatorOf(model),
       });
     },
-    [onInspectCell, resolveRow, columns, getDisplayCellValue],
+    [onInspectCell, resolveRow, rowRefOf, inspectorLocatorOf, columns, getDisplayCellValue],
   );
 
   const handleContainerMouseDown = (e: React.MouseEvent) => {
@@ -750,13 +851,10 @@ export const DataGrid = React.memo(function DataGrid({
   }
 
   const contextModel = resolveRow(contextRowIdx);
-  const contextRowDeleted = Boolean(
-    contextModel.kind === "existing" && contextModel.pkKey && deletesByPk[contextModel.pkKey],
-  );
+  const contextRowRef = rowRefOf(contextModel);
+  const contextRowDeleted = Boolean(contextRowRef && deletesByRow[contextRowRef.rowKey]);
   const contextRowModified = Boolean(
-    contextModel.kind === "existing" &&
-      contextModel.pkKey &&
-      (updatesByPk[contextModel.pkKey] || deletesByPk[contextModel.pkKey]),
+    contextRowRef && (updatesByRow[contextRowRef.rowKey] || deletesByRow[contextRowRef.rowKey]),
   );
 
   const totalWidth = ROW_NUM_COL_WIDTH + colLayout.totalWidth;
@@ -877,9 +975,10 @@ export const DataGrid = React.memo(function DataGrid({
               {virtualRows.map((vRow) => {
                 const model = resolveRow(vRow.index);
                 const isDeleted = Boolean(
-                  model.kind === "existing" && model.pkKey && deletesByPk[model.pkKey],
+                  model.kind === "existing" && model.rowKey && deletesByRow[model.rowKey],
                 );
                 const isInserted = model.kind === "inserted";
+                const isErrorRow = Boolean(errorRowKey && model.rowKey === errorRowKey);
 
                 return (
                   <div
@@ -898,7 +997,13 @@ export const DataGrid = React.memo(function DataGrid({
                       "flex border-b border-border/60 hover:bg-surface-muted/50",
                       isInserted && "bg-emerald-500/10",
                       isDeleted && "bg-red-500/15 line-through opacity-75",
+                      isErrorRow && "outline outline-2 -outline-offset-2 outline-danger",
                     )}
+                    title={
+                      isErrorRow
+                        ? "This row's statement did not match exactly one row; the save was rolled back"
+                        : undefined
+                    }
                   >
                     {/* Sticky Row Number Gutter */}
                     <button
@@ -927,8 +1032,8 @@ export const DataGrid = React.memo(function DataGrid({
                           const col = columns[colIdx];
                           const baseVal = model.cells?.[colIdx] ?? NULL_VALUE;
                           const patch =
-                            model.kind === "existing" && model.pkKey
-                              ? updatesByPk[model.pkKey]?.changes[col.name]
+                            model.kind === "existing" && model.rowKey
+                              ? updatesByRow[model.rowKey]?.changes[col.name]
                               : undefined;
                           const displayVal = patch ?? baseVal;
                           const isSelected = isCellSelected(selection, vRow.index, colIdx);
@@ -1013,9 +1118,9 @@ export const DataGrid = React.memo(function DataGrid({
                 <Ban className="h-3.5 w-3.5 text-muted" />
                 Set Selected to NULL
               </ContextMenu.Item>
-              {contextRowModified && contextModel.pk && onRevertRow && (
+              {contextRowModified && contextRowRef && onRevertRow && (
                 <ContextMenu.Item
-                  onSelect={() => onRevertRow(contextModel.pk!)}
+                  onSelect={() => onRevertRow(contextRowRef)}
                   className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
                 >
                   <RotateCcw className="h-3.5 w-3.5 text-muted" />
@@ -1026,8 +1131,8 @@ export const DataGrid = React.memo(function DataGrid({
                 onSelect={() => {
                   if (contextModel.kind === "inserted" && contextModel.clientRowId) {
                     onRemoveInsertedRow?.(contextModel.clientRowId);
-                  } else if (contextModel.pk) {
-                    onToggleDeleteRow?.(contextModel.pk);
+                  } else if (contextRowRef) {
+                    onToggleDeleteRow?.(contextRowRef);
                   }
                 }}
                 className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-danger hover:bg-danger/10 focus:outline-none"

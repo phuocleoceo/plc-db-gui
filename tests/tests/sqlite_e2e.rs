@@ -1,13 +1,13 @@
 use plc_db_core::{
-    ColumnFilter, ColumnSort, CountMode, DatabaseEngine, DbDriver, DbValue, FetchLimits, RowDelete,
-    RowInsert, RowUpdate, SortDirection, TableChangeSet, TableDataRequest,
+    ColumnFilter, ColumnSort, CountMode, DatabaseEngine, DbDriver, DbError, DbValue, FetchLimits,
+    RowDelete, RowInsert, RowUpdate, SortDirection, TableChangeSet, TableDataRequest,
 };
 use plc_db_drivers::sqlite::SqliteDriver;
 use plc_db_io::{
     export_streaming, import_streaming, preview_import_file, run_sql_file_streaming, ExportFormat,
     ExportRequest, ImportColumnMapping, ImportFormat, ImportRequest, SqlFileRunRequest,
 };
-use plc_db_sql::{build_changeset_preview, build_where_clause, SqlDialect};
+use plc_db_sql::{build_changeset_plan, build_changeset_preview, build_where_clause, SqlDialect};
 use plc_db_storage::{EncryptedFileVault, LocalStore, SecretVault};
 use plc_db_tests::make_test_config;
 use std::collections::BTreeMap;
@@ -104,18 +104,42 @@ async fn sqlite_ddl_dml_unicode_bigint_binary_and_changeset() {
         updates: vec![RowUpdate {
             primary_key: upd_pk,
             changes: upd_changes,
+            row_key: None,
+            row_locator: None,
+            expected_rows: None,
         }],
         deletes: vec![RowDelete {
             primary_key: del_pk,
+            row_key: None,
+            row_locator: None,
+            expected_rows: None,
         }],
+        ..Default::default()
     };
 
     let preview = build_changeset_preview(&cs, SqlDialect::Sqlite).expect("preview");
     assert_eq!(preview.statements.len(), 3);
-    session
-        .execute_transaction(&preview.statements, cancel.clone())
+    // Commit through the checked path: UPDATE / DELETE must affect exactly 1 row.
+    let plan = build_changeset_plan(&cs, SqlDialect::Sqlite).expect("plan");
+    let affected = session
+        .execute_checked_transaction(&plan.statements, cancel.clone())
         .await
         .expect("commit changeset");
+    assert_eq!(affected, 3);
+
+    // Re-applying the same changeset: the deleted row is gone, so the DELETE
+    // matches 0 rows and the whole batch is rolled back.
+    let replay = session
+        .execute_checked_transaction(&plan.statements, cancel.clone())
+        .await;
+    assert!(matches!(
+        replay,
+        Err(DbError::AffectedRowsMismatch {
+            expected: 1,
+            actual: 0,
+            ..
+        })
+    ));
 
     let verify = session
         .execute_statement(

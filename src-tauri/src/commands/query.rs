@@ -2,9 +2,9 @@ use crate::state::AppState;
 use chrono::Utc;
 use plc_db_core::{
     CellInspectorPayload, CellRange, ColumnFilter, CopyFormat, CountMode, DangerCheckResult,
-    DbError, DbValue, EnvironmentTag, ErrorPayload, ExecuteScriptRequest, ExplainResult,
-    FetchLimits, MongoDocumentsPage, MongoQueryRequest, QueryExecutionEvent, QueryExecutionMode,
-    QueryHistoryEntry, QueryResult, RedisValuePayload, ResultRowsPage, TableCountResult,
+    DbError, EnvironmentTag, ErrorPayload, ExecuteScriptRequest, ExplainResult, FetchLimits,
+    MongoDocumentsPage, MongoQueryRequest, QueryExecutionEvent, QueryExecutionMode,
+    QueryHistoryEntry, QueryResult, RedisValuePayload, ResultRowsPage, RowLocator, TableCountResult,
     TableDataRequest,
 };
 use plc_db_sql::{
@@ -13,7 +13,6 @@ use plc_db_sql::{
     validate_filter_expression as validate_filter_expr_sql, FilterValidationResult, SqlDialect,
     SqlStatementSpan,
 };
-use std::collections::BTreeMap;
 use std::time::Instant;
 use tauri::ipc::Channel;
 use tauri::State;
@@ -104,6 +103,7 @@ pub async fn execute_script(
                 line: check.warnings.first().map(|w| w.line),
                 col: None,
                 detail: serde_json::to_string(&check.warnings).ok(),
+                affected_rows: None,
             });
         }
     }
@@ -305,6 +305,7 @@ pub async fn fetch_more_result_rows(
         line: None,
         col: None,
         detail: None,
+        affected_rows: None,
     })?;
 
     let session = state
@@ -333,6 +334,7 @@ pub async fn fetch_more_result_rows(
         line: None,
         col: None,
         detail: None,
+        affected_rows: None,
     })?;
 
     // Re-buffering spills rows to a temp file: do it on a blocking thread.
@@ -509,14 +511,14 @@ pub async fn fetch_full_cell(
     schema: Option<String>,
     table: String,
     column: String,
-    primary_key: BTreeMap<String, DbValue>,
+    locator: RowLocator,
 ) -> Result<CellInspectorPayload, ErrorPayload> {
     let session = state
         .get_session(&session_id)
         .await
         .map_err(ErrorPayload::from)?;
     session
-        .fetch_full_cell(schema.as_deref(), &table, &column, &primary_key)
+        .fetch_full_cell(schema.as_deref(), &table, &column, &locator)
         .await
         .map_err(Into::into)
 }

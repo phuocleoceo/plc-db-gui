@@ -29,9 +29,8 @@ Fix: new public `Connection::query_with_prefetch(sql, params, prefetch_rows)`;
 `execute` keep the old 100-row default (`DEFAULT_PREFETCH_ROWS`). plc-db-drivers
 passes `min(max_rows + 1, 2000)`.
 
-Note (not changed): `query` / `fetch_more` read a single TNS packet per
-response (`receive()`, not `receive_response()`); the larger prefetch has the
-same exposure as the existing 2000-row `fetch_more` batches.
+Note: `query` / `fetch_more` used to read a single TNS packet per response;
+fixed by patch #4.
 
 ## 3. Keyword/value pairs, warnings and server-side piggybacks
 
@@ -57,3 +56,49 @@ Also:
   python-oracledb / node-oracledb.
 
 Wire-format unit tests: `connection::ttc_message_tests`.
+
+## 4. Responses spanning several TNS packets; `has_more_rows`
+
+Symptoms against a 19c server: `buffer underflow: need 11 bytes but only 2
+available` on queries, then `connection closed unexpectedly` on later calls, and
+schema lists cut off at 100 entries.
+
+- **Multi-packet responses.** `execute_query_with_params` (execute and LOB
+  define re-execute), `fetch_more` and `fetch_cursor_with_size` parsed only the
+  first TNS packet of a response (`receive()`). A response larger than the SDU
+  (8 KB by default, e.g. a 101-row grid page) spans several packets: the parser
+  ran off the end of the first one, and the packets left on the socket were
+  read as the responses to later calls. New `read_query_response` /
+  `read_fetch_response`:
+  - with end-of-response support (23ai), read packets until one carries the
+    end-of-response flag, then parse;
+  - otherwise (19c and earlier, no such flag), parse as packets arrive: a
+    message cut off at a packet boundary (`BufferUnderflow`) or a response
+    without its completion message yet makes the reader fetch the next packet
+    and resume at the start of that message (python-oracledb's save points).
+    Parse state lives in `QueryResponseState` / `FetchResponseState`, and each
+    message changes it only once it is parsed in full.
+  - a MARKER packet in between is handled like the one before the first
+    packet (reset, then the Oracle error).
+- **`has_more_rows`.** After an execute it was always `false`, so callers never
+  called `fetch_more` and a result stopped at the prefetch (100 rows for
+  `query`). It is now `true` unless the completion message carries ORA-01403,
+  as python-oracledb's `_more_rows_to_fetch`; the same rule replaces the
+  `row_count > 0 || flags & 0x20` guess in fetch responses, which would have
+  fetched again after the end of the cursor.
+- **Fetch completion message.** Fetch responses parsed their Error message with
+  a separate parser (fixed 10-byte rowid, no 20c+ fields, cf. patch #1); they
+  now use `parse_error_info_with_rowcount`.
+- **Statement cache.** Query cursors are still always marked closed after an
+  execute (as before, when `has_more_rows` was always `false`), so a cached
+  cursor is never re-executed, a path that was never exercised.
+- **Broken connections.** New `Error::breaks_connection()` (connection errors,
+  plus protocol / underflow / length-indicator errors, after which unread
+  packets may remain). The readers mark the connection closed on any error but
+  an Oracle error, and `handle_result` (now also used by `execute`,
+  `fetch_more` and `fetch_cursor_with_size`) on `breaks_connection()`, so a
+  caller sees `is_closed()` and reconnects instead of reading responses out of
+  step. plc-db-drivers reconnects such a session on its next call.
+
+Wire-format unit tests: `connection::ttc_message_tests` (responses cut at every
+byte, ORA-01403 vs. more rows, end-of-response detection).

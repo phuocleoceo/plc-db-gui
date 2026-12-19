@@ -16,21 +16,27 @@
 //! a cursor open server-side (ORA-01000 after `open_cursors`, default 300). The
 //! session counts distinct statements and transparently reconnects — replaying the
 //! user's `ALTER SESSION` statements — once no transaction is pending.
+//!
+//! An error that leaves the protocol stream out of step (a cut-off response, a
+//! dropped socket) closes the connection; the next call reconnects the session
+//! (`live_conn`), and its uncommitted work is lost with the old server session.
 
 use crate::tls::ensure_crypto_provider;
 use crate::{
-    annotate_columns, build_cell_inspector_payload, empty_query_result, group_cached_tables,
-    trim_page_sentinel, StructureCache,
+    apply_page_structure, build_cell_inspector_payload, empty_query_result, fetch_page_with_row_ids,
+    full_cell_sql, group_cached_tables, row_id_page_sql, take_single_cell, trim_page_sentinel,
+    StructureCache,
 };
 use async_trait::async_trait;
 use oracle_rs::types::LobValue;
 use oracle_rs::{ColumnInfo, Config, Connection, OracleType, Row, TlsConfig, TlsMode, Value};
 use plc_db_core::{
-    CachedColumnMeta, CellInspectorPayload, ColumnDef, ColumnMeta, ConnectionConfig,
-    ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult,
-    DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef, PrimaryKeyDef,
-    QueryResult, SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind,
-    TableStructure, TableSummary, TransactionState, TruncatedKind, UniqueConstraintDef,
+    CachedColumnMeta, CellInspectorPayload, CheckedStatement, ColumnDef, ColumnMeta,
+    ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
+    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
+    HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RowLocator, SchemaCache, SchemaInfo,
+    SslMode, TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary,
+    TransactionState, TruncatedKind, UniqueConstraintDef,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_oracle_select_page_sql_bound,
@@ -41,7 +47,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, RwLockReadGuard};
 use tokio_util::sync::CancellationToken;
 
 /// Rows per `fetch_more` round-trip (the protocol default is 100).
@@ -161,6 +167,9 @@ const USER_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, c
        ON rc.OWNER = r.OWNER AND rc.CONSTRAINT_NAME = r.CONSTRAINT_NAME \
       AND rc.POSITION = cc.POSITION \
      WHERE c.TABLE_NAME = :1 AND c.CONSTRAINT_TYPE IN ('P', 'R', 'U') \
+       AND (c.CONSTRAINT_TYPE <> 'U' \
+            OR (c.STATUS = 'ENABLED' AND c.VALIDATED = 'VALIDATED' \
+                AND c.DEFERRABLE = 'NOT DEFERRABLE')) \
      UNION ALL \
      SELECT 'I', i.INDEX_NAME, i.UNIQUENESS, ic.COLUMN_NAME, i.INDEX_TYPE, \
             NULL, NULL, NULL, ic.COLUMN_POSITION \
@@ -180,6 +189,9 @@ const ALL_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, cc
        ON rc.OWNER = r.OWNER AND rc.CONSTRAINT_NAME = r.CONSTRAINT_NAME \
       AND rc.POSITION = cc.POSITION \
      WHERE c.OWNER = :1 AND c.TABLE_NAME = :2 AND c.CONSTRAINT_TYPE IN ('P', 'R', 'U') \
+       AND (c.CONSTRAINT_TYPE <> 'U' \
+            OR (c.STATUS = 'ENABLED' AND c.VALIDATED = 'VALIDATED' \
+                AND c.DEFERRABLE = 'NOT DEFERRABLE')) \
      UNION ALL \
      SELECT 'I', i.INDEX_NAME, i.UNIQUENESS, ic.COLUMN_NAME, i.INDEX_TYPE, \
             NULL, NULL, NULL, ic.COLUMN_POSITION \
@@ -187,6 +199,12 @@ const ALL_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, cc
      JOIN ALL_IND_COLUMNS ic ON ic.INDEX_OWNER = i.OWNER AND ic.INDEX_NAME = i.INDEX_NAME \
      WHERE i.TABLE_OWNER = :3 AND i.TABLE_NAME = :4 \
      ORDER BY 1, 2, 9";
+
+/// Object types of a name (a materialized view has a TABLE and a MATERIALIZED
+/// VIEW object), to tell tables from views (U2-01).
+const OBJECT_TYPE_SQL: &str = "SELECT OBJECT_TYPE FROM ALL_OBJECTS \
+     WHERE OWNER = :1 AND OBJECT_NAME = :2 \
+       AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')";
 
 const NLS_ISO_SESSION: &str = "ALTER SESSION SET \
      NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' \
@@ -228,12 +246,32 @@ async fn query_current_schema(conn: &Connection) -> DbResult<String> {
         .ok_or_else(|| DbError::Internal("CURRENT_SCHEMA unavailable".into()))
 }
 
+/// Appended to errors after which the session's connection is closed.
+const SESSION_RESET_HINT: &str = " (the Oracle session was reset: it reconnects on the next \
+     action, and uncommitted changes in it were rolled back)";
+
 fn map_err(err: oracle_rs::Error) -> DbError {
+    let mut message = err.to_string();
+    if err.breaks_connection() {
+        message.push_str(SESSION_RESET_HINT);
+    }
     DbError::QueryFailed {
-        message: err.to_string(),
+        message,
         line: None,
         col: None,
         detail: None,
+    }
+}
+
+/// Like [`map_err`], but first marks `conn` closed when the error leaves its
+/// protocol stream out of step (unread packets of a cut-off response, a dropped
+/// socket), so the session reconnects instead of reading the wrong responses.
+fn conn_err(conn: &Connection) -> impl Fn(oracle_rs::Error) -> DbError + '_ {
+    move |err: oracle_rs::Error| {
+        if err.breaks_connection() {
+            conn.mark_closed();
+        }
+        map_err(err)
     }
 }
 
@@ -566,7 +604,7 @@ async fn fetch_rows(
     let first = conn
         .query_with_prefetch(sql, params, prefetch as u32)
         .await
-        .map_err(map_err)?;
+        .map_err(conn_err(conn))?;
     let columns = first.columns;
     let mut rows = first.rows;
     let mut server_more = first.has_more_rows;
@@ -583,7 +621,7 @@ async fn fetch_rows(
         let more = conn
             .fetch_more(cursor_id, &columns, want as u32)
             .await
-            .map_err(map_err)?;
+            .map_err(conn_err(conn))?;
         server_more = more.has_more_rows && !more.rows.is_empty();
         rows.extend(more.rows);
     }
@@ -635,10 +673,25 @@ impl OracleSession {
         }
     }
 
-    /// Reconnects once too many distinct cursors may be open server-side, but only
+    /// The session's connection, reconnected first when it was closed: by an
+    /// error that left its protocol stream out of step, or a dropped socket.
+    async fn live_conn(&self) -> DbResult<RwLockReadGuard<'_, Arc<Connection>>> {
+        {
+            let guard = self.conn.read().await;
+            if !guard.is_closed() {
+                return Ok(guard);
+            }
+        }
+        self.reconnect(true).await?;
+        Ok(self.conn.read().await)
+    }
+
+    /// Reconnects when the connection was closed (see [`Self::live_conn`]), or
+    /// once too many distinct cursors may be open server-side, but then only
     /// while no transaction is pending (a reconnect would discard it).
     async fn maybe_recycle(&self) -> DbResult<()> {
-        let setup = {
+        let broken = self.conn.read().await.is_closed();
+        if !broken {
             let t = self
                 .tx
                 .lock()
@@ -646,8 +699,20 @@ impl OracleSession {
             if t.pending || t.distinct_sql.len() < CURSOR_RECYCLE_THRESHOLD {
                 return Ok(());
             }
-            t.session_setup.clone()
-        };
+        }
+        self.reconnect(broken).await
+    }
+
+    /// Replaces the connection with a fresh one, replaying the user's
+    /// `ALTER SESSION` statements. `broken`: the current connection is closed
+    /// (its server session, and any uncommitted work, is gone with it).
+    async fn reconnect(&self, broken: bool) -> DbResult<()> {
+        let setup = self
+            .tx
+            .lock()
+            .map_err(|e| DbError::Internal(e.to_string()))?
+            .session_setup
+            .clone();
         let fresh = open_connection(&self.config).await?;
         for stmt in &setup {
             // Best effort: restore CURRENT_SCHEMA / NLS settings the user changed.
@@ -655,12 +720,22 @@ impl OracleSession {
         }
         let old = {
             let mut guard = self.conn.write().await;
+            if broken && !guard.is_closed() {
+                // A concurrent call already reconnected.
+                drop(guard);
+                let _ = fresh.close().await;
+                return Ok(());
+            }
             std::mem::replace(&mut *guard, Arc::new(fresh))
         };
         // Logging off frees every cursor the old session still held.
         let _ = old.close().await;
         if let Ok(mut t) = self.tx.lock() {
             t.distinct_sql.clear();
+            if broken {
+                t.pending = false;
+                t.pending_statements = 0;
+            }
         }
         Ok(())
     }
@@ -688,10 +763,11 @@ impl OracleSession {
     ) -> DbResult<DbValue> {
         if let Value::Lob(LobValue::Locator(loc)) = val {
             return if is_binary_lob(col) {
-                let bytes = conn.read_blob(loc).await.map_err(map_err)?;
+                let bytes = conn.read_blob(loc).await.map_err(conn_err(conn))?;
                 Ok(DbValue::bytes(&bytes))
             } else {
-                Ok(DbValue::Text(conn.read_clob(loc).await.map_err(map_err)?))
+                let text = conn.read_clob(loc).await.map_err(conn_err(conn))?;
+                Ok(DbValue::Text(text))
             };
         }
         Ok(match to_db_value(val, col) {
@@ -720,7 +796,7 @@ impl OracleSession {
         if text.is_empty() {
             return Ok(empty_query_result());
         }
-        let conn = self.conn.read().await;
+        let conn = self.live_conn().await?;
         self.note_sql(&text);
 
         let message = match kind {
@@ -749,20 +825,24 @@ impl OracleSession {
                     has_more: fetched.has_more,
                     message: None,
                     result_id: None,
+                    row_identity_mode: None,
+                    row_identity_columns: vec![],
+                    row_locators: None,
+                    metadata_warning: None,
                 });
             }
             StmtKind::Commit => {
-                conn.commit().await.map_err(map_err)?;
+                conn.commit().await.map_err(conn_err(&conn))?;
                 self.clear_pending();
                 "Commit complete".to_string()
             }
             StmtKind::Rollback => {
-                conn.rollback().await.map_err(map_err)?;
+                conn.rollback().await.map_err(conn_err(&conn))?;
                 self.clear_pending();
                 "Rollback complete".to_string()
             }
             _ => {
-                let res = conn.execute(&text, &[]).await.map_err(map_err)?;
+                let res = conn.execute(&text, &[]).await.map_err(conn_err(&conn))?;
                 let affected = res.rows_affected;
                 match kind {
                     StmtKind::Ddl => {
@@ -783,7 +863,7 @@ impl OracleSession {
                         }
                     }
                     _ if self.auto_commit => {
-                        conn.commit().await.map_err(map_err)?;
+                        conn.commit().await.map_err(conn_err(&conn))?;
                     }
                     _ => self.mark_pending(1),
                 }
@@ -813,6 +893,10 @@ impl OracleSession {
             has_more: false,
             message: Some(message),
             result_id: None,
+            row_identity_mode: None,
+            row_identity_columns: vec![],
+            row_locators: None,
+            metadata_warning: None,
         })
     }
 
@@ -842,6 +926,37 @@ impl OracleSession {
         Ok(out)
     }
 
+    /// A grid page with bind variables, or — if binding fails — the literal
+    /// form of the same query (anything but a cancellation is retried).
+    async fn bound_page_or_literal(
+        &self,
+        bound_sql: &str,
+        binds: &[DbValue],
+        literal_sql: &str,
+        cancel: &CancellationToken,
+        fetch_limit: u32,
+    ) -> DbResult<QueryResult> {
+        match self
+            .run_bound_page(bound_sql, binds, cancel, fetch_limit as usize)
+            .await
+        {
+            Ok(page) => Ok(page),
+            Err(DbError::Cancelled) => Err(DbError::Cancelled),
+            Err(_) => Ok(self
+                .execute_statement(
+                    literal_sql,
+                    cancel.clone(),
+                    FetchLimits {
+                        max_rows: Some(fetch_limit),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .pop()
+                .unwrap_or_else(empty_query_result)),
+        }
+    }
+
     /// Grid page with bind variables for OFFSET / FETCH and simple keyset values,
     /// so all pages of a table share one SQL text (soft parse, cached cursor) and
     /// paging no longer pushes the session towards the cursor-recycle reconnect.
@@ -864,7 +979,7 @@ impl OracleSession {
                 _ => Value::Null,
             })
             .collect();
-        let conn = self.conn.read().await;
+        let conn = self.live_conn().await?;
         self.note_sql(sql);
         let fetched = fetch_rows(&conn, sql, &params, Some(max_rows), Some(cancel)).await?;
         let rows = self
@@ -880,11 +995,15 @@ impl OracleSession {
             has_more: fetched.has_more,
             message: None,
             result_id: None,
+            row_identity_mode: None,
+            row_identity_columns: vec![],
+            row_locators: None,
+            metadata_warning: None,
         })
     }
 
     async fn bulk_columns(&self, owner: &str) -> DbResult<Vec<(String, String, CachedColumnMeta)>> {
-        let conn = self.conn.read().await;
+        let conn = self.live_conn().await?;
         let fetched = fetch_rows(
             &conn,
             "SELECT c.OWNER, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, \
@@ -934,14 +1053,14 @@ impl DbSession for OracleSession {
     }
 
     async fn ping(&self) -> DbResult<()> {
-        let conn = self.conn.read().await;
+        let conn = self.live_conn().await?;
         conn.ping()
             .await
             .map_err(|e| DbError::ConnectionFailed(e.to_string()))
     }
 
     async fn server_version(&self) -> DbResult<String> {
-        let conn = self.conn.read().await;
+        let conn = self.live_conn().await?;
         let info = conn.server_info().await;
         let label = if info.banner.trim().is_empty() {
             format!("Oracle {}", info.version)
@@ -964,21 +1083,35 @@ impl DbSession for OracleSession {
     }
 
     async fn list_schemas(&self, _database: Option<&str>) -> DbResult<Vec<SchemaInfo>> {
-        let conn = self.conn.read().await;
+        // `fetch_rows`, not one `query`: a single execute round-trip returns
+        // only its prefetch (100 rows), which cut longer schema lists off.
         // ORACLE_MAINTAINED (12c+) hides SYS, SYSTEM, XDB, … ; fall back on 11g.
-        let rows = match conn
-            .query(
+        let rows = {
+            let conn = self.live_conn().await?;
+            fetch_rows(
+                &conn,
                 "SELECT USERNAME FROM ALL_USERS WHERE ORACLE_MAINTAINED = 'N' ORDER BY USERNAME",
                 &[],
+                None,
+                None,
             )
             .await
-        {
-            Ok(res) => res.rows,
+        };
+        let rows = match rows {
+            Ok(fetched) => fetched.rows,
             Err(_) => {
-                conn.query("SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME", &[])
-                    .await
-                    .map_err(map_err)?
-                    .rows
+                // The failed query may have closed the connection (`live_conn`
+                // then reconnects).
+                let conn = self.live_conn().await?;
+                fetch_rows(
+                    &conn,
+                    "SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME",
+                    &[],
+                    None,
+                    None,
+                )
+                .await?
+                .rows
             }
         };
         let current = self.resolve_schema(None);
@@ -1001,7 +1134,7 @@ impl DbSession for OracleSession {
         schema: Option<&str>,
     ) -> DbResult<Vec<TableSummary>> {
         let owner = self.resolve_schema(schema);
-        let conn = self.conn.read().await;
+        let conn = self.live_conn().await?;
         let fetched = fetch_rows(
             &conn,
             "SELECT TABLE_NAME, 'T', NUM_ROWS FROM ALL_TABLES \
@@ -1037,7 +1170,7 @@ impl DbSession for OracleSession {
         table: &str,
     ) -> DbResult<TableStructure> {
         let owner = self.resolve_schema(schema);
-        let conn = self.conn.read().await;
+        let conn = self.live_conn().await?;
         // Own objects: USER_* views skip the privilege checks that make ALL_* slow
         // on large dictionaries. Constraints + indexes come in ONE round-trip.
         let own = owner == self.session_user;
@@ -1058,7 +1191,24 @@ impl DbSession for OracleSession {
         };
         let cols = fetch_rows(&conn, cols_sql, &cols_binds, None, None).await?;
         let keys = fetch_rows(&conn, keys_sql, &keys_binds, None, None).await?;
+        let object_types = fetch_rows(
+            &conn,
+            OBJECT_TYPE_SQL,
+            &[param(&owner), param(table)],
+            None,
+            None,
+        )
+        .await?;
         drop(conn);
+        let types: Vec<String> = object_types.rows.iter().map(|r| str_at(r, 0)).collect();
+        // Not found (e.g. reached through a synonym): read-only, never a table.
+        let kind = if types.iter().any(|t| t == "MATERIALIZED VIEW") {
+            TableKind::MaterializedView
+        } else if types.iter().any(|t| t == "TABLE") {
+            TableKind::Table
+        } else {
+            TableKind::View
+        };
         let (idx_rows, cons_rows): (Vec<Row>, Vec<Row>) =
             keys.rows.into_iter().partition(|r| str_at(r, 0) == "I");
 
@@ -1134,23 +1284,26 @@ impl DbSession for OracleSession {
         // Index rows: KIND, NAME, UNIQUENESS, COLUMN, INDEX_TYPE.
         for r in &idx_rows {
             let name = str_at(r, 1);
-            indexes
-                .entry(name.clone())
-                .or_insert_with(|| IndexDef {
-                    is_primary: pk.as_ref().and_then(|p| p.name.as_deref()) == Some(&name),
-                    is_unique: str_at(r, 2) == "UNIQUE",
-                    index_type: opt_str_at(r, 4),
-                    columns: vec![],
-                    name,
-                })
-                .columns
-                .push(str_at(r, 3));
+            let col = str_at(r, 3);
+            let entry = indexes.entry(name.clone()).or_insert_with(|| IndexDef {
+                is_primary: pk.as_ref().and_then(|p| p.name.as_deref()) == Some(&name),
+                is_unique: str_at(r, 2) == "UNIQUE",
+                // Function-based indexes key on hidden `SYS_NC…$` expressions.
+                is_partial: opt_str_at(r, 4).is_some_and(|t| t.starts_with("FUNCTION-BASED")),
+                index_type: opt_str_at(r, 4),
+                columns: vec![],
+                name,
+            });
+            if col.starts_with("SYS_NC") {
+                entry.is_partial = true;
+            }
+            entry.columns.push(col);
         }
 
         Ok(TableStructure {
             schema: Some(owner),
             name: table.to_string(),
-            kind: TableKind::Table,
+            kind,
             columns,
             primary_key: pk,
             foreign_keys: fks.into_values().collect(),
@@ -1158,6 +1311,8 @@ impl DbSession for OracleSession {
             unique_constraints: uniques.into_values().collect(),
             triggers: vec![],
             comment: None,
+            // Materialized views have a ROWID too, but stay read-only.
+            hidden_row_id: (kind == TableKind::Table).then_some(HiddenRowIdKind::OracleRowid),
         })
     }
 
@@ -1173,7 +1328,7 @@ impl DbSession for OracleSession {
         } else {
             "TABLE"
         };
-        let conn = self.conn.read().await;
+        let conn = self.live_conn().await?;
         let fetched = fetch_rows(
             &conn,
             "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM DUAL",
@@ -1228,35 +1383,51 @@ impl DbSession for OracleSession {
     /// Grid changesets / imports. In manual-commit mode the changes join the
     /// pending transaction (COMMIT / ROLLBACK from the UI); a failure rolls back
     /// only this batch, via a savepoint, keeping earlier pending work intact.
-    async fn execute_transaction(
+    async fn execute_checked_transaction(
         &self,
-        statements: &[String],
+        statements: &[CheckedStatement],
         cancel: CancellationToken,
     ) -> DbResult<u64> {
         if self.read_only {
             return Err(DbError::ReadOnly);
         }
         self.maybe_recycle().await?;
-        let conn = self.conn.read().await;
-        conn.savepoint("PLC_BATCH").await.map_err(map_err)?;
+        let conn = self.live_conn().await?;
+        let fail = conn_err(&conn);
+        // Rolling back to the savepoint keeps pending work of a manual-commit
+        // transaction intact when this batch fails (U2-03).
+        conn.savepoint("PLC_BATCH").await.map_err(&fail)?;
         let mut total = 0u64;
-        for stmt in statements {
+        for (idx, stmt) in statements.iter().enumerate() {
             if cancel.is_cancelled() {
                 let _ = conn.rollback_to_savepoint("PLC_BATCH").await;
                 return Err(DbError::Cancelled);
             }
-            let (text, _) = prepare_statement(stmt);
+            let (text, _) = prepare_statement(&stmt.sql);
             self.note_sql(&text);
             match conn.execute(&text, &[]).await {
-                Ok(res) => total += res.rows_affected,
+                Ok(res) => {
+                    let n = res.rows_affected;
+                    if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
+                        let _ = conn.rollback_to_savepoint("PLC_BATCH").await;
+                        return Err(DbError::affected_rows_mismatch(
+                            idx,
+                            stmt.row_key.clone(),
+                            expected,
+                            n,
+                            &stmt.sql,
+                        ));
+                    }
+                    total += n;
+                }
                 Err(err) => {
                     let _ = conn.rollback_to_savepoint("PLC_BATCH").await;
-                    return Err(map_err(err));
+                    return Err(fail(err));
                 }
             }
         }
         if self.auto_commit {
-            conn.commit().await.map_err(map_err)?;
+            conn.commit().await.map_err(&fail)?;
         } else {
             self.mark_pending(statements.len() as u32);
         }
@@ -1318,45 +1489,45 @@ impl DbSession for OracleSession {
             request.offset,
             request.keyset_cursor.as_ref(),
         );
-        let mut page = match self
-            .run_bound_page(&bound_sql, &binds, &cancel, fetch_limit as usize)
-            .await
-        {
-            Ok(page) => page,
-            Err(DbError::Cancelled) => return Err(DbError::Cancelled),
-            // Safety net: the literal form (previous behaviour) if binding fails.
-            Err(_) => {
-                let sql = build_select_page_sql_with_keyset(
-                    request.schema.as_deref(),
-                    &request.table,
-                    where_clause,
-                    &request.sorts,
-                    fetch_limit,
-                    request.offset,
-                    request.keyset_cursor.as_ref(),
-                    SqlDialect::Oracle,
-                );
-                self.execute_statement(
-                    &sql,
-                    cancel.clone(),
-                    FetchLimits {
-                        max_rows: Some(fetch_limit),
-                        ..Default::default()
-                    },
-                )
-                .await?
-                .pop()
-                .unwrap_or_else(empty_query_result)
-            }
-        };
-        trim_page_sentinel(&mut page, request.limit);
-
-        if let Ok(structure) = self
+        // Literal form: safety net if binding fails (previous behaviour).
+        let literal_sql = build_select_page_sql_with_keyset(
+            request.schema.as_deref(),
+            &request.table,
+            where_clause,
+            &request.sorts,
+            fetch_limit,
+            request.offset,
+            request.keyset_cursor.as_ref(),
+            SqlDialect::Oracle,
+        );
+        // The structure decides whether the page also reads `ROWIDTOCHAR(ROWID)`
+        // (U2-06); it is cached, so only a cache miss costs a round trip.
+        let structure = self
             .cached_table_structure(request.schema.as_deref(), &request.table)
-            .await
-        {
-            annotate_columns(&mut page.columns, &structure, true);
-        }
+            .await;
+        let rowid_pair = structure.as_ref().ok().and_then(|s| {
+            Some((
+                row_id_page_sql(&bound_sql, request, Some(s))?,
+                row_id_page_sql(&literal_sql, request, Some(s))?,
+            ))
+        });
+        let rowid_bound = rowid_pair.as_ref().map(|(bound, _)| bound.clone());
+        let (mut page, has_row_ids) =
+            fetch_page_with_row_ids(&bound_sql, rowid_bound, &request.table, |query| {
+                let literal = match &rowid_pair {
+                    Some((bound, literal)) if *bound == query => literal.clone(),
+                    _ => literal_sql.clone(),
+                };
+                let binds = &binds;
+                let cancel = &cancel;
+                async move {
+                    self.bound_page_or_literal(&query, binds, &literal, cancel, fetch_limit)
+                        .await
+                }
+            })
+            .await?;
+        trim_page_sentinel(&mut page, request.limit);
+        apply_page_structure(&mut page, &structure, true, has_row_ids, &request.table);
 
         let wants_count = match request.count_mode {
             CountMode::None => request.include_total_count,
@@ -1407,7 +1578,7 @@ impl DbSession for OracleSession {
             if let Some(est_sql) =
                 build_estimated_count_sql(Some(&owner), table, SqlDialect::Oracle)
             {
-                let conn = self.conn.read().await;
+                let conn = self.live_conn().await?;
                 if let Ok(res) = conn.query(&est_sql, &[]).await {
                     if let Some(n) = res.rows.first().and_then(|r| int_at(r, 0)) {
                         if n >= 0 {
@@ -1479,22 +1650,14 @@ impl DbSession for OracleSession {
         schema: Option<&str>,
         table: &str,
         column: &str,
-        primary_key: &BTreeMap<String, DbValue>,
+        locator: &RowLocator,
     ) -> DbResult<CellInspectorPayload> {
-        let dialect = SqlDialect::Oracle;
-        let where_parts: Vec<String> = primary_key
-            .iter()
-            .map(|(k, v)| format!("{} = {}", dialect.quote_ident(k), dialect.format_literal(v)))
-            .collect();
-        let sql = format!(
-            "SELECT {} FROM {} WHERE {} FETCH FIRST 1 ROWS ONLY",
-            dialect.quote_ident(column),
-            dialect.quote_table(schema, table),
-            where_parts.join(" AND ")
-        );
-        let conn = self.conn.read().await;
+        let sql = full_cell_sql(schema, table, column, locator, SqlDialect::Oracle)?;
+        let conn = self.live_conn().await?;
         self.note_sql(&sql);
-        let fetched = fetch_rows(&conn, &sql, &[], Some(1), None).await?;
+        let fetched = fetch_rows(&conn, &sql, &[], Some(2), None).await?;
+        // Exactly one row must match (same errors as the other engines).
+        take_single_cell(fetched.rows.iter().map(|_| Vec::new()).collect())?;
         let val = match (fetched.rows.first(), fetched.columns.first()) {
             (Some(row), Some(col)) => {
                 let raw = row.get(0).cloned().unwrap_or(Value::Null);
@@ -1509,13 +1672,13 @@ impl DbSession for OracleSession {
         let start = Instant::now();
         let (text, _) = prepare_statement(sql);
         let statement_id = format!("PLC{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        let conn = self.conn.read().await;
+        let conn = self.live_conn().await?;
         conn.execute(
             &format!("EXPLAIN PLAN SET STATEMENT_ID = '{statement_id}' FOR {text}"),
             &[],
         )
         .await
-        .map_err(map_err)?;
+        .map_err(conn_err(&conn))?;
         let fetched = fetch_rows(
             &conn,
             "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, :1, 'TYPICAL'))",
@@ -1552,8 +1715,10 @@ impl DbSession for OracleSession {
 
     async fn commit(&self) -> DbResult<()> {
         {
+            // Not `live_conn`: committing on a fresh session would report
+            // success for work that was lost with the closed one.
             let conn = self.conn.read().await;
-            conn.commit().await.map_err(map_err)?;
+            conn.commit().await.map_err(conn_err(&conn))?;
         }
         self.clear_pending();
         self.maybe_recycle().await
@@ -1561,8 +1726,10 @@ impl DbSession for OracleSession {
 
     async fn rollback(&self) -> DbResult<()> {
         {
-            let conn = self.conn.read().await;
-            conn.rollback().await.map_err(map_err)?;
+            // A closed session's work is already rolled back: `live_conn`
+            // reconnects (clearing the pending state) and this is a no-op.
+            let conn = self.live_conn().await?;
+            conn.rollback().await.map_err(conn_err(&conn))?;
         }
         self.clear_pending();
         self.maybe_recycle().await

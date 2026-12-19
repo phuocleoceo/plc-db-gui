@@ -1,6 +1,12 @@
 import { Check, Copy, Loader2, Save, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { api, type CellInspectorPayload, type DbValue } from "../../lib/bindings";
+import {
+  api,
+  type CellInspectorPayload,
+  type DbValue,
+  type RowLocator,
+} from "../../lib/bindings";
+import type { RowRef } from "../../stores/useChangesetStore";
 import { formatBytes, formatDbValue } from "../../lib/format";
 import { Badge, Button, Textarea } from "../ui/primitives";
 
@@ -8,7 +14,10 @@ export interface InspectedCellTarget {
   columnName: string;
   value: DbValue;
   rowIndex: number;
-  primaryKey?: Record<string, DbValue>;
+  /** Set when the row can be edited (changeset identity). */
+  rowRef?: RowRef;
+  /** Set when the full value of a truncated cell can be read for this row. */
+  locator?: RowLocator;
 }
 
 interface CellInspectorProps {
@@ -33,6 +42,7 @@ export function CellInspector({
   const [viewMode, setViewMode] = useState<"text" | "json" | "hex">("text");
   const [fullPayload, setFullPayload] = useState<CellInspectorPayload | null>(null);
   const [loadingFull, setLoadingFull] = useState(false);
+  const [fullError, setFullError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [copied, setCopied] = useState(false);
 
@@ -46,21 +56,30 @@ export function CellInspector({
     else if (target.value.type === "bytes") setViewMode("hex");
     else setViewMode("text");
 
+    setFullError(null);
     if (
       target.value.type === "truncated" &&
       sessionId &&
       table &&
-      target.primaryKey &&
-      Object.keys(target.primaryKey).length > 0
+      target.locator &&
+      (Object.keys(target.locator.matchValues).length > 0 || target.locator.rowLocator)
     ) {
       setLoadingFull(true);
       api
-        .fetchFullCell(sessionId, schema ?? null, table, target.columnName, target.primaryKey)
+        .fetchFullCell(sessionId, schema ?? null, table, target.columnName, target.locator)
         .then((payload) => {
           setFullPayload(payload);
           setDraft(payload.value.type === "null" ? "" : formatDbValue(payload.value));
         })
-        .catch(() => setFullPayload(null))
+        .catch((err: unknown) => {
+          setFullPayload(null);
+          // The backend refuses unless exactly one row matches: say why the preview stays.
+          setFullError(
+            typeof err === "object" && err && "message" in err
+              ? String((err as { message: unknown }).message)
+              : String(err),
+          );
+        })
         .finally(() => setLoadingFull(false));
     } else {
       setFullPayload(null);
@@ -158,6 +177,15 @@ export function CellInspector({
           )}
         </div>
       </div>
+
+      {fullError && activeValue.type === "truncated" && (
+        <div
+          role="alert"
+          className="border-b border-warning/40 bg-warning/10 px-2.5 py-1.5 text-[11px] text-foreground"
+        >
+          Showing a preview only: {fullError}
+        </div>
+      )}
 
       <div className="flex-1 overflow-auto p-2.5">
         {loadingFull ? (

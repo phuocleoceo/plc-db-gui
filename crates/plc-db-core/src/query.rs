@@ -1,3 +1,4 @@
+use crate::changeset::RowIdentityMode;
 use crate::value::DbValue;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -28,6 +29,20 @@ pub struct QueryResult {
     pub message: Option<String>,
     #[serde(default)]
     pub result_id: Option<String>,
+    /// How rows of a table page can be identified for inline edits (`None` for
+    /// ad-hoc query results).
+    #[serde(default)]
+    pub row_identity_mode: Option<RowIdentityMode>,
+    /// Key columns for `PrimaryKey` / `UniqueKey` (empty for the other modes).
+    #[serde(default)]
+    pub row_identity_columns: Vec<String>,
+    /// Physical row ids parallel to `rows` (`HiddenRowId` mode only). Kept out
+    /// of `columns` / `rows` so grid, copy, export and filters never see them.
+    #[serde(default)]
+    pub row_locators: Option<Vec<DbValue>>,
+    /// Set when the table structure could not be read (editing is then disabled).
+    #[serde(default)]
+    pub metadata_warning: Option<String>,
 }
 
 /// Strategy for row counting in `query_table_page` (U-07).

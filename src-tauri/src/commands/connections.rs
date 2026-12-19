@@ -193,6 +193,7 @@ pub async fn connect_session(
             line: None,
             col: None,
             detail: None,
+            affected_rows: None,
         })?;
 
     let mut resolved = state.hydrate_secrets(stored.clone());
@@ -206,6 +207,7 @@ pub async fn connect_session(
             line: None,
             col: None,
             detail: None,
+            affected_rows: None,
         });
     }
     let session_id = Uuid::new_v4().to_string();

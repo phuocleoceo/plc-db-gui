@@ -1,5 +1,13 @@
 import { ChevronDown, ChevronRight, Copy, Plus, Trash2 } from "lucide-react";
-import { createContext, memo, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  memo,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { cn } from "../../lib/cn";
 import {
   asExtJsonScalar,
@@ -77,11 +85,17 @@ export function JsonTreeView({
     [value, editable, onChange, defaultExpandDepth, edit],
   );
 
-  const isContainer = Array.isArray(value) || (isPlainObject(value) && !asExtJsonScalar(value));
+  const isContainer =
+    Array.isArray(value) || (isPlainObject(value) && !asExtJsonScalar(value));
 
   return (
     <Ctx.Provider value={ctx}>
-      <div className={cn("font-mono text-[12px] leading-[20px] text-foreground", className)}>
+      <div
+        className={cn(
+          "font-mono text-[11px] leading-4.5 text-foreground",
+          className,
+        )}
+      >
         {isContainer ? (
           <ContainerChildren value={value} path={[]} depth={0} />
         ) : (
@@ -93,7 +107,15 @@ export function JsonTreeView({
   );
 }
 
-function ContainerChildren({ value, path, depth }: { value: JsonValue; path: JsonPath; depth: number }) {
+function ContainerChildren({
+  value,
+  path,
+  depth,
+}: {
+  value: JsonValue;
+  path: JsonPath;
+  depth: number;
+}) {
   const [limit, setLimit] = useState(CHILD_PAGE);
   const entries: [string | number, JsonValue][] = Array.isArray(value)
     ? value.map((v, i) => [i, v])
@@ -104,7 +126,10 @@ function ContainerChildren({ value, path, depth }: { value: JsonValue; path: Jso
 
   if (entries.length === 0) {
     return (
-      <div className="text-muted italic" style={{ paddingLeft: indent(depth) + 18 }}>
+      <div
+        className="text-muted italic"
+        style={{ paddingLeft: indent(depth) + 18 }}
+      >
         {Array.isArray(value) ? "empty array" : "empty object"}
       </div>
     );
@@ -113,16 +138,23 @@ function ContainerChildren({ value, path, depth }: { value: JsonValue; path: Jso
   return (
     <>
       {shown.map(([k, v]) => (
-        <JsonNode key={String(k)} name={k} value={v} path={[...path, k]} depth={depth} />
+        <JsonNode
+          key={String(k)}
+          name={k}
+          value={v}
+          path={[...path, k]}
+          depth={depth}
+        />
       ))}
       {remaining > 0 && (
         <button
           type="button"
           onClick={() => setLimit((l) => l + CHILD_PAGE * 5)}
-          className="my-0.5 rounded px-1.5 text-[11px] text-primary hover:bg-surface-muted"
+          className="my-0.5 rounded px-1.5 text-[10px] text-primary hover:bg-surface-muted"
           style={{ marginLeft: indent(depth) + 18 }}
         >
-          Show {Math.min(remaining, CHILD_PAGE * 5)} more of {remaining} remaining…
+          Show {Math.min(remaining, CHILD_PAGE * 5)} more of {remaining}{" "}
+          remaining…
         </button>
       )}
     </>
@@ -151,8 +183,10 @@ const JsonNode = memo(function JsonNode({
 
   const pathKey = pathKeyOf(path);
   const editingKey = ctx.edit?.pathKey === pathKey && ctx.edit.part === "key";
-  const editingValue = ctx.edit?.pathKey === pathKey && ctx.edit.part === "value";
-  const canEditValue = ctx.editable && (!isContainer && (!ext || isEditableExtJson(value)));
+  const editingValue =
+    ctx.edit?.pathKey === pathKey && ctx.edit.part === "value";
+  const canEditValue =
+    ctx.editable && !isContainer && (!ext || isEditableExtJson(value));
   const canRenameKey = ctx.editable && typeof name === "string";
 
   const commitValue = (text: string) => {
@@ -213,40 +247,60 @@ const JsonNode = memo(function JsonNode({
               onClick={() => setOpen((o) => !o)}
               className="text-muted hover:text-foreground"
             >
-              {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+              {open ? (
+                <ChevronDown className="h-3 w-3" />
+              ) : (
+                <ChevronRight className="h-3 w-3" />
+              )}
             </button>
           )}
         </span>
 
         {name !== null &&
           (editingKey ? (
-            <InlineInput initial={String(name)} onCommit={commitKey} onCancel={() => ctx.setEdit(null)} />
+            <InlineInput
+              initial={String(name)}
+              onCommit={commitKey}
+              onCancel={() => ctx.setEdit(null)}
+            />
           ) : (
             <span
               className={cn(
                 "shrink-0",
-                typeof name === "number" ? "text-[var(--json-punct)]" : "text-[var(--json-key)]",
+                typeof name === "number"
+                  ? "text-(--json-punct)"
+                  : "text-(--json-key)",
                 canRenameKey && "cursor-text",
               )}
-              onDoubleClick={() => canRenameKey && ctx.setEdit({ pathKey, part: "key" })}
+              onDoubleClick={() =>
+                canRenameKey && ctx.setEdit({ pathKey, part: "key" })
+              }
               onClick={() => isContainer && setOpen((o) => !o)}
             >
               {name}
             </span>
           ))}
-        {name !== null && <span className="shrink-0 text-[var(--json-punct)]">:</span>}
+        {name !== null && (
+          <span className="shrink-0 text-(--json-punct)">:</span>
+        )}
 
         <span className="min-w-0 flex-1 truncate">
           {editingValue ? (
             <InlineInput
-              initial={ext ? ext.text : typeof value === "string" ? value : JSON.stringify(value)}
+              initial={
+                ext
+                  ? ext.text
+                  : typeof value === "string"
+                    ? value
+                    : JSON.stringify(value)
+              }
               onCommit={commitValue}
               onCancel={() => ctx.setEdit(null)}
             />
           ) : isContainer ? (
             <button
               type="button"
-              className="text-[11px] text-muted hover:text-foreground"
+              className="text-[10px] text-muted hover:text-foreground"
               onClick={() => setOpen((o) => !o)}
             >
               {isArray ? `Array (${count})` : `Object (${count})`}
@@ -254,7 +308,9 @@ const JsonNode = memo(function JsonNode({
           ) : (
             <span
               className={canEditValue ? "cursor-text" : undefined}
-              onDoubleClick={() => canEditValue && ctx.setEdit({ pathKey, part: "value" })}
+              onDoubleClick={() =>
+                canEditValue && ctx.setEdit({ pathKey, part: "value" })
+              }
             >
               <ScalarValue value={value} />
             </span>
@@ -271,7 +327,10 @@ const JsonNode = memo(function JsonNode({
             <Copy className="h-3 w-3" />
           </RowAction>
           {ctx.editable && isContainer && (
-            <RowAction title={isArray ? "Append item" : "Add field"} onClick={addChild}>
+            <RowAction
+              title={isArray ? "Append item" : "Add field"}
+              onClick={addChild}
+            >
               <Plus className="h-3 w-3" />
             </RowAction>
           )}
@@ -279,7 +338,9 @@ const JsonNode = memo(function JsonNode({
             <RowAction
               title="Delete"
               danger
-              onClick={() => ctx.onChange(updateAtPath(ctx.root, path, undefined))}
+              onClick={() =>
+                ctx.onChange(updateAtPath(ctx.root, path, undefined))
+              }
             >
               <Trash2 className="h-3 w-3" />
             </RowAction>
@@ -287,7 +348,9 @@ const JsonNode = memo(function JsonNode({
         </span>
       </div>
 
-      {isContainer && open && <ContainerChildren value={value} path={path} depth={depth + 1} />}
+      {isContainer && open && (
+        <ContainerChildren value={value} path={path} depth={depth + 1} />
+      )}
     </div>
   );
 });
@@ -297,33 +360,45 @@ function ScalarValue({ value }: { value: JsonValue }) {
   if (ext) {
     return (
       <span title={ext.text}>
-        <span className="text-[var(--json-ext)]">{ext.label}</span>
-        <span className="text-[var(--json-punct)]">(</span>
-        <span className={ext.quoted ? "text-[var(--json-string)]" : "text-[var(--json-number)]"}>
+        <span className="text-(--json-ext)">{ext.label}</span>
+        <span className="text-(--json-punct)">(</span>
+        <span
+          className={
+            ext.quoted ? "text-(--json-string)" : "text-(--json-number)"
+          }
+        >
           {ext.quoted ? `"${ext.text}"` : ext.text}
         </span>
-        <span className="text-[var(--json-punct)]">)</span>
+        <span className="text-(--json-punct)">)</span>
       </span>
     );
   }
-  if (value === null) return <span className="italic text-[var(--json-null)]">null</span>;
+  if (value === null)
+    return <span className="italic text-(--json-null)">null</span>;
   if (typeof value === "boolean")
-    return <span className="font-semibold text-[var(--json-bool)]">{String(value)}</span>;
-  if (typeof value === "number") return <span className="text-[var(--json-number)]">{value}</span>;
+    return (
+      <span className="font-semibold text-(--json-bool)">{String(value)}</span>
+    );
+  if (typeof value === "number")
+    return <span className="text-(--json-number)">{value}</span>;
   if (typeof value === "string") {
     const cut = value.length > STRING_PREVIEW;
     return (
       <span
-        className="text-[var(--json-string)]"
+        className="text-(--json-string)"
         title={value.length > 60 ? value.slice(0, 4000) : undefined}
       >
         "{cut ? `${value.slice(0, STRING_PREVIEW)}…` : value}"
-        {cut && <span className="ml-1 text-[10px] text-muted">({value.length} chars)</span>}
+        {cut && (
+          <span className="ml-1 text-[10px] text-muted">
+            ({value.length} chars)
+          </span>
+        )}
       </span>
     );
   }
   // Non-scalar Extended JSON wrapper we do not special-case: show compact JSON.
-  return <span className="text-[var(--json-ext)]">{JSON.stringify(value)}</span>;
+  return <span className="text-(--json-ext)">{JSON.stringify(value)}</span>;
 }
 
 function RowAction({
@@ -362,7 +437,10 @@ function AddRow({ path, depth }: { path: JsonPath; depth: number }) {
   const add = () => {
     if (Array.isArray(root)) {
       ctx.onChange(updateAtPath(root, [...path, root.length], ""));
-      ctx.setEdit({ pathKey: pathKeyOf([...path, root.length]), part: "value" });
+      ctx.setEdit({
+        pathKey: pathKeyOf([...path, root.length]),
+        part: "value",
+      });
     } else if (isPlainObject(root)) {
       const key = uniqueKey(root);
       ctx.onChange(updateAtPath(root, [...path, key], ""));
@@ -376,7 +454,8 @@ function AddRow({ path, depth }: { path: JsonPath; depth: number }) {
       className="mt-1 flex items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[11px] text-primary hover:bg-surface-muted"
       style={{ marginLeft: indent(depth) + 18 }}
     >
-      <Plus className="h-3 w-3" /> {Array.isArray(root) ? "Append item" : "Add field"}
+      <Plus className="h-3 w-3" />{" "}
+      {Array.isArray(root) ? "Append item" : "Add field"}
     </button>
   );
 }
@@ -421,7 +500,7 @@ function InlineInput({
         }
       }}
       onBlur={() => finish(true)}
-      className="h-[18px] min-w-[8rem] max-w-full rounded-sm border border-primary bg-input px-1 font-mono text-[12px] text-foreground outline-none"
+      className="h-4 min-w-32 max-w-full rounded-sm border border-primary bg-input px-1 font-mono text-[11px] text-foreground outline-none"
       style={{ width: `${Math.min(Math.max(text.length + 2, 10), 80)}ch` }}
     />
   );

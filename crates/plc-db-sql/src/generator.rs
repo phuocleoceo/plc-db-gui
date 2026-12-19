@@ -1,9 +1,10 @@
 use crate::dialect::SqlDialect;
 use plc_db_core::{
-    ChangesetPreview, ColumnDef, ColumnSort, CreateTableSpec, DbError, DbResult, DbValue,
-    KeysetCursor, SortDirection, TableAlterOp, TableAlterSpec, TableChangeSet,
+    ChangesetPlan, ChangesetPreview, CheckedStatement, ColumnDef, ColumnSort, CreateTableSpec,
+    DbError, DbResult, DbValue, HiddenRowIdKind, KeysetCursor, RowIdentityMode, RowLocator,
+    SortDirection, TableAlterOp, TableAlterSpec, TableChangeSet,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Builds a paginated `SELECT` query with optional `WHERE`, keyset cursor (U-11),
 /// and `ORDER BY` clauses.
@@ -180,6 +181,45 @@ pub fn build_oracle_select_page_sql_bound(
     (sql, binds)
 }
 
+/// Rewrites a grid page query built by [`build_select_page_sql_with_keyset`] or
+/// [`build_oracle_select_page_sql_bound`] so that it also returns the physical
+/// row id as its LAST column (U2-06). The driver pops that column into
+/// `QueryResult::row_locators`, so the user's columns are untouched.
+/// Returns `None` if the SQL does not have the expected `SELECT * FROM <table>` head.
+pub fn select_page_with_row_id(
+    page_sql: &str,
+    schema: Option<&str>,
+    table: &str,
+    kind: &HiddenRowIdKind,
+) -> Option<String> {
+    let dialect = match kind {
+        HiddenRowIdKind::SqliteRowid { .. } => SqlDialect::Sqlite,
+        HiddenRowIdKind::PgCtid => SqlDialect::Postgres,
+        HiddenRowIdKind::OracleRowid => SqlDialect::Oracle,
+        HiddenRowIdKind::DuckDbRowid => SqlDialect::DuckDb,
+    };
+    let target = dialect.quote_table(schema, table);
+    let rest = page_sql.strip_prefix(&format!("SELECT * FROM {target}"))?;
+    let head = match kind {
+        // Only the three documented aliases are ever emitted.
+        HiddenRowIdKind::SqliteRowid { alias } => {
+            let alias = ["_rowid_", "rowid", "oid"]
+                .into_iter()
+                .find(|a| alias.eq_ignore_ascii_case(a))?;
+            format!("SELECT *, {alias} FROM {target}")
+        }
+        HiddenRowIdKind::PgCtid => {
+            format!("SELECT *, tableoid::oid::text || ':' || ctid::text FROM {target}")
+        }
+        // Oracle requires a table alias when `.*` is combined with another column.
+        HiddenRowIdKind::OracleRowid => {
+            format!("SELECT t.*, ROWIDTOCHAR(t.ROWID) FROM {target} t")
+        }
+        HiddenRowIdKind::DuckDbRowid => format!("SELECT *, rowid FROM {target}"),
+    };
+    Some(format!("{head}{rest}"))
+}
+
 fn build_keyset_predicate(cursor: &KeysetCursor, dialect: SqlDialect) -> Option<String> {
     if cursor.columns.is_empty() || cursor.columns.len() != cursor.values.len() {
         return None;
@@ -353,36 +393,106 @@ pub fn build_insert_sql(
 }
 
 /// Generates dialect-accurate SQL statements (`INSERT`, `UPDATE`, `DELETE`)
-/// for a `TableChangeSet`, verifying primary key integrity before applying.
+/// for a `TableChangeSet` (string form of [`build_changeset_plan`]).
 pub fn build_changeset_preview(
     changeset: &TableChangeSet,
     dialect: SqlDialect,
 ) -> DbResult<ChangesetPreview> {
+    let plan = build_changeset_plan(changeset, dialect)?;
+    let statements: Vec<String> = plan.statements.into_iter().map(|s| s.sql).collect();
+    let full_script = statements
+        .iter()
+        .map(|s| format!("{s};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(ChangesetPreview {
+        statements,
+        full_script,
+        warnings: plan.warnings,
+    })
+}
+
+/// Number of `AllColumns` statements above which the preview warns that each
+/// statement scans the table.
+const FULL_SCAN_WARNING_STATEMENTS: usize = 50;
+
+/// Builds the checked statements of a changeset (U2-03 / U2-04): every `UPDATE` /
+/// `DELETE` carries `expected_rows` (default 1) so the driver rolls the whole
+/// batch back when a statement matches 0 or several rows. The `WHERE` clause
+/// follows the changeset's [`RowIdentityMode`].
+pub fn build_changeset_plan(
+    changeset: &TableChangeSet,
+    dialect: SqlDialect,
+) -> DbResult<ChangesetPlan> {
     if changeset.is_empty() {
-        return Ok(ChangesetPreview {
-            statements: vec![],
-            full_script: String::new(),
-            warnings: vec![],
-        });
+        return Ok(ChangesetPlan::default());
+    }
+
+    let mode = changeset.identity_mode;
+    let has_row_edits = !changeset.updates.is_empty() || !changeset.deletes.is_empty();
+    if has_row_edits {
+        match mode {
+            RowIdentityMode::ReadOnly => {
+                return Err(DbError::InvalidChangeset(
+                    "Views and read-only objects cannot be edited inline.".into(),
+                ));
+            }
+            RowIdentityMode::PrimaryKey
+            | RowIdentityMode::UniqueKey
+            | RowIdentityMode::VirtualKey
+                if changeset.primary_key_columns.is_empty() =>
+            {
+                return Err(DbError::InvalidChangeset(format!(
+                    "Table '{}' has no key columns; inline UPDATE/DELETE is blocked for safety.",
+                    changeset.table
+                )));
+            }
+            _ => {}
+        }
     }
 
     let mut warnings = Vec::new();
-    let mut statements = Vec::new();
+    let mut skipped_columns: BTreeSet<String> = BTreeSet::new();
+    let mut statements: Vec<CheckedStatement> = Vec::new();
+    // Rows whose statements are textually identical (exact duplicates edited the
+    // same way) become ONE statement expecting N rows: sql -> (index, count, explicit).
+    let mut merged: HashMap<String, (usize, u64, Option<u64>)> = HashMap::new();
     let target = dialect.quote_table(changeset.schema.as_deref(), &changeset.table);
+    let ctx = RowWhereContext {
+        mode,
+        column_types: &changeset.column_types,
+        dialect,
+    };
 
-    if changeset.primary_key_columns.is_empty()
-        && (!changeset.updates.is_empty() || !changeset.deletes.is_empty())
-    {
-        return Err(DbError::InvalidChangeset(format!(
-            "Table '{}' has no Primary Key; inline UPDATE/DELETE is blocked for safety.",
-            changeset.table
-        )));
-    }
+    let mut push_checked = |sql: String,
+                            row_key: &Option<String>,
+                            explicit: Option<u64>,
+                            statements: &mut Vec<CheckedStatement>| {
+        if let Some((idx, count, max_explicit)) = merged.get_mut(&sql) {
+            *count += 1;
+            *max_explicit = (*max_explicit).max(explicit);
+            let expected = (*count).max(max_explicit.unwrap_or(0));
+            statements[*idx].expected_rows = Some(expected);
+            return;
+        }
+        merged.insert(sql.clone(), (statements.len(), 1, explicit));
+        statements.push(CheckedStatement {
+            sql,
+            expected_rows: Some(explicit.unwrap_or(1).max(1)),
+            row_key: row_key.clone(),
+        });
+    };
 
     // 1. Deletes
     for del in &changeset.deletes {
-        let where_pk = build_pk_where(&del.primary_key, dialect)?;
-        statements.push(format!("DELETE FROM {target} WHERE {where_pk}"));
+        let row_where = build_row_where(&ctx, &del.primary_key, del.row_locator.as_ref())?;
+        skipped_columns.extend(row_where.skipped);
+        push_checked(
+            format!("DELETE FROM {target} WHERE {}", row_where.sql),
+            &del.row_key,
+            del.expected_rows,
+            &mut statements,
+        );
     }
 
     // 2. Updates
@@ -390,7 +500,8 @@ pub fn build_changeset_preview(
         if upd.changes.is_empty() {
             continue;
         }
-        let where_pk = build_pk_where(&upd.primary_key, dialect)?;
+        let row_where = build_row_where(&ctx, &upd.primary_key, upd.row_locator.as_ref())?;
+        skipped_columns.extend(row_where.skipped);
         let sets: Vec<String> = upd
             .changes
             .iter()
@@ -402,13 +513,21 @@ pub fn build_changeset_preview(
                 )
             })
             .collect();
-        statements.push(format!(
-            "UPDATE {target} SET {} WHERE {where_pk}",
-            sets.join(", ")
-        ));
+        push_checked(
+            format!(
+                "UPDATE {target} SET {} WHERE {}",
+                sets.join(", "),
+                row_where.sql
+            ),
+            &upd.row_key,
+            upd.expected_rows,
+            &mut statements,
+        );
     }
 
-    // 3. Inserts
+    let row_statements = statements.len();
+
+    // 3. Inserts (unchecked)
     for ins in &changeset.inserts {
         if ins.values.is_empty() {
             warnings.push(format!(
@@ -419,26 +538,483 @@ pub fn build_changeset_preview(
         }
         let cols: Vec<String> = ins.values.keys().cloned().collect();
         let vals: Vec<DbValue> = ins.values.values().cloned().collect();
-        statements.push(build_insert_sql(
+        statements.push(CheckedStatement::unchecked(build_insert_sql(
             changeset.schema.as_deref(),
             &changeset.table,
             &cols,
             &vals,
             dialect,
+        )));
+    }
+
+    if row_statements > 0 {
+        match mode {
+            RowIdentityMode::UniqueKey => warnings.push(format!(
+                "No Primary Key: rows are identified by the unique key ({}).",
+                changeset.primary_key_columns.join(", ")
+            )),
+            RowIdentityMode::VirtualKey => warnings.push(format!(
+                "Rows are identified by the virtual key ({}); each statement must match \
+                 exactly 1 row or the transaction is rolled back.",
+                changeset.primary_key_columns.join(", ")
+            )),
+            RowIdentityMode::HiddenRowId => warnings.push(
+                "No Primary Key: rows are identified by the system row ID plus their original \
+                 values."
+                    .into(),
+            ),
+            RowIdentityMode::AllColumns => {
+                warnings.push(
+                    "No Primary Key: each statement matches the row's original values and is \
+                     rolled back unless exactly the expected number of rows match."
+                        .into(),
+                );
+                if row_statements > FULL_SCAN_WARNING_STATEMENTS {
+                    warnings.push(format!(
+                        "{row_statements} statements identify rows by value; each may scan the \
+                         whole table."
+                    ));
+                }
+            }
+            RowIdentityMode::PrimaryKey | RowIdentityMode::ReadOnly => {}
+        }
+        for stmt in statements.iter().take(row_statements) {
+            if let Some(n) = stmt.expected_rows.filter(|n| *n > 1) {
+                warnings.push(format!(
+                    "One statement is expected to affect {n} identical rows: {}",
+                    truncate_for_warning(&stmt.sql)
+                ));
+            }
+        }
+    }
+    if !skipped_columns.is_empty() {
+        warnings.push(format!(
+            "Skipped {} non-comparable/truncated column(s) from WHERE: {}",
+            skipped_columns.len(),
+            skipped_columns.into_iter().collect::<Vec<_>>().join(", ")
         ));
     }
 
-    let full_script = statements
-        .iter()
-        .map(|s| format!("{s};"))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    Ok(ChangesetPreview {
+    Ok(ChangesetPlan {
         statements,
-        full_script,
         warnings,
     })
+}
+
+/// `WHERE` predicate (without the keyword) locating the one row a Cell
+/// Inspector read targets, following the same rules as changeset statements.
+pub fn build_row_locator_where(locator: &RowLocator, dialect: SqlDialect) -> DbResult<String> {
+    if locator.mode == RowIdentityMode::ReadOnly && locator.match_values.is_empty() {
+        return Err(DbError::InvalidChangeset(
+            "This row cannot be located: the object is read-only and has no key.".into(),
+        ));
+    }
+    // A read-only object may still be read by its values (it cannot be written).
+    let mode = match locator.mode {
+        RowIdentityMode::ReadOnly => RowIdentityMode::AllColumns,
+        other => other,
+    };
+    let ctx = RowWhereContext {
+        mode,
+        column_types: &locator.column_types,
+        dialect,
+    };
+    build_row_where(&ctx, &locator.match_values, locator.row_locator.as_ref()).map(|w| w.sql)
+}
+
+fn truncate_for_warning(sql: &str) -> String {
+    const MAX: usize = 160;
+    if sql.chars().count() <= MAX {
+        sql.to_string()
+    } else {
+        let mut s: String = sql.chars().take(MAX).collect();
+        s.push('…');
+        s
+    }
+}
+
+struct RowWhereContext<'a> {
+    mode: RowIdentityMode,
+    column_types: &'a BTreeMap<String, String>,
+    dialect: SqlDialect,
+}
+
+struct RowWhere {
+    sql: String,
+    /// Columns left out of the predicate because they cannot be compared safely.
+    skipped: Vec<String>,
+}
+
+fn build_row_where(
+    ctx: &RowWhereContext<'_>,
+    match_values: &BTreeMap<String, DbValue>,
+    row_locator: Option<&DbValue>,
+) -> DbResult<RowWhere> {
+    match ctx.mode {
+        RowIdentityMode::ReadOnly => Err(DbError::InvalidChangeset(
+            "Views and read-only objects cannot be edited inline.".into(),
+        )),
+        RowIdentityMode::PrimaryKey | RowIdentityMode::UniqueKey | RowIdentityMode::VirtualKey => {
+            if let Some((col, _)) = match_values
+                .iter()
+                .find(|(_, v)| matches!(v, DbValue::Truncated { .. }))
+            {
+                return Err(DbError::InvalidChangeset(format!(
+                    "Key column '{col}' holds a truncated value and cannot identify the row."
+                )));
+            }
+            Ok(RowWhere {
+                sql: build_pk_where(match_values, ctx.dialect)?,
+                skipped: vec![],
+            })
+        }
+        RowIdentityMode::HiddenRowId => {
+            let locator = row_locator.ok_or_else(|| {
+                DbError::InvalidChangeset("Missing system row ID for row identification".into())
+            })?;
+            let rowid_pred = hidden_rowid_predicate(locator, ctx.column_types, ctx.dialect)?;
+            let (preds, skipped) = comparable_predicates(match_values, ctx);
+            // Row ids are reused (SQLite hands out max+1 again, Postgres reuses
+            // ctid slots after pruning): the original values are what turns a
+            // reused id into "0 rows" instead of a hit on another row.
+            if preds.is_empty() {
+                return Err(DbError::InvalidChangeset(
+                    "No comparable columns available to safely identify this row \
+                     (the system row ID alone is not enough); pick a Virtual Key."
+                        .into(),
+                ));
+            }
+            let mut parts = Vec::with_capacity(preds.len() + 1);
+            parts.push(rowid_pred);
+            parts.extend(preds);
+            Ok(RowWhere {
+                sql: parts.join(" AND "),
+                skipped,
+            })
+        }
+        RowIdentityMode::AllColumns => {
+            let (preds, skipped) = comparable_predicates(match_values, ctx);
+            if preds.is_empty() {
+                return Err(DbError::InvalidChangeset(
+                    "No comparable columns available to safely identify this row".into(),
+                ));
+            }
+            Ok(RowWhere {
+                sql: preds.join(" AND "),
+                skipped,
+            })
+        }
+    }
+}
+
+/// Predicates `"col" = <original value>` / `"col" IS NULL` for every column whose
+/// type and value round-trip safely through a SQL literal (allowlist).
+fn comparable_predicates(
+    match_values: &BTreeMap<String, DbValue>,
+    ctx: &RowWhereContext<'_>,
+) -> (Vec<String>, Vec<String>) {
+    let mut preds = Vec::with_capacity(match_values.len());
+    let mut skipped = Vec::new();
+    for (col, val) in match_values {
+        let col_type = ctx.column_types.get(col).map(String::as_str);
+        if !is_comparable_for_where(col_type, val, ctx.dialect) {
+            skipped.push(col.clone());
+            continue;
+        }
+        let quoted = ctx.dialect.quote_ident(col);
+        if val.is_null() {
+            preds.push(format!("{quoted} IS NULL"));
+        } else {
+            preds.push(format!("{quoted} = {}", ctx.dialect.format_literal(val)));
+        }
+    }
+    (preds, skipped)
+}
+
+/// Largest binary value still used in a value-based `WHERE`.
+const MAX_COMPARABLE_BYTES: u64 = 1024;
+
+/// Whether a column may appear in a `WHERE` built from its original value:
+/// the declared type must be on the dialect's allowlist AND the value must be
+/// complete and exactly representable as a literal. Unknown types are excluded.
+/// `NULL` only needs a known column (`IS NULL` works for every type).
+pub fn is_comparable_for_where(
+    col_type: Option<&str>,
+    value: &DbValue,
+    dialect: SqlDialect,
+) -> bool {
+    let Some(col_type) = col_type else {
+        return false;
+    };
+    match value {
+        DbValue::Null => return true,
+        DbValue::Truncated { .. } | DbValue::Float64(_) | DbValue::Array(_) => return false,
+        DbValue::Bytes { byte_len, .. } if *byte_len > MAX_COMPARABLE_BYTES => return false,
+        _ => {}
+    }
+    type_is_comparable(col_type, dialect)
+}
+
+/// Lower-cased type name without `(…)` arguments and MySQL sign modifiers:
+/// `"VARCHAR(255)"` -> `"varchar"`, `"int(11) unsigned"` -> `"int"`,
+/// `"timestamp(3) without time zone"` -> `"timestamp without time zone"`.
+fn base_type_name(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let mut stripped = String::with_capacity(lower.len());
+    let mut depth = 0u32;
+    for c in lower.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => stripped.push(c),
+            _ => {}
+        }
+    }
+    stripped
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "unsigned" | "signed" | "zerofill"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Allowlist of declared types whose values round-trip exactly through
+/// `format_literal` and compare with `=` (UPGRADE-2 U2-04). Temporal types
+/// (except `date`), floating point, LOB, JSON (except Postgres `jsonb`), XML,
+/// spatial and array types are deliberately left out.
+fn type_is_comparable(raw_type: &str, dialect: SqlDialect) -> bool {
+    let base = base_type_name(raw_type);
+    let base = base.as_str();
+    match dialect {
+        SqlDialect::Postgres => matches!(
+            base,
+            "smallint"
+                | "integer"
+                | "int"
+                | "bigint"
+                | "int2"
+                | "int4"
+                | "int8"
+                | "smallserial"
+                | "serial"
+                | "bigserial"
+                | "numeric"
+                | "decimal"
+                | "boolean"
+                | "bool"
+                | "character varying"
+                | "varchar"
+                | "character"
+                | "char"
+                | "bpchar"
+                | "text"
+                | "citext"
+                | "name"
+                | "uuid"
+                | "date"
+                | "jsonb"
+                | "bytea"
+        ),
+        SqlDialect::MySql => matches!(
+            base,
+            "tinyint"
+                | "smallint"
+                | "mediumint"
+                | "int"
+                | "integer"
+                | "bigint"
+                | "decimal"
+                | "numeric"
+                | "bool"
+                | "boolean"
+                | "char"
+                | "varchar"
+                | "enum"
+                | "date"
+                | "year"
+                | "binary"
+                | "varbinary"
+        ),
+        SqlDialect::Mssql => matches!(
+            base,
+            "tinyint"
+                | "smallint"
+                | "int"
+                | "bigint"
+                | "decimal"
+                | "numeric"
+                | "bit"
+                | "char"
+                | "varchar"
+                | "nchar"
+                | "nvarchar"
+                | "uniqueidentifier"
+                | "date"
+                | "binary"
+                | "varbinary"
+        ),
+        SqlDialect::Oracle => matches!(
+            base,
+            "number"
+                | "integer"
+                | "int"
+                | "smallint"
+                | "decimal"
+                | "numeric"
+                | "char"
+                | "nchar"
+                | "varchar"
+                | "varchar2"
+                | "nvarchar2"
+                | "raw"
+        ),
+        SqlDialect::DuckDb => matches!(
+            base,
+            "tinyint"
+                | "smallint"
+                | "integer"
+                | "int"
+                | "bigint"
+                | "hugeint"
+                | "utinyint"
+                | "usmallint"
+                | "uinteger"
+                | "ubigint"
+                | "uhugeint"
+                | "int1"
+                | "int2"
+                | "int4"
+                | "int8"
+                | "long"
+                | "short"
+                | "decimal"
+                | "numeric"
+                | "boolean"
+                | "bool"
+                | "varchar"
+                | "char"
+                | "bpchar"
+                | "text"
+                | "string"
+                | "uuid"
+                | "date"
+        ),
+        SqlDialect::Sqlite => sqlite_type_is_comparable(base),
+        SqlDialect::ClickHouse => false,
+    }
+}
+
+/// SQLite declared types are free-form: use the column affinity rules
+/// (<https://www.sqlite.org/datatype3.html#determination_of_column_affinity>).
+/// INTEGER, TEXT, NUMERIC affinity and columns without a declared type (no
+/// conversion at all) compare exactly — floating values are already excluded
+/// per value; REAL and declared BLOB columns do not.
+fn sqlite_type_is_comparable(base: &str) -> bool {
+    if base.is_empty() {
+        return true;
+    }
+    if base.contains("int") {
+        return true;
+    }
+    if base.contains("char") || base.contains("clob") || base.contains("text") {
+        return true;
+    }
+    if base.contains("blob") {
+        return false;
+    }
+    if base.contains("real") || base.contains("floa") || base.contains("doub") {
+        return false;
+    }
+    true
+}
+
+/// First SQLite rowid alias not shadowed by a real column (case-insensitive),
+/// or `None` if `_rowid_`, `rowid` and `oid` are all real column names.
+pub fn sqlite_rowid_alias<'a, I>(column_names: I) -> Option<&'static str>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let names: Vec<String> = column_names
+        .into_iter()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    ["_rowid_", "rowid", "oid"]
+        .into_iter()
+        .find(|alias| !names.iter().any(|n| n == alias))
+}
+
+/// Predicate locating a row by its physical id. The expression is derived from
+/// the dialect (never taken from the client) and the locator value is validated
+/// before it becomes a literal.
+fn hidden_rowid_predicate(
+    locator: &DbValue,
+    column_types: &BTreeMap<String, String>,
+    dialect: SqlDialect,
+) -> DbResult<String> {
+    let invalid = || DbError::InvalidChangeset("Invalid system row ID for this table".into());
+    match dialect {
+        SqlDialect::Sqlite | SqlDialect::DuckDb => {
+            let DbValue::Int64(raw) = locator else {
+                return Err(invalid());
+            };
+            let id: i64 = raw.parse().map_err(|_| invalid())?;
+            let alias = if dialect == SqlDialect::Sqlite {
+                sqlite_rowid_alias(column_types.keys().map(String::as_str)).ok_or_else(|| {
+                    DbError::InvalidChangeset(
+                        "Every SQLite rowid alias is shadowed by a real column".into(),
+                    )
+                })?
+            } else {
+                if column_types.keys().any(|c| c.eq_ignore_ascii_case("rowid")) {
+                    return Err(DbError::InvalidChangeset(
+                        "DuckDB rowid is shadowed by a real column".into(),
+                    ));
+                }
+                "rowid"
+            };
+            Ok(format!("{alias} = {id}"))
+        }
+        SqlDialect::Postgres => {
+            let DbValue::Text(raw) = locator else {
+                return Err(invalid());
+            };
+            let (oid, block, offset) = parse_pg_row_locator(raw).ok_or_else(invalid)?;
+            Ok(format!("tableoid = {oid} AND ctid = '({block},{offset})'::tid"))
+        }
+        SqlDialect::Oracle => {
+            let DbValue::Text(raw) = locator else {
+                return Err(invalid());
+            };
+            if !is_valid_oracle_rowid(raw) {
+                return Err(invalid());
+            }
+            Ok(format!("ROWID = CHARTOROWID('{raw}')"))
+        }
+        SqlDialect::MySql | SqlDialect::Mssql | SqlDialect::ClickHouse => {
+            Err(DbError::InvalidChangeset(
+                "This engine has no system row ID; rows are identified by their values.".into(),
+            ))
+        }
+    }
+}
+
+/// Parses the Postgres grid locator `"<tableoid>:(<block>,<offset>)"`.
+fn parse_pg_row_locator(raw: &str) -> Option<(u32, u32, u16)> {
+    let (oid, tid) = raw.split_once(':')?;
+    let inner = tid.strip_prefix('(')?.strip_suffix(')')?;
+    let (block, offset) = inner.split_once(',')?;
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !all_digits(oid) || !all_digits(block) || !all_digits(offset) {
+        return None;
+    }
+    Some((oid.parse().ok()?, block.parse().ok()?, offset.parse().ok()?))
+}
+
+/// Oracle extended ROWID: 18 base-64 characters (`[A-Za-z0-9+/]`).
+fn is_valid_oracle_rowid(raw: &str) -> bool {
+    raw.len() == 18
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
 fn build_pk_where(pk: &BTreeMap<String, DbValue>, dialect: SqlDialect) -> DbResult<String> {
@@ -864,5 +1440,406 @@ mod oracle_tests {
             build_alter_table_sql(&spec, SqlDialect::Oracle),
             vec!["ALTER TABLE \"T\" ADD \"QTY\" NUMBER(10) DEFAULT 0 NOT NULL"]
         );
+    }
+}
+
+#[cfg(test)]
+mod changeset_tests {
+    use super::*;
+    use plc_db_core::{RowDelete, RowInsert, RowUpdate, TruncatedKind};
+
+    fn values(pairs: &[(&str, DbValue)]) -> BTreeMap<String, DbValue> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
+    }
+
+    fn types(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    fn update(match_values: BTreeMap<String, DbValue>, col: &str, new: DbValue) -> RowUpdate {
+        RowUpdate {
+            primary_key: match_values,
+            changes: values(&[(col, new)]),
+            row_key: Some("row:0".into()),
+            row_locator: None,
+            expected_rows: None,
+        }
+    }
+
+    fn delete(match_values: BTreeMap<String, DbValue>) -> RowDelete {
+        RowDelete {
+            primary_key: match_values,
+            row_key: None,
+            row_locator: None,
+            expected_rows: None,
+        }
+    }
+
+    fn changeset(mode: RowIdentityMode, key_cols: &[&str]) -> TableChangeSet {
+        TableChangeSet {
+            schema: None,
+            table: "t".into(),
+            primary_key_columns: key_cols.iter().map(|c| (*c).to_string()).collect(),
+            identity_mode: mode,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn old_payload_without_new_fields_still_deserializes() {
+        let json = r#"{"schema":null,"table":"t","primaryKeyColumns":["id"],
+            "updates":[{"primaryKey":{"id":{"type":"int64","value":"1"}},
+                        "changes":{"name":{"type":"text","value":"x"}}}]}"#;
+        let cs: TableChangeSet = serde_json::from_str(json).unwrap();
+        assert_eq!(cs.identity_mode, RowIdentityMode::PrimaryKey);
+        assert!(cs.column_types.is_empty());
+        assert_eq!(cs.updates[0].expected_rows, None);
+    }
+
+    #[test]
+    fn primary_key_update_and_delete_expect_one_row() {
+        let mut cs = changeset(RowIdentityMode::PrimaryKey, &["id"]);
+        cs.updates
+            .push(update(values(&[("id", DbValue::int64(1))]), "name", DbValue::Text("a".into())));
+        cs.deletes.push(delete(values(&[("id", DbValue::int64(2))])));
+        cs.inserts.push(RowInsert {
+            client_row_id: "n1".into(),
+            values: values(&[("id", DbValue::int64(3))]),
+        });
+        let plan = build_changeset_plan(&cs, SqlDialect::Postgres).unwrap();
+        assert_eq!(plan.statements.len(), 3);
+        assert_eq!(plan.statements[0].sql, "DELETE FROM \"t\" WHERE \"id\" = 2");
+        assert_eq!(plan.statements[0].expected_rows, Some(1));
+        assert_eq!(
+            plan.statements[1].sql,
+            "UPDATE \"t\" SET \"name\" = 'a' WHERE \"id\" = 1"
+        );
+        assert_eq!(plan.statements[1].expected_rows, Some(1));
+        assert_eq!(plan.statements[1].row_key.as_deref(), Some("row:0"));
+        assert_eq!(plan.statements[2].expected_rows, None);
+    }
+
+    #[test]
+    fn key_modes_without_key_columns_are_blocked() {
+        let mut cs = changeset(RowIdentityMode::PrimaryKey, &[]);
+        cs.deletes.push(delete(values(&[("a", DbValue::int64(1))])));
+        assert!(build_changeset_plan(&cs, SqlDialect::Sqlite).is_err());
+    }
+
+    #[test]
+    fn unique_key_mode_uses_key_columns_and_warns() {
+        let mut cs = changeset(RowIdentityMode::UniqueKey, &["email"]);
+        cs.deletes
+            .push(delete(values(&[("email", DbValue::Text("a@b.c".into()))])));
+        let plan = build_changeset_plan(&cs, SqlDialect::MySql).unwrap();
+        assert_eq!(
+            plan.statements[0].sql,
+            "DELETE FROM `t` WHERE `email` = 'a@b.c'"
+        );
+        assert!(plan.warnings.iter().any(|w| w.contains("unique key (email)")));
+    }
+
+    #[test]
+    fn read_only_mode_blocks_row_edits_but_not_inserts() {
+        let mut cs = changeset(RowIdentityMode::ReadOnly, &[]);
+        cs.inserts.push(RowInsert {
+            client_row_id: "n1".into(),
+            values: values(&[("a", DbValue::int64(1))]),
+        });
+        assert!(build_changeset_plan(&cs, SqlDialect::Postgres).is_ok());
+        cs.deletes.push(delete(values(&[("a", DbValue::int64(1))])));
+        let err = build_changeset_plan(&cs, SqlDialect::Postgres).unwrap_err();
+        assert!(err.to_string().contains("read-only"));
+    }
+
+    #[test]
+    fn all_columns_filters_non_comparable_values() {
+        let mut cs = changeset(RowIdentityMode::AllColumns, &[]);
+        cs.column_types = types(&[
+            ("id", "integer"),
+            ("name", "character varying(50)"),
+            ("note", "text"),
+            ("doc", "json"),
+            ("docb", "jsonb"),
+            ("score", "real"),
+            ("big", "text"),
+            ("born", "date"),
+        ]);
+        cs.updates.push(update(
+            values(&[
+                ("id", DbValue::int64(-5)),
+                ("name", DbValue::Text("O'Brien".into())),
+                ("note", DbValue::Null),
+                ("doc", DbValue::Json("{}".into())),
+                ("docb", DbValue::Json("{\"a\":1}".into())),
+                ("score", DbValue::Float64(1.5)),
+                (
+                    "big",
+                    DbValue::Truncated {
+                        kind: TruncatedKind::Text,
+                        preview: "abc".into(),
+                        total_bytes: 100_000,
+                    },
+                ),
+                ("born", DbValue::Date("2024-01-02".into())),
+                ("unknown", DbValue::int64(1)),
+            ]),
+            "name",
+            DbValue::Text("x".into()),
+        ));
+        let plan = build_changeset_plan(&cs, SqlDialect::Postgres).unwrap();
+        assert_eq!(
+            plan.statements[0].sql,
+            "UPDATE \"t\" SET \"name\" = 'x' WHERE \"born\" = '2024-01-02' AND \
+             \"docb\" = '{\"a\":1}'::jsonb AND \"id\" = -5 AND \"name\" = 'O''Brien' AND \
+             \"note\" IS NULL"
+        );
+        assert_eq!(plan.statements[0].expected_rows, Some(1));
+        let skipped =
+            "Skipped 4 non-comparable/truncated column(s) from WHERE: big, doc, score, unknown";
+        assert!(plan.warnings.iter().any(|w| w == skipped));
+    }
+
+    #[test]
+    fn all_columns_without_comparable_column_is_blocked() {
+        let mut cs = changeset(RowIdentityMode::AllColumns, &[]);
+        cs.column_types = types(&[("payload", "BLOB")]);
+        cs.deletes.push(delete(values(&[(
+            "payload",
+            DbValue::bytes(&[1, 2, 3]),
+        )])));
+        let err = build_changeset_plan(&cs, SqlDialect::Sqlite).unwrap_err();
+        assert!(err.to_string().contains("No comparable columns"));
+    }
+
+    #[test]
+    fn identical_deletes_merge_into_one_statement_expecting_n_rows() {
+        let mut cs = changeset(RowIdentityMode::AllColumns, &[]);
+        cs.column_types = types(&[("a", "INTEGER"), ("b", "TEXT")]);
+        let row = values(&[("a", DbValue::int64(1)), ("b", DbValue::Text("A".into()))]);
+        cs.deletes.push(delete(row.clone()));
+        cs.deletes.push(delete(row));
+        let plan = build_changeset_plan(&cs, SqlDialect::Sqlite).unwrap();
+        assert_eq!(plan.statements.len(), 1);
+        assert_eq!(
+            plan.statements[0].sql,
+            "DELETE FROM \"t\" WHERE \"a\" = 1 AND \"b\" = 'A'"
+        );
+        assert_eq!(plan.statements[0].expected_rows, Some(2));
+    }
+
+    #[test]
+    fn explicit_expected_rows_is_kept() {
+        let mut cs = changeset(RowIdentityMode::AllColumns, &[]);
+        cs.column_types = types(&[("a", "INTEGER")]);
+        let mut del = delete(values(&[("a", DbValue::int64(1))]));
+        del.expected_rows = Some(3);
+        cs.deletes.push(del);
+        let plan = build_changeset_plan(&cs, SqlDialect::Sqlite).unwrap();
+        assert_eq!(plan.statements[0].expected_rows, Some(3));
+    }
+
+    #[test]
+    fn hidden_row_id_per_dialect_adds_original_values() {
+        let cases = [
+            (
+                SqlDialect::Sqlite,
+                DbValue::int64(7),
+                "DELETE FROM \"t\" WHERE _rowid_ = 7 AND \"a\" = 1",
+            ),
+            (
+                SqlDialect::DuckDb,
+                DbValue::int64(7),
+                "DELETE FROM \"t\" WHERE rowid = 7 AND \"a\" = 1",
+            ),
+            (
+                SqlDialect::Postgres,
+                DbValue::Text("16384:(0,12)".into()),
+                "DELETE FROM \"t\" WHERE tableoid = 16384 AND ctid = '(0,12)'::tid AND \"a\" = 1",
+            ),
+            (
+                SqlDialect::Oracle,
+                DbValue::Text("AAAR3sAAEAAAACXAAA".into()),
+                "DELETE FROM \"t\" WHERE ROWID = CHARTOROWID('AAAR3sAAEAAAACXAAA') AND \"a\" = 1",
+            ),
+        ];
+        for (dialect, locator, expected) in cases {
+            let mut cs = changeset(RowIdentityMode::HiddenRowId, &[]);
+            cs.column_types = types(&[("a", "INTEGER")]);
+            let mut del = delete(values(&[("a", DbValue::int64(1))]));
+            del.row_locator = Some(locator);
+            cs.deletes.push(del);
+            let plan = build_changeset_plan(&cs, dialect).unwrap();
+            assert_eq!(plan.statements[0].sql, expected, "{dialect:?}");
+            assert_eq!(plan.statements[0].expected_rows, Some(1));
+        }
+    }
+
+    #[test]
+    fn sqlite_rowid_alias_skips_shadowed_names() {
+        assert_eq!(sqlite_rowid_alias(["a", "b"]), Some("_rowid_"));
+        assert_eq!(sqlite_rowid_alias(["_ROWID_", "b"]), Some("rowid"));
+        assert_eq!(sqlite_rowid_alias(["_rowid_", "RowId"]), Some("oid"));
+        assert_eq!(sqlite_rowid_alias(["_rowid_", "rowid", "oid"]), None);
+    }
+
+    #[test]
+    fn malformed_row_locators_are_rejected() {
+        let bad = [
+            (SqlDialect::Sqlite, DbValue::Text("1 OR 1=1".into())),
+            (SqlDialect::Sqlite, DbValue::Int64("1 OR 1=1".into())),
+            (SqlDialect::Postgres, DbValue::Text("1:(0,1)' OR '1'='1".into())),
+            (SqlDialect::Postgres, DbValue::Text("(0,1)".into())),
+            (SqlDialect::Postgres, DbValue::int64(1)),
+            (SqlDialect::Oracle, DbValue::Text("AAAR3s') OR ('1'='1".into())),
+            (SqlDialect::Oracle, DbValue::Text("AAAR3sAAEAAAACX".into())),
+            (SqlDialect::MySql, DbValue::int64(1)),
+        ];
+        for (dialect, locator) in bad {
+            let mut cs = changeset(RowIdentityMode::HiddenRowId, &[]);
+            cs.column_types = types(&[("a", "INTEGER")]);
+            let mut del = delete(values(&[("a", DbValue::int64(1))]));
+            del.row_locator = Some(locator.clone());
+            cs.deletes.push(del);
+            assert!(
+                build_changeset_plan(&cs, dialect).is_err(),
+                "{dialect:?} accepted {locator:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_row_id_alone_is_never_enough() {
+        // Row ids are reused (SQLite max+1, Postgres ctid slots): without at least
+        // one original value the statement could hit another row.
+        let mut cs = changeset(RowIdentityMode::HiddenRowId, &[]);
+        cs.column_types = types(&[("score", "double precision")]);
+        let mut del = delete(values(&[("score", DbValue::Float64(1.5))]));
+        del.row_locator = Some(DbValue::Text("16384:(0,1)".into()));
+        cs.deletes.push(del);
+        let err = build_changeset_plan(&cs, SqlDialect::Postgres).unwrap_err();
+        assert!(err.to_string().contains("No comparable columns"));
+    }
+
+    #[test]
+    fn mssql_text_literals_are_unicode() {
+        let mut cs = changeset(RowIdentityMode::AllColumns, &[]);
+        cs.column_types = types(&[("name", "nvarchar")]);
+        cs.updates.push(update(
+            values(&[("name", DbValue::Text("Nguyễn".into()))]),
+            "name",
+            DbValue::Text("Trần".into()),
+        ));
+        let plan = build_changeset_plan(&cs, SqlDialect::Mssql).unwrap();
+        assert_eq!(
+            plan.statements[0].sql,
+            "UPDATE [t] SET [name] = N'Trần' WHERE [name] = N'Nguyễn'"
+        );
+    }
+
+    #[test]
+    fn hidden_row_id_without_locator_is_rejected() {
+        let mut cs = changeset(RowIdentityMode::HiddenRowId, &[]);
+        cs.column_types = types(&[("a", "INTEGER")]);
+        cs.deletes.push(delete(values(&[("a", DbValue::int64(1))])));
+        assert!(build_changeset_plan(&cs, SqlDialect::Sqlite).is_err());
+    }
+
+    #[test]
+    fn comparability_allowlist_per_dialect() {
+        let text = DbValue::Text("x".into());
+        assert!(is_comparable_for_where(Some("varchar(10)"), &text, SqlDialect::MySql));
+        assert!(!is_comparable_for_where(Some("text"), &text, SqlDialect::MySql));
+        assert!(!is_comparable_for_where(Some("json"), &text, SqlDialect::MySql));
+        assert!(is_comparable_for_where(
+            Some("int(11) unsigned"),
+            &DbValue::int64(1),
+            SqlDialect::MySql
+        ));
+        assert!(!is_comparable_for_where(Some("ntext"), &text, SqlDialect::Mssql));
+        assert!(!is_comparable_for_where(Some("datetime"), &text, SqlDialect::Mssql));
+        assert!(is_comparable_for_where(Some("NVARCHAR2(20)"), &text, SqlDialect::Oracle));
+        assert!(!is_comparable_for_where(Some("CLOB"), &text, SqlDialect::Oracle));
+        assert!(!is_comparable_for_where(Some("json"), &text, SqlDialect::Postgres));
+        assert!(!is_comparable_for_where(Some("double precision"), &text, SqlDialect::Postgres));
+        // No declared type: values compare exactly (floats are excluded per value).
+        assert!(is_comparable_for_where(Some(""), &text, SqlDialect::Sqlite));
+        assert!(!is_comparable_for_where(
+            Some(""),
+            &DbValue::Float64(1.5),
+            SqlDialect::Sqlite
+        ));
+        assert!(is_comparable_for_where(Some("DATETIME"), &text, SqlDialect::Sqlite));
+        assert!(!is_comparable_for_where(Some("REAL"), &text, SqlDialect::Sqlite));
+        assert!(!is_comparable_for_where(None, &text, SqlDialect::Sqlite));
+        // NULL only needs a known column.
+        assert!(is_comparable_for_where(Some("BLOB"), &DbValue::Null, SqlDialect::Sqlite));
+        // Large binary values are excluded even on an allowed type.
+        assert!(!is_comparable_for_where(
+            Some("bytea"),
+            &DbValue::bytes(&[0u8; 2048]),
+            SqlDialect::Postgres
+        ));
+    }
+
+    #[test]
+    fn row_locator_where_matches_changeset_rules() {
+        let locator = RowLocator {
+            mode: RowIdentityMode::HiddenRowId,
+            match_values: values(&[("a", DbValue::int64(1)), ("f", DbValue::Float64(0.5))]),
+            row_locator: Some(DbValue::int64(3)),
+            column_types: types(&[("a", "INTEGER"), ("f", "REAL")]),
+        };
+        assert_eq!(
+            build_row_locator_where(&locator, SqlDialect::Sqlite).unwrap(),
+            "_rowid_ = 3 AND \"a\" = 1"
+        );
+    }
+
+    #[test]
+    fn page_sql_gets_row_id_as_last_column() {
+        let sql = build_select_page_sql(
+            None,
+            "t",
+            Some("\"a\" = 1"),
+            &[],
+            51,
+            0,
+            SqlDialect::Sqlite,
+        );
+        assert_eq!(
+            select_page_with_row_id(
+                &sql,
+                None,
+                "t",
+                &HiddenRowIdKind::SqliteRowid {
+                    alias: "rowid".into()
+                }
+            )
+            .unwrap(),
+            "SELECT *, rowid FROM \"t\" WHERE (\"a\" = 1) LIMIT 51"
+        );
+        let pg = build_select_page_sql(Some("s"), "t", None, &[], 51, 0, SqlDialect::Postgres);
+        assert_eq!(
+            select_page_with_row_id(&pg, Some("s"), "t", &HiddenRowIdKind::PgCtid).unwrap(),
+            "SELECT *, tableoid::oid::text || ':' || ctid::text FROM \"s\".\"t\" LIMIT 51"
+        );
+        let (ora, _) =
+            build_oracle_select_page_sql_bound(Some("HR"), "EMP", None, &[], 51, 0, None);
+        assert_eq!(
+            select_page_with_row_id(&ora, Some("HR"), "EMP", &HiddenRowIdKind::OracleRowid)
+                .unwrap(),
+            "SELECT t.*, ROWIDTOCHAR(t.ROWID) FROM \"HR\".\"EMP\" t OFFSET :1 ROWS FETCH NEXT :2 ROWS ONLY"
+        );
+        let bad_alias = HiddenRowIdKind::SqliteRowid {
+            alias: "1; DROP TABLE t".into(),
+        };
+        assert!(select_page_with_row_id(&sql, None, "t", &bad_alias).is_none());
     }
 }

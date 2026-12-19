@@ -43,6 +43,7 @@ pub async fn preview_import(
             line: None,
             col: None,
             detail: None,
+            affected_rows: None,
         })?
         .map_err(Into::into)
 }

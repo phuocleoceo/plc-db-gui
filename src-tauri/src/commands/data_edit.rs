@@ -1,6 +1,6 @@
 use crate::state::AppState;
 use plc_db_core::{ChangesetCommitResult, ChangesetPreview, DbError, ErrorPayload, TableChangeSet};
-use plc_db_sql::{build_changeset_preview, SqlDialect};
+use plc_db_sql::{build_changeset_plan, build_changeset_preview, SqlDialect};
 use std::time::Instant;
 use tauri::State;
 use tokio_util::sync::CancellationToken;
@@ -39,8 +39,10 @@ pub async fn commit_changeset(
         return Err(DbError::ReadOnly.into());
     }
     let dialect = SqlDialect::from(session.engine());
-    let preview = build_changeset_preview(&changeset, dialect).map_err(ErrorPayload::from)?;
-    if preview.statements.is_empty() {
+    // Every UPDATE / DELETE carries its expected row count (default 1): the
+    // driver rolls the whole batch back on any mismatch (U2-03).
+    let plan = build_changeset_plan(&changeset, dialect).map_err(ErrorPayload::from)?;
+    if plan.statements.is_empty() {
         return Ok(ChangesetCommitResult {
             statements_executed: 0,
             total_rows_affected: 0,
@@ -50,12 +52,12 @@ pub async fn commit_changeset(
 
     let start = Instant::now();
     let total_rows_affected = session
-        .execute_transaction(&preview.statements, CancellationToken::new())
+        .execute_checked_transaction(&plan.statements, CancellationToken::new())
         .await
         .map_err(ErrorPayload::from)?;
 
     Ok(ChangesetCommitResult {
-        statements_executed: preview.statements.len() as u32,
+        statements_executed: plan.statements.len() as u32,
         total_rows_affected,
         elapsed_ms: start.elapsed().as_millis() as u64,
     })

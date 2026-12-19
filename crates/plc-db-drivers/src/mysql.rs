@@ -1,17 +1,17 @@
 use crate::{
-    annotate_columns, build_cell_inspector_payload, empty_query_result, group_cached_tables,
-    trim_page_sentinel, StructureCache,
+    apply_page_structure, build_cell_inspector_payload, empty_query_result, full_cell_sql,
+    group_cached_tables, take_single_cell, trim_page_sentinel, StructureCache,
 };
 use async_trait::async_trait;
 use futures::StreamExt;
 use mysql_async::prelude::*;
 use mysql_async::{OptsBuilder, Pool, Row, SslOpts, Value};
 use plc_db_core::{
-    CachedColumnMeta, CellInspectorPayload, ColumnDef, ColumnMeta, ConnectionConfig,
-    ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult,
-    DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef, PrimaryKeyDef,
-    QueryResult, RoutineDef, SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest,
-    TableKind, TableStructure, TableSummary, TriggerDef,
+    CachedColumnMeta, CellInspectorPayload, CheckedStatement, ColumnDef, ColumnMeta,
+    ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
+    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
+    PrimaryKeyDef, QueryResult, RoutineDef, RowLocator, SchemaCache, SchemaInfo, SslMode,
+    TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary, TriggerDef,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
@@ -218,9 +218,14 @@ impl DbDriver for MySqlDriver {
     }
 
     async fn connect(&self, config: &ConnectionConfig) -> DbResult<Arc<dyn DbSession>> {
+        // CLIENT_FOUND_ROWS: `affected_rows` counts rows *matched* by an UPDATE
+        // (like JDBC / DBeaver), not only rows whose value changed, so the grid's
+        // `rows_affected == 1` guard does not roll back an update that sets a
+        // value to what it already was (U2-03). Query results report the same.
         let mut opts = OptsBuilder::default()
             .ip_or_hostname(config.effective_host())
-            .tcp_port(config.effective_port());
+            .tcp_port(config.effective_port())
+            .client_found_rows(true);
 
         if let Some(user) = &config.username {
             opts = opts.user(Some(user.clone()));
@@ -537,7 +542,7 @@ impl DbSession for MySqlSession {
             String,
             u32,
         );
-        let (col_rows, fk_rows, idx_rows) = tokio::try_join!(
+        let (col_rows, fk_rows, idx_rows, type_rows) = tokio::try_join!(
             self.query_rows::<ColRow>(format!(
                 "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT, ORDINAL_POSITION \
                  FROM information_schema.COLUMNS \
@@ -550,23 +555,40 @@ impl DbSession for MySqlSession {
                  WHERE TABLE_SCHEMA = {schema_sql} AND TABLE_NAME = {table_sql} AND REFERENCED_TABLE_NAME IS NOT NULL \
                  ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION"
             )),
-            self.query_rows::<(String, i32, String, String)>(format!(
-                "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE \
+            // COLUMN_NAME is NULL for functional key parts (MySQL 8.0.13+);
+            // SUB_PART is set for prefix-length key parts (U2-05).
+            self.query_rows::<(String, i32, Option<String>, String, Option<i64>)>(format!(
+                "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE, SUB_PART \
                  FROM information_schema.STATISTICS \
                  WHERE TABLE_SCHEMA = {schema_sql} AND TABLE_NAME = {table_sql} \
                  ORDER BY INDEX_NAME, SEQ_IN_INDEX"
             )),
+            self.query_rows::<String>(format!(
+                "SELECT TABLE_TYPE FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = {schema_sql} AND TABLE_NAME = {table_sql}"
+            )),
         )?;
+        let kind = match type_rows.first().map(String::as_str) {
+            Some("BASE TABLE" | "SYSTEM VERSIONED") => TableKind::Table,
+            Some("SYSTEM VIEW") => TableKind::SystemTable,
+            // Views, sequences — and objects the catalog lookup did not find,
+            // which must never be edited as tables.
+            _ => TableKind::View,
+        };
 
-        let mut pk_cols = Vec::new();
+        // Primary key from the PRIMARY index, in key order. COLUMN_KEY = 'PRI'
+        // also marks the first UNIQUE NOT NULL index of a table WITHOUT a
+        // primary key, which must be reported as a unique key instead (U2-05).
+        let pk_cols: Vec<String> = idx_rows
+            .iter()
+            .filter(|(name, ..)| name == "PRIMARY")
+            .filter_map(|(_, _, col, ..)| col.clone())
+            .collect();
         let columns: Vec<ColumnDef> = col_rows
             .into_iter()
             .map(
-                |(name, data_type, nullable, default_value, key, extra, comment, pos)| {
-                    let is_pk = key == "PRI";
-                    if is_pk {
-                        pk_cols.push(name.clone());
-                    }
+                |(name, data_type, nullable, default_value, _key, extra, comment, pos)| {
+                    let is_pk = pk_cols.contains(&name);
                     ColumnDef {
                         name,
                         data_type,
@@ -607,15 +629,24 @@ impl DbSession for MySqlSession {
         }
 
         let mut idx_map: BTreeMap<String, IndexDef> = BTreeMap::new();
-        for (name, non_unique, col, idx_type) in idx_rows {
+        for (name, non_unique, col, idx_type, sub_part) in idx_rows {
             let entry = idx_map.entry(name.clone()).or_insert_with(|| IndexDef {
                 is_primary: name == "PRIMARY",
                 is_unique: non_unique == 0,
                 name,
                 columns: vec![],
                 index_type: Some(idx_type),
+                is_partial: false,
             });
-            entry.columns.push(col);
+            // A prefix (`col(10)`) or functional key part does not make the full
+            // column values unique: never use such an index as a row key.
+            if sub_part.is_some() {
+                entry.is_partial = true;
+            }
+            match col {
+                Some(col) => entry.columns.push(col),
+                None => entry.is_partial = true,
+            }
         }
 
         let primary_key = if pk_cols.is_empty() {
@@ -634,7 +665,7 @@ impl DbSession for MySqlSession {
                 Some(db.to_string())
             },
             name: table.to_string(),
-            kind: TableKind::Table,
+            kind,
             columns,
             primary_key,
             foreign_keys,
@@ -642,6 +673,8 @@ impl DbSession for MySqlSession {
             unique_constraints: vec![],
             triggers: vec![],
             comment: None,
+            // InnoDB exposes no row id: tables without a key match by value.
+            hidden_row_id: None,
         })
     }
 
@@ -784,9 +817,9 @@ impl DbSession for MySqlSession {
         }
     }
 
-    async fn execute_transaction(
+    async fn execute_checked_transaction(
         &self,
-        statements: &[String],
+        statements: &[CheckedStatement],
         _cancel: CancellationToken,
     ) -> DbResult<u64> {
         if self.read_only {
@@ -803,12 +836,24 @@ impl DbSession for MySqlSession {
             .await
             .map_err(map_mysql_err)?;
         let mut total = 0u64;
-        for sql in statements {
-            if let Err(err) = tx.query_drop(sql).await {
+        for (idx, stmt) in statements.iter().enumerate() {
+            if let Err(err) = tx.query_drop(stmt.sql.as_str()).await {
                 let _ = tx.rollback().await;
                 return Err(map_mysql_err(err));
             }
-            total += tx.affected_rows();
+            // Matched rows (CLIENT_FOUND_ROWS); trigger changes are not counted.
+            let n = tx.affected_rows();
+            if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
+                let _ = tx.rollback().await;
+                return Err(DbError::affected_rows_mismatch(
+                    idx,
+                    stmt.row_key.clone(),
+                    expected,
+                    n,
+                    &stmt.sql,
+                ));
+            }
+            total += n;
         }
         tx.commit().await.map_err(map_mysql_err)?;
         Ok(total)
@@ -871,9 +916,9 @@ impl DbSession for MySqlSession {
 
         let mut page = results?.pop().unwrap_or_else(empty_query_result);
         trim_page_sentinel(&mut page, request.limit);
-        if let Ok(structure) = structure {
-            annotate_columns(&mut page.columns, &structure, true);
-        }
+        // No row id on MySQL: the structure is not needed to build the SELECT,
+        // so it is still fetched in parallel.
+        apply_page_structure(&mut page, &structure, true, false, &request.table);
         if let Some(cnt) = count {
             page.total_rows = cnt.count;
             page.total_rows_estimated = cnt.estimated;
@@ -968,29 +1013,26 @@ impl DbSession for MySqlSession {
         schema: Option<&str>,
         table: &str,
         column: &str,
-        primary_key: &BTreeMap<String, DbValue>,
+        locator: &RowLocator,
     ) -> DbResult<CellInspectorPayload> {
-        let dialect = SqlDialect::MySql;
-        let target = dialect.quote_table(schema, table);
-        let col = dialect.quote_ident(column);
-        let where_parts: Vec<String> = primary_key
-            .iter()
-            .map(|(k, v)| format!("{} = {}", dialect.quote_ident(k), dialect.format_literal(v)))
-            .collect();
-        let sql = format!(
-            "SELECT {col} FROM {target} WHERE {} LIMIT 1",
-            where_parts.join(" AND ")
-        );
+        let sql = full_cell_sql(schema, table, column, locator, SqlDialect::MySql)?;
         let mut conn = self
             .pool
             .get_conn()
             .await
             .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
-        let row: Option<Row> = conn.query_first(&sql).await.map_err(map_mysql_err)?;
-        let val = row
-            .and_then(|r| r.unwrap().into_iter().next())
-            .map(|v| mysql_val_to_db_value(v, false))
-            .unwrap_or(DbValue::Null);
+        let rows: Vec<Row> = conn.query(&sql).await.map_err(map_mysql_err)?;
+        let val = take_single_cell(
+            rows.into_iter()
+                .map(|r| {
+                    r.unwrap()
+                        .into_iter()
+                        .take(1)
+                        .map(|v| mysql_val_to_db_value(v, false))
+                        .collect()
+                })
+                .collect(),
+        )?;
         Ok(build_cell_inspector_payload(column, val))
     }
 
@@ -1098,6 +1140,10 @@ impl MySqlSession {
                         has_more: false,
                         message: Some(format!("{affected} row(s) affected")),
                         result_id: None,
+                        row_identity_mode: None,
+                        row_identity_columns: vec![],
+                        row_locators: None,
+                        metadata_warning: None,
                     });
                 } else {
                     // U-01: Stream rows lazily and stop at `max_rows + 1`
@@ -1135,6 +1181,10 @@ impl MySqlSession {
                         has_more,
                         message: None,
                         result_id: None,
+                        row_identity_mode: None,
+                        row_identity_columns: vec![],
+                        row_locators: None,
+                        metadata_warning: None,
                     });
 
                     if has_more {
@@ -1162,6 +1212,10 @@ impl MySqlSession {
                     has_more: false,
                     message: Some(format!("{} row(s) affected", result_set.affected_rows())),
                     result_id: None,
+                    row_identity_mode: None,
+                    row_identity_columns: vec![],
+                    row_locators: None,
+                    metadata_warning: None,
                 });
             }
             Ok::<Vec<QueryResult>, DbError>(results)

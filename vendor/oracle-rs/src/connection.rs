@@ -515,6 +515,31 @@ impl ConnectionInner {
         Ok(bytes::Bytes::from(result))
     }
 
+    /// Read the next packet of a response that spans several TNS packets and
+    /// append its message bytes (without the 2-byte data flags) to `payload`
+    /// (local patch, PATCHES.md #4).
+    async fn receive_continuation(&mut self, payload: &mut Vec<u8>) -> Result<ResponsePacket> {
+        let packet = self.receive().await?;
+        if packet.len() < PACKET_HEADER_SIZE + 1 {
+            return Err(Error::Protocol("packet too small in multi-packet response".to_string()));
+        }
+        let packet_type = packet[4];
+        if packet_type == PacketType::Marker as u8 {
+            return Ok(ResponsePacket::Marker);
+        }
+        if packet_type != PacketType::Data as u8 {
+            return Err(Error::Protocol(format!(
+                "unexpected packet type {packet_type} in multi-packet response"
+            )));
+        }
+        if packet.len() < PACKET_HEADER_SIZE + 2 {
+            return Err(Error::Protocol("DATA packet payload too small".to_string()));
+        }
+        let ends = data_packet_ends_response(&packet);
+        payload.extend_from_slice(&packet[PACKET_HEADER_SIZE + 2..]);
+        Ok(ResponsePacket::Data(ends))
+    }
+
     /// Scan message data for terminal message types (ERROR or END_OF_RESPONSE)
     /// that indicate the response is complete.
     ///
@@ -837,7 +862,7 @@ impl Connection {
     /// Helper to mark connection as closed if the result is a connection error
     fn handle_result<T>(&self, result: Result<T>) -> Result<T> {
         if let Err(ref e) = result {
-            if e.is_connection_error() {
+            if e.breaks_connection() {
                 self.mark_closed();
             }
         }
@@ -1218,25 +1243,19 @@ impl Connection {
             Ok(query_result) => {
                 let mut inner = self.inner.lock().await;
                 if let Some(ref mut cache) = inner.statement_cache {
-                    let should_close_cursor = if statement.statement_type() == StatementType::Query {
-                        !query_result.has_more_rows
-                    } else {
-                        true // DML/DDL/PL-SQL: always close
-                    };
-
+                    // The cursor is always marked closed (DML/DDL/PL-SQL, and
+                    // queries: before PATCHES.md #4 `has_more_rows` was never set
+                    // after an execute, so a cached query cursor was never
+                    // re-executed; keep that tested behaviour).
                     if from_cache {
                         cache.return_statement(sql);
-                        if should_close_cursor {
-                            cache.mark_cursor_closed(sql);
-                        }
+                        cache.mark_cursor_closed(sql);
                     } else if query_result.cursor_id > 0 && !statement.is_ddl() {
                         let mut stmt_to_cache = statement.clone();
                         stmt_to_cache.set_cursor_id(query_result.cursor_id);
                         stmt_to_cache.set_executed(true);
                         cache.put(sql.to_string(), stmt_to_cache);
-                        if should_close_cursor {
-                            cache.mark_cursor_closed(sql);
-                        }
+                        cache.mark_cursor_closed(sql);
                     }
                 }
             }
@@ -1251,7 +1270,7 @@ impl Connection {
             }
         }
 
-        result
+        self.handle_result(result)
     }
 
     /// Execute a query and return rows
@@ -1322,20 +1341,19 @@ impl Connection {
             Ok(query_result) => {
                 let mut inner = self.inner.lock().await;
                 if let Some(ref mut cache) = inner.statement_cache {
+                    // The cursor is always marked closed: before PATCHES.md #4
+                    // `has_more_rows` was never set after an execute, so a cached
+                    // cursor was never re-executed; keep that (tested) behaviour.
                     if from_cache {
                         cache.return_statement(sql);
-                        if !query_result.has_more_rows {
-                            cache.mark_cursor_closed(sql);
-                        }
+                        cache.mark_cursor_closed(sql);
                     } else if query_result.cursor_id > 0 && !statement.is_ddl() {
                         let mut stmt_to_cache = statement.clone();
                         stmt_to_cache.set_cursor_id(query_result.cursor_id);
                         stmt_to_cache.set_executed(true);
                         stmt_to_cache.set_columns(query_result.columns.clone());
                         cache.put(sql.to_string(), stmt_to_cache);
-                        if !query_result.has_more_rows {
-                            cache.mark_cursor_closed(sql);
-                        }
+                        cache.mark_cursor_closed(sql);
                     }
                 }
             }
@@ -1834,11 +1852,16 @@ impl Connection {
             return Err(Error::Protocol("Empty fetch response".to_string()));
         }
 
-        // Parse row data from response
-        let payload = &response[PACKET_HEADER_SIZE..];
-        let caps = inner.capabilities.clone();
-        drop(inner); // Release lock before parsing
-        self.parse_fetch_response(payload, columns, &caps)
+        // Check for MARKER packet (indicates error - requires reset protocol)
+        if response[4] == PacketType::Marker as u8 {
+            let result = self.marker_error(&mut inner).await;
+            return self.handle_result(result);
+        }
+
+        // Parse row data from response (may span several packets, PATCHES.md #4)
+        let result = self.read_fetch_response(&mut inner, &response, columns).await;
+        drop(inner);
+        self.handle_result(result)
     }
 
     /// Fetch rows from a REF CURSOR
@@ -1936,10 +1959,10 @@ impl Connection {
         }
 
         // Parse query response - use cursor's columns since they're already defined
-        let payload = &response[PACKET_HEADER_SIZE..];
-        let caps = inner.capabilities.clone();
-        drop(inner); // Release lock before parsing
-        self.parse_fetch_response(payload, cursor.columns(), &caps)
+        // (may span several packets, PATCHES.md #4)
+        let result = self.read_fetch_response(&mut inner, &response, cursor.columns()).await;
+        drop(inner);
+        self.handle_result(result)
     }
 
     /// Fetch rows from an implicit result set
@@ -1983,179 +2006,270 @@ impl Connection {
         self.fetch_cursor_with_size(&cursor, fetch_size).await
     }
 
-    /// Parse fetch response to extract additional rows
+    /// Error of a call the server broke off with a MARKER packet.
+    async fn marker_error(&self, inner: &mut ConnectionInner) -> Result<QueryResult> {
+        let error_response = inner.handle_marker_reset().await?;
+        self.parse_error_response(&error_response[PACKET_HEADER_SIZE..])
+    }
+
+    /// Read and parse a query (execute) response whose first DATA packet is
+    /// `first`, reading further packets as needed (local patch, PATCHES.md #4).
     ///
-    /// REF CURSOR fetch responses contain a series of messages:
-    /// - RowHeader (6): Contains metadata about the following row data
-    /// - RowData (7): Contains the actual row values
-    /// - Error (4): Contains error info with cursor_id and row counts
-    fn parse_fetch_response(&self, payload: &[u8], columns: &[ColumnInfo], caps: &Capabilities) -> Result<QueryResult> {
+    /// A response larger than the SDU spans several TNS packets. Parsing only
+    /// the first one cut rows off ("buffer underflow") and left the other
+    /// packets on the socket, so every later call read the wrong response.
+    /// Servers with end-of-response support flag the last packet; older ones
+    /// (19c and earlier) do not, so the response is parsed as it arrives and a
+    /// further packet is read while it is incomplete (python-oracledb does the
+    /// same, resuming from the start of the cut-off message).
+    ///
+    /// Any error but an Oracle error may leave packets of the response unread:
+    /// the connection is then marked closed rather than reused out of step.
+    async fn read_query_response(
+        &self,
+        inner: &mut ConnectionInner,
+        first: &[u8],
+        known_columns: &[ColumnInfo],
+    ) -> Result<QueryResult> {
+        let result = self.read_query_response_packets(inner, first, known_columns).await;
+        self.mark_closed_unless_oracle_error(result)
+    }
+
+    async fn read_query_response_packets(
+        &self,
+        inner: &mut ConnectionInner,
+        first: &[u8],
+        known_columns: &[ColumnInfo],
+    ) -> Result<QueryResult> {
+        let caps = inner.capabilities.clone();
+        let mut payload = first[PACKET_HEADER_SIZE..].to_vec();
+        if payload.len() < 3 {
+            return Err(Error::Protocol("Query response too short".to_string()));
+        }
+        let mut state = QueryResponseState::new(known_columns);
+        let mut ended = data_packet_ends_response(first);
+
+        if caps.supports_end_of_response {
+            while !ended {
+                match inner.receive_continuation(&mut payload).await? {
+                    ResponsePacket::Data(end) => ended = end,
+                    ResponsePacket::Marker => return self.marker_error(inner).await,
+                }
+            }
+            self.parse_query_messages(&payload, &caps, &mut state)?;
+            return Ok(state.into_result());
+        }
+
+        loop {
+            let parsed = self.parse_query_messages(&payload, &caps, &mut state);
+            match parsed {
+                Ok(()) if ended || state.is_complete(payload.len()) => {
+                    return Ok(state.into_result());
+                }
+                Ok(()) => {}
+                Err(Error::BufferUnderflow { .. }) if !ended => {}
+                Err(e) => return Err(e),
+            }
+            match inner.receive_continuation(&mut payload).await? {
+                ResponsePacket::Data(end) => ended = end,
+                ResponsePacket::Marker => return self.marker_error(inner).await,
+            }
+        }
+    }
+
+    /// Read and parse a fetch response whose first DATA packet is `first`,
+    /// reading further packets as needed. See [`Self::read_query_response`].
+    async fn read_fetch_response(
+        &self,
+        inner: &mut ConnectionInner,
+        first: &[u8],
+        columns: &[ColumnInfo],
+    ) -> Result<QueryResult> {
+        let result = self.read_fetch_response_packets(inner, first, columns).await;
+        self.mark_closed_unless_oracle_error(result)
+    }
+
+    async fn read_fetch_response_packets(
+        &self,
+        inner: &mut ConnectionInner,
+        first: &[u8],
+        columns: &[ColumnInfo],
+    ) -> Result<QueryResult> {
+        let caps = inner.capabilities.clone();
+        let mut payload = first[PACKET_HEADER_SIZE..].to_vec();
         if payload.len() < 3 {
             return Err(Error::Protocol("Fetch response too short".to_string()));
         }
+        let mut state = FetchResponseState::new();
+        let mut ended = data_packet_ends_response(first);
 
-        let mut buf = ReadBuffer::from_slice(payload);
-        let mut rows = Vec::new();
-        let mut has_more_rows = false;
-
-        // Bit vector for duplicate column optimization
-        let mut bit_vector: Option<Vec<u8>> = None;
-        let mut previous_row_values: Option<Vec<Value>> = None;
-
-        // Skip data flags
-        buf.skip(2)?;
-
-        // Process multiple messages in the response
-        while buf.remaining() >= 1 {
-            let msg_type = buf.read_u8()?;
-
-            match msg_type {
-                // Warning (15)
-                x if x == MessageType::Warning as u8 => {
-                    skip_warning_info(&mut buf)?;
-                }
-
-                // Server-side piggyback (23)
-                x if x == MessageType::ServerSidePiggyback as u8 => {
-                    skip_server_side_piggyback(&mut buf)?;
-                }
-
-                x if x == MessageType::RowHeader as u8 => {
-                    // Skip row header metadata (per Python's _process_row_header)
-                    buf.skip(1)?; // flags
-                    buf.skip_ub2()?; // num requests
-                    buf.skip_ub4()?; // iteration number
-                    buf.skip_ub4()?; // num iters
-                    buf.skip_ub2()?; // buffer length
-                    let num_bytes = buf.read_ub4()?;
-                    if num_bytes > 0 {
-                        buf.skip(1)?; // skip repeated length
-                        // This bit vector in row header is for the following row data
-                        let bv = buf.read_bytes_vec(num_bytes as usize)?;
-                        bit_vector = Some(bv);
-                    }
-                    let rxhrid_bytes = buf.read_ub4()?;
-                    if rxhrid_bytes > 0 {
-                        buf.skip_raw_bytes_chunked()?;
-                    }
-                }
-                x if x == MessageType::RowData as u8 => {
-                    // Parse actual row data with bit vector support
-                    let row = self.parse_row_data_with_bitvector(
-                        &mut buf,
-                        columns,
-                        caps,
-                        bit_vector.as_deref(),
-                        previous_row_values.as_ref(),
-                    )?;
-                    previous_row_values = Some(row.values().to_vec());
-                    bit_vector = None;
-                    rows.push(row);
-                }
-                x if x == MessageType::BitVector as u8 => {
-                    // BitVector indicates which columns have actual data vs duplicates
-                    let _num_columns_sent = buf.read_ub2()?;
-                    let num_bytes = (columns.len() + 7) / 8; // Round up
-                    if num_bytes > 0 {
-                        let bv = buf.read_bytes_vec(num_bytes)?;
-                        bit_vector = Some(bv);
-                    }
-                    // Continue processing - RowData follows
-                }
-                x if x == MessageType::Error as u8 => {
-                    // Error message contains row count and cursor info
-                    let (error_code, error_msg, more_rows) = self.parse_error_message_info(&mut buf)?;
-                    has_more_rows = more_rows;
-                    if error_code != 0 && error_code != 1403 { // 1403 = no data found
-                        return Err(Error::OracleError {
-                            code: error_code,
-                            message: error_msg,
-                        });
-                    }
-                    break; // Error message marks end of response
-                }
-                x if x == MessageType::Status as u8 => {
-                    // Status message - usually marks end
-                    break;
-                }
-                x if x == MessageType::EndOfResponse as u8 => {
-                    break;
-                }
-                _ => {
-                    // Unknown message type - stop processing
-                    break;
+        if caps.supports_end_of_response {
+            while !ended {
+                match inner.receive_continuation(&mut payload).await? {
+                    ResponsePacket::Data(end) => ended = end,
+                    ResponsePacket::Marker => return self.marker_error(inner).await,
                 }
             }
+            self.parse_fetch_messages(&payload, columns, &caps, &mut state)?;
+            return Ok(state.into_result(columns));
         }
 
-        Ok(QueryResult {
-            columns: columns.to_vec(),
-            rows,
-            rows_affected: 0,
-            has_more_rows,
-            cursor_id: 0,
-        })
+        loop {
+            let parsed = self.parse_fetch_messages(&payload, columns, &caps, &mut state);
+            match parsed {
+                Ok(()) if ended || state.ended => return Ok(state.into_result(columns)),
+                Ok(()) => {}
+                Err(Error::BufferUnderflow { .. }) if !ended => {}
+                Err(e) => return Err(e),
+            }
+            match inner.receive_continuation(&mut payload).await? {
+                ResponsePacket::Data(end) => ended = end,
+                ResponsePacket::Marker => return self.marker_error(inner).await,
+            }
+        }
     }
 
-    /// Parse error message info including cursor_id and row counts
-    fn parse_error_message_info(&self, buf: &mut ReadBuffer) -> Result<(u32, String, bool)> {
-        let _call_status = buf.read_ub4()?; // end of call status
-        buf.skip_ub2()?; // end to end seq#
-        buf.skip_ub4()?; // current row number
-        buf.skip_ub2()?; // error number
-        buf.skip_ub2()?; // array elem error
-        buf.skip_ub2()?; // array elem error
-        let _cursor_id = buf.read_ub2()?; // cursor id
-        let _error_pos = buf.read_sb2()?; // error position
-        buf.skip(1)?; // sql type
-        buf.skip(1)?; // fatal?
-        buf.skip(1)?; // flags
-        buf.skip(1)?; // user cursor options
-        buf.skip(1)?; // UPI parameter
-        let flags = buf.read_u8()?; // flags
-        // Skip rowid - fixed 10 bytes in Oracle format
-        buf.skip(10)?; // rowid is 10 bytes
-        buf.skip_ub4()?; // OS error
-        buf.skip(1)?; // statement number
-        buf.skip(1)?; // call number
-        buf.skip_ub2()?; // padding
-        buf.skip_ub4()?; // success iters
-        let num_bytes = buf.read_ub4()?; // oerrdd
-        if num_bytes > 0 {
-            buf.skip_raw_bytes_chunked()?;
+    /// Marks the connection closed when `result` failed with anything but an
+    /// Oracle error (local patch, PATCHES.md #4).
+    fn mark_closed_unless_oracle_error<T>(&self, result: Result<T>) -> Result<T> {
+        if let Err(ref e) = result {
+            if !matches!(e, Error::OracleError { .. }) {
+                self.mark_closed();
+            }
         }
+        result
+    }
 
-        // Skip batch error codes
-        let num_errors = buf.read_ub2()?;
-        if num_errors > 0 {
-            buf.skip_raw_bytes_chunked()?;
+    /// Parse the messages of a fetch response, from `payload[state.pos..]`, into
+    /// `state` (local patch, PATCHES.md #4). Stops at the end of the response or
+    /// of the payload.
+    ///
+    /// Fetch (and REF CURSOR) responses contain a series of messages:
+    /// - RowHeader (6): Contains metadata about the following row data
+    /// - RowData (7): Contains the actual row values
+    /// - Error (4): Contains error info with cursor_id and row counts
+    ///
+    /// `Err(Error::BufferUnderflow)` means the last message is cut off where the
+    /// payload ends (a TNS packet boundary): `state.pos` then points at its first
+    /// byte, so it is parsed again once the next packet has been appended.
+    fn parse_fetch_messages(
+        &self,
+        payload: &[u8],
+        columns: &[ColumnInfo],
+        caps: &Capabilities,
+        state: &mut FetchResponseState,
+    ) -> Result<()> {
+        let mut buf = ReadBuffer::from_slice(&payload[state.pos..]);
+        while !state.ended && buf.remaining() > 0 {
+            let msg_start = buf.position();
+            if let Err(e) = self.parse_fetch_message(&mut buf, columns, caps, state) {
+                if matches!(e, Error::BufferUnderflow { .. }) {
+                    state.pos += msg_start;
+                }
+                return Err(e);
+            }
         }
+        state.pos += buf.position();
+        Ok(())
+    }
 
-        // Skip batch error offsets
-        let num_offsets = buf.read_ub4()?;
-        if num_offsets > 0 {
-            buf.skip_raw_bytes_chunked()?;
+    /// Parse one message of a fetch response. A message cut off at a packet
+    /// boundary leaves `state` as it was (apart from a bit vector it sets again
+    /// when parsed anew), so it can be parsed again from its first byte.
+    fn parse_fetch_message(
+        &self,
+        buf: &mut ReadBuffer,
+        columns: &[ColumnInfo],
+        caps: &Capabilities,
+        state: &mut FetchResponseState,
+    ) -> Result<()> {
+        let msg_type = buf.read_u8()?;
+
+        match msg_type {
+            // Warning (15)
+            x if x == MessageType::Warning as u8 => {
+                skip_warning_info(buf)?;
+            }
+
+            // Server-side piggyback (23)
+            x if x == MessageType::ServerSidePiggyback as u8 => {
+                skip_server_side_piggyback(buf)?;
+            }
+
+            x if x == MessageType::RowHeader as u8 => {
+                // Skip row header metadata (per Python's _process_row_header)
+                buf.skip(1)?; // flags
+                buf.skip_ub2()?; // num requests
+                buf.skip_ub4()?; // iteration number
+                buf.skip_ub4()?; // num iters
+                buf.skip_ub2()?; // buffer length
+                let num_bytes = buf.read_ub4()?;
+                let mut bit_vector = None;
+                if num_bytes > 0 {
+                    buf.skip(1)?; // skip repeated length
+                    // This bit vector in row header is for the following row data
+                    bit_vector = Some(buf.read_bytes_vec(num_bytes as usize)?);
+                }
+                let rxhrid_bytes = buf.read_ub4()?;
+                if rxhrid_bytes > 0 {
+                    buf.skip_raw_bytes_chunked()?;
+                }
+                if bit_vector.is_some() {
+                    state.bit_vector = bit_vector;
+                }
+            }
+            x if x == MessageType::RowData as u8 => {
+                // Parse actual row data with bit vector support
+                let row = self.parse_row_data_with_bitvector(
+                    buf,
+                    columns,
+                    caps,
+                    state.bit_vector.as_deref(),
+                    state.previous_row_values.as_ref(),
+                )?;
+                state.previous_row_values = Some(row.values().to_vec());
+                state.bit_vector = None;
+                state.rows.push(row);
+            }
+            x if x == MessageType::BitVector as u8 => {
+                // BitVector indicates which columns have actual data vs duplicates
+                let _num_columns_sent = buf.read_ub2()?;
+                let num_bytes = (columns.len() + 7) / 8; // Round up
+                if num_bytes > 0 {
+                    state.bit_vector = Some(buf.read_bytes_vec(num_bytes)?);
+                }
+                // Continue processing - RowData follows
+            }
+            x if x == MessageType::Error as u8 => {
+                // Error message contains row count and cursor info. Same layout
+                // as the execute response (including the 20c+ fields).
+                let (error_code, error_msg, _cursor_id, _row_count) =
+                    self.parse_error_info_with_rowcount(buf, caps.ttc_field_version)?;
+                if error_code != 0 && error_code != 1403 {
+                    // 1403 = no data found
+                    return Err(Error::OracleError {
+                        code: error_code,
+                        message: error_msg.unwrap_or_default(),
+                    });
+                }
+                // ORA-01403 marks the end of the cursor; without it more rows
+                // remain (python-oracledb `_more_rows_to_fetch`).
+                state.more_rows = error_code == 0;
+                state.ended = true; // Error message marks end of response
+            }
+            x if x == MessageType::Status as u8 => {
+                // Status message - usually marks end
+                state.ended = true;
+            }
+            x if x == MessageType::EndOfResponse as u8 => {
+                state.ended = true;
+            }
+            _ => {
+                // Unknown message type - stop processing
+                state.ended = true;
+            }
         }
-
-        // Skip batch error messages
-        let temp16 = buf.read_ub2()?;
-        if temp16 > 0 {
-            buf.skip_raw_bytes_chunked()?;
-        }
-
-        // Read extended error info
-        let error_num = buf.read_ub4()?;
-        let row_count = buf.read_ub8()?;
-        let more_rows = row_count > 0 || (flags & 0x20) != 0;
-
-        // Read error message if present
-        let error_msg = if error_num != 0 {
-            buf.read_string_with_length()?.unwrap_or_default()
-        } else {
-            String::new()
-        };
-
-        Ok((error_num, error_msg, more_rows))
+        Ok(())
     }
 
     /// Open a scrollable cursor for bidirectional navigation
@@ -2484,9 +2598,9 @@ impl Connection {
             return self.parse_error_response(payload);
         }
 
-        // Parse the response to extract columns and rows
-        let payload = &response[PACKET_HEADER_SIZE..];
-        let mut result = self.parse_query_response(payload, &inner.capabilities)?;
+        // Parse the response to extract columns and rows (may span several
+        // packets, PATCHES.md #4)
+        let mut result = self.read_query_response(&mut inner, &response, &[]).await?;
 
         // Check if any columns are LOB types that require defines
         let has_lob_columns = result.columns.iter().any(|col| col.is_lob());
@@ -2525,12 +2639,9 @@ impl Connection {
             }
 
             // Parse the response with LOB data, using the columns we already know
-            let payload = &define_response[PACKET_HEADER_SIZE..];
-            result = self.parse_query_response_with_columns(
-                payload,
-                &inner.capabilities,
-                &stmt_with_define.columns(),
-            )?;
+            result = self
+                .read_query_response(&mut inner, &define_response, stmt_with_define.columns())
+                .await?;
         }
 
         Ok(result)
@@ -2696,124 +2807,152 @@ impl Connection {
         if payload.len() < 3 {
             return Err(Error::Protocol("Query response too short".to_string()));
         }
+        let mut state = QueryResponseState::new(known_columns);
+        self.parse_query_messages(payload, caps, &mut state)?;
+        Ok(state.into_result())
+    }
 
-        let mut buf = ReadBuffer::from_slice(payload);
-
-        // Skip data flags
-        buf.skip(2)?;
-
-        // Use known columns if provided, otherwise parse from describe info
-        let mut columns: Vec<ColumnInfo> = known_columns.to_vec();
-        let mut rows: Vec<Row> = Vec::new();
-        let mut cursor_id: u16 = 0;
-        let mut row_count: u64 = 0;
-        let mut end_of_response = false;
-
-        // Bit vector for duplicate column optimization
-        // When Some, indicates which columns have actual data (bit=1) vs duplicates (bit=0)
-        let mut bit_vector: Option<Vec<u8>> = None;
-        // Previous row values for copying duplicates
-        let mut previous_row_values: Option<Vec<Value>> = None;
-
-        // Process messages until we hit end of response or run out of data
-        while !end_of_response && buf.remaining() > 0 {
-            let msg_type = buf.read_u8()?;
-
-            match msg_type {
-                // Warning (15)
-                x if x == MessageType::Warning as u8 => {
-                    skip_warning_info(&mut buf)?;
+    /// Parse the messages of `payload[state.pos..]` into `state` (local patch,
+    /// PATCHES.md #4). Stops at the end of the response or of the payload.
+    ///
+    /// `Err(Error::BufferUnderflow)` means the last message is cut off where the
+    /// payload ends (a TNS packet boundary): `state.pos` then points at its first
+    /// byte, so it is parsed again once the next packet has been appended.
+    fn parse_query_messages(
+        &self,
+        payload: &[u8],
+        caps: &Capabilities,
+        state: &mut QueryResponseState,
+    ) -> Result<()> {
+        let mut buf = ReadBuffer::from_slice(&payload[state.pos..]);
+        while !state.end_of_response && !state.stopped && buf.remaining() > 0 {
+            let msg_start = buf.position();
+            if let Err(e) = self.parse_query_message(&mut buf, caps, state) {
+                if matches!(e, Error::BufferUnderflow { .. }) {
+                    state.pos += msg_start;
                 }
-
-                // Server-side piggyback (23)
-                x if x == MessageType::ServerSidePiggyback as u8 => {
-                    skip_server_side_piggyback(&mut buf)?;
-                }
-
-                // DescribeInfo (16) - column metadata
-                x if x == MessageType::DescribeInfo as u8 => {
-                    // Skip chunked bytes first
-                    buf.skip_raw_bytes_chunked()?;
-                    columns = self.parse_describe_info(&mut buf, caps.ttc_field_version)?;
-                }
-
-                // RowHeader (6) - header info for rows
-                x if x == MessageType::RowHeader as u8 => {
-                    self.parse_row_header(&mut buf)?;
-                }
-
-                // RowData (7) - actual row values
-                x if x == MessageType::RowData as u8 => {
-                    let row = self.parse_row_data_with_bitvector(
-                        &mut buf,
-                        &columns,
-                        caps,
-                        bit_vector.as_deref(),
-                        previous_row_values.as_ref(),
-                    )?;
-                    // Store this row's values for potential duplicate copying
-                    previous_row_values = Some(row.values().to_vec());
-                    // Clear bit vector after using it (it's per-row)
-                    bit_vector = None;
-                    rows.push(row);
-                }
-
-                // Error (4) - completion or error
-                x if x == MessageType::Error as u8 => {
-                    let (error_code, error_msg, cid, rc) = self.parse_error_info_with_rowcount(&mut buf, caps.ttc_field_version)?;
-                    cursor_id = cid;
-                    row_count = rc;
-                    if error_code != 0 && error_code != 1403 {
-                        // 1403 is "no data found" which is not an error for queries
-                        return Err(Error::OracleError {
-                            code: error_code,
-                            message: error_msg.unwrap_or_default(),
-                        });
-                    }
-                    end_of_response = true;
-                }
-
-                // Parameter (8) - return parameters
-                x if x == MessageType::Parameter as u8 => {
-                    self.parse_return_parameters(&mut buf)?;
-                }
-
-                // Status (9) - call status
-                x if x == MessageType::Status as u8 => {
-                    // Read call status and end-to-end seq number
-                    let _call_status = buf.read_ub4()?;
-                    let _end_to_end_seq = buf.read_ub2()?;
-                    // Note: end_of_response only if supports_end_of_response is false
-                    // For now, we assume it's not the end
-                }
-
-                // BitVector (21) - column presence bitmap for sparse results
-                // Bit=1 means actual data is sent, bit=0 means duplicate from previous row
-                21 => {
-                    // Read num columns sent
-                    let _num_columns_sent = buf.read_ub2()?;
-                    // Read bit vector (1 byte per 8 columns, rounded up)
-                    let num_bytes = (columns.len() + 7) / 8;
-                    if num_bytes > 0 {
-                        let bv = buf.read_bytes_vec(num_bytes)?;
-                        bit_vector = Some(bv);
-                    }
-                }
-
-                _ => {
-                    // Unknown message type - break to avoid parsing errors
-                    break;
-                }
+                return Err(e);
             }
         }
+        state.pos += buf.position();
+        Ok(())
+    }
 
-        Ok(QueryResult {
-            columns,
-            rows,
-            rows_affected: row_count,
-            has_more_rows: false,
-            cursor_id,
-        })
+    /// Parse one message of a query response.
+    ///
+    /// Oracle sends multiple messages in a single response:
+    /// - DescribeInfo (16): column metadata
+    /// - RowHeader (6): row header info
+    /// - RowData (7): actual column values
+    /// - Error (4): completion status (may contain error or success)
+    ///
+    /// `state` changes only once the message parsed completely, so a message
+    /// cut off at a packet boundary can be parsed again from its first byte.
+    fn parse_query_message(
+        &self,
+        buf: &mut ReadBuffer,
+        caps: &Capabilities,
+        state: &mut QueryResponseState,
+    ) -> Result<()> {
+        let msg_type = buf.read_u8()?;
+        state.after_status = false;
+
+        match msg_type {
+            // Warning (15)
+            x if x == MessageType::Warning as u8 => {
+                skip_warning_info(buf)?;
+            }
+
+            // Server-side piggyback (23)
+            x if x == MessageType::ServerSidePiggyback as u8 => {
+                skip_server_side_piggyback(buf)?;
+            }
+
+            // DescribeInfo (16) - column metadata
+            x if x == MessageType::DescribeInfo as u8 => {
+                // Skip chunked bytes first
+                buf.skip_raw_bytes_chunked()?;
+                state.columns = self.parse_describe_info(buf, caps.ttc_field_version)?;
+            }
+
+            // RowHeader (6) - header info for rows
+            x if x == MessageType::RowHeader as u8 => {
+                self.parse_row_header(buf)?;
+            }
+
+            // RowData (7) - actual row values
+            x if x == MessageType::RowData as u8 => {
+                let row = self.parse_row_data_with_bitvector(
+                    buf,
+                    &state.columns,
+                    caps,
+                    state.bit_vector.as_deref(),
+                    state.previous_row_values.as_ref(),
+                )?;
+                // Store this row's values for potential duplicate copying
+                state.previous_row_values = Some(row.values().to_vec());
+                // Clear bit vector after using it (it's per-row)
+                state.bit_vector = None;
+                state.rows.push(row);
+            }
+
+            // Error (4) - completion or error
+            x if x == MessageType::Error as u8 => {
+                let (error_code, error_msg, cid, rc) =
+                    self.parse_error_info_with_rowcount(buf, caps.ttc_field_version)?;
+                if error_code != 0 && error_code != 1403 {
+                    // 1403 is "no data found" which is not an error for queries
+                    return Err(Error::OracleError {
+                        code: error_code,
+                        message: error_msg.unwrap_or_default(),
+                    });
+                }
+                state.cursor_id = cid;
+                state.row_count = rc;
+                // ORA-01403 marks the end of the cursor; without it more rows
+                // remain to fetch (python-oracledb `_more_rows_to_fetch`).
+                state.more_rows = error_code == 0;
+                state.end_of_response = true;
+            }
+
+            // Parameter (8) - return parameters
+            x if x == MessageType::Parameter as u8 => {
+                self.parse_return_parameters(buf)?;
+            }
+
+            // Status (9) - call status
+            x if x == MessageType::Status as u8 => {
+                // Read call status and end-to-end seq number
+                let _call_status = buf.read_ub4()?;
+                let _end_to_end_seq = buf.read_ub2()?;
+                // Ends the response only when nothing follows it (servers
+                // without end-of-response support).
+                state.after_status = true;
+            }
+
+            // BitVector (21) - column presence bitmap for sparse results
+            // Bit=1 means actual data is sent, bit=0 means duplicate from previous row
+            x if x == MessageType::BitVector as u8 => {
+                // Read num columns sent
+                let _num_columns_sent = buf.read_ub2()?;
+                // Read bit vector (1 byte per 8 columns, rounded up)
+                let num_bytes = (state.columns.len() + 7) / 8;
+                if num_bytes > 0 {
+                    state.bit_vector = Some(buf.read_bytes_vec(num_bytes)?);
+                }
+            }
+
+            // EndOfResponse (29)
+            x if x == MessageType::EndOfResponse as u8 => {
+                state.end_of_response = true;
+            }
+
+            _ => {
+                // Unknown message type - stop to avoid parsing errors
+                state.stopped = true;
+            }
+        }
+        Ok(())
     }
 
     /// Parse a PL/SQL response containing OUT parameter values
@@ -5537,6 +5676,130 @@ fn skip_server_side_piggyback(buf: &mut ReadBuffer) -> Result<()> {
     Ok(())
 }
 
+// =============================================================================
+// Responses spanning several TNS packets (local patch, PATCHES.md #4)
+// =============================================================================
+
+/// Progress of parsing a query (execute) response that may span several TNS
+/// packets.
+struct QueryResponseState {
+    /// Offset in the payload of the first message not parsed yet.
+    pos: usize,
+    columns: Vec<ColumnInfo>,
+    rows: Vec<Row>,
+    cursor_id: u16,
+    row_count: u64,
+    /// Duplicate-column bit vector for the next row: when Some, bit=1 means the
+    /// column's data is sent, bit=0 means it repeats the previous row's value.
+    bit_vector: Option<Vec<u8>>,
+    /// Previous row values for copying duplicates.
+    previous_row_values: Option<Vec<Value>>,
+    /// The cursor holds rows not fetched yet.
+    more_rows: bool,
+    /// The completion (Error) or end-of-response message was parsed.
+    end_of_response: bool,
+    /// The last message parsed was a call status.
+    after_status: bool,
+    /// An unknown message type stopped parsing.
+    stopped: bool,
+}
+
+impl QueryResponseState {
+    fn new(known_columns: &[ColumnInfo]) -> Self {
+        Self {
+            pos: 2, // data flags
+            columns: known_columns.to_vec(),
+            rows: Vec::new(),
+            cursor_id: 0,
+            row_count: 0,
+            bit_vector: None,
+            previous_row_values: None,
+            more_rows: false,
+            end_of_response: false,
+            after_status: false,
+            stopped: false,
+        }
+    }
+
+    /// Whether the whole response has been parsed. A call status ends a
+    /// response only when nothing follows it (servers without end-of-response
+    /// support end some calls that way, python-oracledb `_process_message`).
+    fn is_complete(&self, payload_len: usize) -> bool {
+        self.end_of_response || self.stopped || (self.after_status && self.pos >= payload_len)
+    }
+
+    fn into_result(self) -> QueryResult {
+        QueryResult {
+            columns: self.columns,
+            rows: self.rows,
+            rows_affected: self.row_count,
+            has_more_rows: self.more_rows,
+            cursor_id: self.cursor_id,
+        }
+    }
+}
+
+/// Progress of parsing a fetch response that may span several TNS packets.
+struct FetchResponseState {
+    /// Offset in the payload of the first message not parsed yet.
+    pos: usize,
+    rows: Vec<Row>,
+    bit_vector: Option<Vec<u8>>,
+    previous_row_values: Option<Vec<Value>>,
+    /// The cursor holds rows not fetched yet.
+    more_rows: bool,
+    /// An Error, Status, end-of-response or unknown message ended the response.
+    ended: bool,
+}
+
+impl FetchResponseState {
+    fn new() -> Self {
+        Self {
+            pos: 2, // data flags
+            rows: Vec::new(),
+            bit_vector: None,
+            previous_row_values: None,
+            more_rows: false,
+            ended: false,
+        }
+    }
+
+    fn into_result(self, columns: &[ColumnInfo]) -> QueryResult {
+        QueryResult {
+            columns: columns.to_vec(),
+            rows: self.rows,
+            rows_affected: 0,
+            has_more_rows: self.more_rows,
+            cursor_id: 0,
+        }
+    }
+}
+
+/// A further packet of a response that spans several TNS packets.
+enum ResponsePacket {
+    /// A DATA packet, whose message bytes were appended to the payload; `true`
+    /// when it carries the end-of-response (or EOF) data flag.
+    Data(bool),
+    /// A MARKER packet: the server broke off the call; the error follows the
+    /// reset handshake.
+    Marker,
+}
+
+/// Whether a DATA packet (header included) ends its response: end-of-response
+/// or EOF data flag, or the lone end-of-response message (python-oracledb
+/// `Packet.has_end_of_response`).
+fn data_packet_ends_response(packet: &[u8]) -> bool {
+    use crate::constants::data_flags;
+
+    if packet.len() < PACKET_HEADER_SIZE + 2 {
+        return false;
+    }
+    let flags = u16::from_be_bytes([packet[PACKET_HEADER_SIZE], packet[PACKET_HEADER_SIZE + 1]]);
+    (flags & (data_flags::END_OF_RESPONSE | data_flags::EOF)) != 0
+        || (packet.len() == PACKET_HEADER_SIZE + 3
+            && packet[PACKET_HEADER_SIZE + 2] == MessageType::EndOfResponse as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5784,5 +6047,213 @@ mod ttc_message_tests {
         let payload = [0x63u8, 0, 0];
         let mut buf = ReadBuffer::from_slice(&payload);
         assert!(skip_server_side_piggyback(&mut buf).is_err());
+    }
+
+    // -------------------------------------------------------------------------
+    // Responses spanning several TNS packets (PATCHES.md #4)
+    // -------------------------------------------------------------------------
+
+    /// A connection that is never connected: enough for the parse methods.
+    fn offline_connection() -> Connection {
+        Connection {
+            inner: Arc::new(Mutex::new(ConnectionInner::new_with_cache(0))),
+            config: Config::new("localhost", 1521, "TEST", "user", "password"),
+            closed: AtomicBool::new(false),
+            id: 0,
+        }
+    }
+
+    /// Capabilities of a 19c server (no 20c+ error-info fields).
+    fn caps_19c() -> Capabilities {
+        Capabilities {
+            ttc_field_version: 12,
+            ..Capabilities::default()
+        }
+    }
+
+    /// RowData message with one short VARCHAR value.
+    fn row_data(value: &str) -> Vec<u8> {
+        let mut out = vec![MessageType::RowData as u8, value.len() as u8];
+        out.extend(value.as_bytes());
+        out
+    }
+
+    /// Error (completion) message as a 19c server sends it.
+    fn error_info(error_code: u32, cursor_id: u16, row_count: u32) -> Vec<u8> {
+        let mut out = vec![MessageType::Error as u8];
+        out.extend(ub4(0)); // end of call status
+        out.extend(ub2(0)); // end-to-end seq#
+        out.extend(ub4(0)); // current row number
+        out.extend(ub2(0)); // error number
+        out.extend(ub2(0)); // array elem error
+        out.extend(ub2(0)); // array elem error
+        out.extend(ub2(cursor_id));
+        out.extend(ub2(0)); // error position
+        out.extend([0u8; 6]); // sql type, fatal, flags, cursor options, UPI, flags
+        out.extend(ub4(0)); // rowid: rba
+        out.extend(ub2(0)); // rowid: partition id
+        out.push(0); // rowid: skipped byte
+        out.extend(ub4(0)); // rowid: block number
+        out.extend(ub2(0)); // rowid: slot number
+        out.extend(ub4(0)); // OS error
+        out.extend([0u8; 2]); // statement number, call number
+        out.extend(ub2(0)); // padding
+        out.extend(ub4(0)); // success iters
+        out.extend(ub4(0)); // oerrdd
+        out.extend(ub2(0)); // batch error codes
+        out.extend(ub4(0)); // batch error offsets
+        out.extend(ub2(0)); // batch error messages
+        out.extend(ub4(error_code));
+        out.extend(ub4(row_count)); // UB8, same encoding for small values
+        if error_code != 0 {
+            let msg = format!("ORA-{error_code:05}: message");
+            out.push(msg.len() as u8);
+            out.extend(msg.as_bytes());
+        }
+        out
+    }
+
+    /// Data flags, then the given messages.
+    fn response(messages: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0u8, 0u8];
+        for m in messages {
+            out.extend(m);
+        }
+        out
+    }
+
+    fn varchar_columns() -> Vec<ColumnInfo> {
+        vec![ColumnInfo::new("NAME", OracleType::Varchar)]
+    }
+
+    fn row_texts(result: &QueryResult) -> Vec<String> {
+        result
+            .rows
+            .iter()
+            .map(|r| r.get(0).and_then(|v| v.as_str()).unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn query_response_cut_at_any_byte_resumes_once_the_rest_arrives() {
+        let conn = offline_connection();
+        let caps = caps_19c();
+        let columns = varchar_columns();
+        let full = response(&[
+            row_data("alpha"),
+            row_data("beta"),
+            row_data("gamma"),
+            error_info(0, 7, 3),
+        ]);
+
+        for cut in 2..full.len() {
+            let mut state = QueryResponseState::new(&columns);
+            match conn.parse_query_messages(&full[..cut], &caps, &mut state) {
+                Ok(()) => assert!(!state.is_complete(cut), "complete at cut {cut}"),
+                Err(Error::BufferUnderflow { .. }) => {}
+                Err(e) => panic!("cut {cut}: {e}"),
+            }
+            // The next packet arrives: parsing resumes where it stopped.
+            conn.parse_query_messages(&full, &caps, &mut state).unwrap();
+            assert!(state.is_complete(full.len()), "incomplete after cut {cut}");
+            let result = state.into_result();
+            assert_eq!(row_texts(&result), ["alpha", "beta", "gamma"], "cut {cut}");
+            assert_eq!(result.cursor_id, 7);
+            // Completion without ORA-01403: the cursor holds more rows.
+            assert!(result.has_more_rows);
+        }
+    }
+
+    #[test]
+    fn query_response_ending_with_no_data_found_has_no_more_rows() {
+        let conn = offline_connection();
+        let payload = response(&[row_data("only"), error_info(1403, 3, 1)]);
+        let result = conn
+            .parse_query_response_with_columns(&payload, &caps_19c(), &varchar_columns())
+            .unwrap();
+        assert_eq!(row_texts(&result), ["only"]);
+        assert!(!result.has_more_rows);
+    }
+
+    #[test]
+    fn query_response_with_oracle_error_fails() {
+        let conn = offline_connection();
+        let payload = response(&[error_info(942, 0, 0)]);
+        let err = conn
+            .parse_query_response_with_columns(&payload, &caps_19c(), &varchar_columns())
+            .unwrap_err();
+        assert!(matches!(err, Error::OracleError { code: 942, .. }));
+    }
+
+    #[test]
+    fn query_response_ending_with_call_status_is_complete() {
+        let conn = offline_connection();
+        let mut status = vec![MessageType::Status as u8];
+        status.extend(ub4(0));
+        status.extend(ub2(0));
+        let payload = response(&[status]);
+        let mut state = QueryResponseState::new(&[]);
+        conn.parse_query_messages(&payload, &caps_19c(), &mut state).unwrap();
+        assert!(state.is_complete(payload.len()));
+    }
+
+    #[test]
+    fn fetch_response_cut_at_any_byte_resumes_once_the_rest_arrives() {
+        let conn = offline_connection();
+        let caps = caps_19c();
+        let columns = varchar_columns();
+        let full = response(&[row_data("x"), row_data("y"), error_info(1403, 7, 2)]);
+
+        for cut in 2..full.len() {
+            let mut state = FetchResponseState::new();
+            match conn.parse_fetch_messages(&full[..cut], &columns, &caps, &mut state) {
+                Ok(()) => assert!(!state.ended, "ended at cut {cut}"),
+                Err(Error::BufferUnderflow { .. }) => {}
+                Err(e) => panic!("cut {cut}: {e}"),
+            }
+            conn.parse_fetch_messages(&full, &columns, &caps, &mut state).unwrap();
+            assert!(state.ended, "not ended after cut {cut}");
+            let result = state.into_result(&columns);
+            assert_eq!(row_texts(&result), ["x", "y"], "cut {cut}");
+            // ORA-01403: the cursor is exhausted.
+            assert!(!result.has_more_rows);
+        }
+    }
+
+    #[test]
+    fn fetch_response_without_no_data_found_has_more_rows() {
+        let conn = offline_connection();
+        let caps = caps_19c();
+        let columns = varchar_columns();
+        let payload = response(&[row_data("x"), error_info(0, 7, 1)]);
+        let mut state = FetchResponseState::new();
+        conn.parse_fetch_messages(&payload, &columns, &caps, &mut state).unwrap();
+        assert!(state.ended);
+        assert!(state.into_result(&columns).has_more_rows);
+    }
+
+    /// DATA packet (8-byte header, small-SDU length) with the given data flags
+    /// and message bytes.
+    fn data_packet(flags: u16, body: &[u8]) -> Vec<u8> {
+        let len = (PACKET_HEADER_SIZE + 2 + body.len()) as u16;
+        let mut out = Vec::new();
+        out.extend(len.to_be_bytes());
+        out.extend([0, 0, PacketType::Data as u8, 0, 0, 0]);
+        out.extend(flags.to_be_bytes());
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn end_of_response_is_read_from_data_flags_or_lone_message() {
+        use crate::constants::data_flags;
+
+        assert!(!data_packet_ends_response(&data_packet(0, &[MessageType::RowData as u8, 0])));
+        assert!(data_packet_ends_response(&data_packet(data_flags::END_OF_RESPONSE, &[1])));
+        assert!(data_packet_ends_response(&data_packet(data_flags::EOF, &[])));
+        assert!(data_packet_ends_response(&data_packet(
+            0,
+            &[MessageType::EndOfResponse as u8]
+        )));
     }
 }

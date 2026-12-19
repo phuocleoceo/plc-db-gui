@@ -1,19 +1,21 @@
 use crate::{
-    annotate_columns, empty_query_result, group_cached_tables, trim_page_sentinel, StructureCache,
+    apply_page_structure, build_cell_inspector_payload, empty_query_result, full_cell_sql,
+    group_cached_tables, take_single_cell, trim_page_sentinel, StructureCache,
 };
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use plc_db_core::{
-    CachedColumnMeta, ColumnDef, ColumnMeta, ConnectionConfig, ConnectionTestResult, CountMode,
-    DatabaseEngine, DatabaseInfo, DbDriver, DbError, DbResult, DbSession, DbValue, ExplainResult,
-    FetchLimits, ForeignKeyDef, IndexDef, PrimaryKeyDef, QueryResult, SchemaCache, SchemaInfo,
-    SslMode, TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary,
-    LARGE_CELL_PREVIEW_BYTES,
+    CachedColumnMeta, CellInspectorPayload, CheckedStatement, ColumnDef, ColumnMeta,
+    ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
+    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
+    PrimaryKeyDef, QueryResult, RowLocator, SchemaCache, SchemaInfo, SslMode, TableCountResult,
+    TableDataRequest, TableKind, TableStructure, TableSummary, LARGE_CELL_PREVIEW_BYTES,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
 };
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -160,6 +162,33 @@ async fn collect_result_sets(
         }
     }
     Ok(sets.into_iter())
+}
+
+/// Runs one DML statement and returns the rows affected by THAT statement:
+/// `@@ROWCOUNT` read right after it, instead of `ExecuteResult::total()`, which
+/// also adds the `DONEINPROC` counts of triggers lacking `SET NOCOUNT ON` (U2-03).
+async fn execute_counted(client: &mut TdsClient, sql: &str) -> DbResult<u64> {
+    let batch = format!("{sql};\nSELECT CAST(@@ROWCOUNT AS BIGINT) AS plc_rowcount;");
+    let sets = client
+        .simple_query(batch)
+        .await
+        .map_err(map_tds_err)?
+        .into_results()
+        .await
+        .map_err(map_tds_err)?;
+    let count = sets
+        .last()
+        .and_then(|set| set.first())
+        .and_then(|row| row.get::<i64, _>(0))
+        .unwrap_or(0);
+    Ok(u64::try_from(count).unwrap_or(0))
+}
+
+/// `ROLLBACK TRANSACTION`, draining the response so the connection stays usable.
+async fn rollback_quietly(client: &mut TdsClient) {
+    if let Ok(stream) = client.simple_query("ROLLBACK TRANSACTION").await {
+        let _ = stream.into_results().await;
+    }
 }
 
 /// Anything that is not a plain read may change table structure.
@@ -454,12 +483,14 @@ impl DbSession for MssqlSession {
                 "SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, ORDINAL_POSITION FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = @P1 AND TABLE_NAME = @P2 ORDER BY ORDINAL_POSITION; \
                  SELECT kcu.COLUMN_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' AND tc.TABLE_SCHEMA = @P1 AND tc.TABLE_NAME = @P2; \
                  SELECT fk.name, c1.name, s2.name, t2.name, c2.name FROM sys.foreign_keys fk JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id JOIN sys.tables t1 ON fkc.parent_object_id = t1.object_id JOIN sys.schemas s1 ON t1.schema_id = s1.schema_id JOIN sys.columns c1 ON fkc.parent_object_id = c1.object_id AND fkc.parent_column_id = c1.column_id JOIN sys.tables t2 ON fkc.referenced_object_id = t2.object_id JOIN sys.schemas s2 ON t2.schema_id = s2.schema_id JOIN sys.columns c2 ON fkc.referenced_object_id = c2.object_id AND fkc.referenced_column_id = c2.column_id WHERE s1.name = @P1 AND t1.name = @P2; \
-                 SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc FROM sys.indexes i JOIN sys.tables t ON i.object_id = t.object_id JOIN sys.schemas s ON t.schema_id = s.schema_id WHERE s.name = @P1 AND t.name = @P2 AND i.name IS NOT NULL",
+                 SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc, CAST(CASE WHEN i.has_filter = 1 OR i.is_disabled = 1 OR i.is_hypothetical = 1 THEN 1 ELSE 0 END AS BIT) FROM sys.indexes i JOIN sys.tables t ON i.object_id = t.object_id JOIN sys.schemas s ON t.schema_id = s.schema_id WHERE s.name = @P1 AND t.name = @P2 AND i.name IS NOT NULL; \
+                 SELECT i.name, c.name FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id JOIN sys.tables t ON i.object_id = t.object_id JOIN sys.schemas s ON t.schema_id = s.schema_id WHERE s.name = @P1 AND t.name = @P2 AND i.name IS NOT NULL AND ic.is_included_column = 0 ORDER BY i.name, ic.key_ordinal; \
+                 SELECT TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = @P1 AND TABLE_NAME = @P2",
                 &[&target_schema, &table],
             )
             .await
             .map_err(map_tds_err)?;
-        let mut sets = collect_result_sets(sets, 4).await?;
+        let mut sets = collect_result_sets(sets, 6).await?;
         let col_rows = sets.next().unwrap_or_default();
 
         let pk_rows = sets.next().unwrap_or_default();
@@ -506,17 +537,40 @@ impl DbSession for MssqlSession {
             .collect();
 
         let idx_rows = sets.next().unwrap_or_default();
+        let idx_col_rows = sets.next().unwrap_or_default();
+        let type_rows = sets.next().unwrap_or_default();
 
+        // Key columns (no INCLUDE columns) in key order, per index name.
+        let mut idx_cols: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for r in idx_col_rows {
+            if let (Some(idx), Some(col)) = (r.get::<&str, _>(0), r.get::<&str, _>(1)) {
+                idx_cols
+                    .entry(idx.to_string())
+                    .or_default()
+                    .push(col.to_string());
+            }
+        }
         let indexes: Vec<IndexDef> = idx_rows
             .into_iter()
-            .map(|r| IndexDef {
-                name: r.get::<&str, _>(0).unwrap_or_default().to_string(),
-                columns: vec![],
-                is_unique: r.get::<bool, _>(1).unwrap_or(false),
-                is_primary: r.get::<bool, _>(2).unwrap_or(false),
-                index_type: r.get::<&str, _>(3).map(ToString::to_string),
+            .map(|r| {
+                let name = r.get::<&str, _>(0).unwrap_or_default().to_string();
+                IndexDef {
+                    columns: idx_cols.remove(&name).unwrap_or_default(),
+                    name,
+                    is_unique: r.get::<bool, _>(1).unwrap_or(false),
+                    is_primary: r.get::<bool, _>(2).unwrap_or(false),
+                    index_type: r.get::<&str, _>(3).map(ToString::to_string),
+                    // Filtered, disabled or hypothetical indexes never identify rows.
+                    is_partial: r.get::<bool, _>(4).unwrap_or(true),
+                }
             })
             .collect();
+        // Anything but a base table found in the catalog (views, or an object
+        // the lookup did not find) is read-only.
+        let kind = match type_rows.first().and_then(|r| r.get::<&str, _>(0)) {
+            Some("BASE TABLE") => TableKind::Table,
+            _ => TableKind::View,
+        };
 
         let primary_key = if pk_cols.is_empty() {
             None
@@ -530,7 +584,7 @@ impl DbSession for MssqlSession {
         Ok(TableStructure {
             schema: Some(target_schema.to_string()),
             name: table.to_string(),
-            kind: TableKind::Table,
+            kind,
             columns,
             primary_key,
             foreign_keys,
@@ -538,6 +592,8 @@ impl DbSession for MssqlSession {
             unique_constraints: vec![],
             triggers: vec![],
             comment: None,
+            // `%%physloc%%` is undocumented: tables without a key match by value.
+            hidden_row_id: None,
         })
     }
 
@@ -678,6 +734,10 @@ impl DbSession for MssqlSession {
                                 has_more: current_has_more,
                                 message: None,
                                 result_id: None,
+                                row_identity_mode: None,
+                                row_identity_columns: vec![],
+                                row_locators: None,
+                                metadata_warning: None,
                             });
                             current_has_more = false;
                         }
@@ -718,6 +778,10 @@ impl DbSession for MssqlSession {
                     has_more: current_has_more,
                     message: None,
                     result_id: None,
+                    row_identity_mode: None,
+                    row_identity_columns: vec![],
+                    row_locators: None,
+                    metadata_warning: None,
                 });
             }
 
@@ -732,6 +796,10 @@ impl DbSession for MssqlSession {
                     has_more: false,
                     message: Some("Command completed successfully".into()),
                     result_id: None,
+                    row_identity_mode: None,
+                    row_identity_columns: vec![],
+                    row_locators: None,
+                    metadata_warning: None,
                 });
             }
             Ok::<Vec<QueryResult>, DbError>(out)
@@ -762,9 +830,9 @@ impl DbSession for MssqlSession {
         }
     }
 
-    async fn execute_transaction(
+    async fn execute_checked_transaction(
         &self,
-        statements: &[String],
+        statements: &[CheckedStatement],
         _cancel: CancellationToken,
     ) -> DbResult<u64> {
         if self.read_only {
@@ -782,12 +850,32 @@ impl DbSession for MssqlSession {
             .map_err(map_tds_err)?;
 
         let mut total = 0u64;
-        for sql in statements {
-            match client.execute(sql, &[]).await {
-                Ok(res) => total += res.total(),
+        for (idx, stmt) in statements.iter().enumerate() {
+            let outcome = match stmt.expected_rows {
+                Some(_) => execute_counted(client, &stmt.sql).await,
+                None => client
+                    .execute(stmt.sql.as_str(), &[])
+                    .await
+                    .map(|res| res.total())
+                    .map_err(map_tds_err),
+            };
+            match outcome {
+                Ok(n) => {
+                    if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
+                        rollback_quietly(client).await;
+                        return Err(DbError::affected_rows_mismatch(
+                            idx,
+                            stmt.row_key.clone(),
+                            expected,
+                            n,
+                            &stmt.sql,
+                        ));
+                    }
+                    total += n;
+                }
                 Err(err) => {
-                    let _ = client.simple_query("ROLLBACK TRANSACTION").await;
-                    return Err(map_tds_err(err));
+                    rollback_quietly(client).await;
+                    return Err(err);
                 }
             }
         }
@@ -879,13 +967,11 @@ impl DbSession for MssqlSession {
         let mut page = results.pop().unwrap_or_else(empty_query_result);
         trim_page_sentinel(&mut page, request.limit);
 
-        // PK / FK annotations make the grid editable (they were never set for MSSQL).
-        if let Ok(structure) = self
+        // PK / FK annotations and the row identity make the grid editable.
+        let structure = self
             .cached_table_structure(request.schema.as_deref(), &request.table)
-            .await
-        {
-            annotate_columns(&mut page.columns, &structure, true);
-        }
+            .await;
+        apply_page_structure(&mut page, &structure, true, false, &request.table);
 
         let effective_mode = match request.count_mode {
             CountMode::None if request.include_total_count => CountMode::Estimated,
@@ -997,6 +1083,29 @@ impl DbSession for MssqlSession {
                 })
             }
         }
+    }
+
+    async fn fetch_full_cell(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        column: &str,
+        locator: &RowLocator,
+    ) -> DbResult<CellInspectorPayload> {
+        let sql = full_cell_sql(schema, table, column, locator, SqlDialect::Mssql)?;
+        let mut results = self
+            .execute_statement(
+                &sql,
+                CancellationToken::new(),
+                FetchLimits {
+                    max_rows: Some(2),
+                    full_values: true,
+                },
+            )
+            .await?;
+        let rows = results.pop().map(|r| r.rows).unwrap_or_default();
+        let val = take_single_cell(rows)?;
+        Ok(build_cell_inspector_payload(column, val))
     }
 
     async fn explain(&self, sql: &str, cancel: CancellationToken) -> DbResult<ExplainResult> {

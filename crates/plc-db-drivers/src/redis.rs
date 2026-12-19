@@ -294,6 +294,7 @@ impl DbSession for RedisSession {
             unique_constraints: vec![],
             triggers: vec![],
             comment: None,
+            hidden_row_id: None,
         })
     }
 
@@ -354,6 +355,10 @@ impl DbSession for RedisSession {
             has_more: false,
             message: None,
             result_id: None,
+            row_identity_mode: None,
+            row_identity_columns: vec![],
+            row_locators: None,
+            metadata_warning: None,
         }])
     }
 
