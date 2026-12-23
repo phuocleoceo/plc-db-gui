@@ -172,7 +172,13 @@ export function ConnectionModal() {
     setSaving(true);
     setError(null);
     try {
-      await saveConnection(form);
+      // A schema selection belongs to one database: drop it when the target changes.
+      const targetChanged =
+        editing != null &&
+        (["engine", "host", "port", "database", "connectionUri"] as const).some(
+          (key) => (editing[key] ?? null) !== (form[key] ?? null),
+        );
+      await saveConnection(targetChanged ? { ...form, visibleSchemas: null } : form);
       close();
     } catch (err) {
       setError(String(err));

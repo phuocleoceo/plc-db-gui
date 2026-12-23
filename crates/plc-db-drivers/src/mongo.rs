@@ -14,6 +14,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+/// Idle pooled connections are closed after this, unless the URI sets `maxIdleTimeMS`.
+const POOL_MAX_IDLE: Duration = Duration::from_secs(5 * 60);
+
 pub struct MongoDriver;
 
 pub struct MongoSession {
@@ -42,9 +45,15 @@ impl DbDriver for MongoDriver {
             format!("mongodb://{auth}{host}:{port}/{db}")
         };
 
-        let opts = ClientOptions::parse(&uri)
+        let mut opts = ClientOptions::parse(&uri)
             .await
             .map_err(|e| DbError::ConnectionFailed(format!("Invalid MongoDB URI: {e}")))?;
+        // One client (a connection pool) serves every database, so switching between
+        // them opens and closes nothing. The driver keeps idle sockets forever by
+        // default: drop the ones a burst of work left behind.
+        if opts.max_idle_time.is_none() {
+            opts.max_idle_time = Some(POOL_MAX_IDLE);
+        }
         // Prefer the explicit database field, then the one embedded in the URI
         // path (Atlas `mongodb+srv://…/mydb`), then `admin`.
         let default_db = config
@@ -280,16 +289,24 @@ impl DbSession for MongoSession {
         Ok(out)
     }
 
+    /// Databases take the schema level of the Object Tree (as in the MySQL driver).
     async fn list_schemas(&self, _database: Option<&str>) -> DbResult<Vec<SchemaInfo>> {
-        Ok(vec![])
+        let dbs = self.list_databases().await?;
+        Ok(dbs
+            .into_iter()
+            .map(|d| SchemaInfo {
+                name: d.name.clone(),
+                database: Some(d.name),
+            })
+            .collect())
     }
 
     async fn list_tables(
         &self,
         database: Option<&str>,
-        _schema: Option<&str>,
+        schema: Option<&str>,
     ) -> DbResult<Vec<TableSummary>> {
-        let db = database.unwrap_or(&self.default_db);
+        let db = schema.or(database).unwrap_or(&self.default_db);
         let cols = self.mongo_list_collections(db).await?;
         Ok(cols
             .into_iter()
@@ -497,7 +514,7 @@ impl DbSession for MongoSession {
 
     async fn mongo_list_collections(&self, database: &str) -> DbResult<Vec<MongoCollectionInfo>> {
         let db = self.client.database(database);
-        let names = db
+        let mut names = db
             .list_collection_names()
             .await
             .map_err(|e| DbError::QueryFailed {
@@ -506,6 +523,7 @@ impl DbSession for MongoSession {
                 col: None,
                 detail: None,
             })?;
+        names.sort_unstable();
         // Count collections concurrently (bounded) instead of one round-trip per
         // collection in sequence — on Atlas that was ~100 ms × N collections.
         let out = futures::stream::iter(names)

@@ -8,6 +8,7 @@ import {
   Edit3,
   Eye,
   FileCode2,
+  Folder,
   FolderOpen,
   Layers,
   Loader2,
@@ -28,12 +29,18 @@ import {
   type TableSummary,
 } from "../../lib/bindings";
 import { cn } from "../../lib/cn";
+import { errorText } from "../../lib/format";
 import { isModKey } from "../../lib/shortcuts";
 import { useConnectionStore } from "../../stores/useConnectionStore";
-import { useSchemaStore } from "../../stores/useSchemaStore";
+import { filterVisibleSchemas, useSchemaStore } from "../../stores/useSchemaStore";
 import { useTransactionStore } from "../../stores/useTransactionStore";
 import { useUiStore } from "../../stores/useUiStore";
 import { useWorkspaceStore } from "../../stores/useWorkspaceStore";
+import {
+  schemaNoun,
+  SchemaPickerModal,
+  type SchemaPickerTarget,
+} from "../Modals/SchemaPickerModal";
 import { Badge, Button, Input } from "../ui/primitives";
 
 type FlatTreeNode =
@@ -48,6 +55,8 @@ type FlatTreeNode =
       session?: ActiveSessionInfo;
       isConnecting: boolean;
       expanded: boolean;
+      /** Shown / existing schemas; null when there is nothing to choose from. */
+      schemaCounts: { shown: number; total: number } | null;
     }
   | {
       id: string;
@@ -117,6 +126,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
   const listRef = useRef<HTMLDivElement>(null);
   /** Node under the last right-click; one list-level context menu serves every row. */
   const [contextNode, setContextNode] = useState<FlatTreeNode | null>(null);
+  const [schemaPicker, setSchemaPicker] = useState<SchemaPickerTarget | null>(null);
 
   const connections = useConnectionStore((s) => s.connections);
   const activeSessions = useConnectionStore((s) => s.activeSessions);
@@ -129,8 +139,10 @@ export const ObjectTree = React.memo(function ObjectTree() {
   const schemaBySession = useSchemaStore((s) => s.bySession);
   const loadSessionMetadata = useSchemaStore((s) => s.loadSessionMetadata);
   const loadTablesForSchema = useSchemaStore((s) => s.loadTablesForSchema);
+  const clearSchemaSession = useSchemaStore((s) => s.clearSession);
 
   const openTableTab = useWorkspaceStore((s) => s.openTableTab);
+  const openCollectionTab = useWorkspaceStore((s) => s.openCollectionTab);
   const openStructureTab = useWorkspaceStore((s) => s.openStructureTab);
   const openQueryTab = useWorkspaceStore((s) => s.openQueryTab);
   const openTab = useWorkspaceStore((s) => s.openTab);
@@ -170,17 +182,24 @@ export const ObjectTree = React.memo(function ObjectTree() {
 
     for (const conn of sortedConnections) {
       const session = sessionByConnId.get(conn.id);
-      const isConnecting = Boolean(connectingIds[conn.id]);
       const isExpanded = Boolean(expandedConnIds[conn.id]);
       const connNodeId = `conn:${conn.id}`;
 
       const meta = session ? schemaBySession[session.sessionId] : undefined;
+      const shownSchemas = filterVisibleSchemas(meta?.schemas ?? [], conn.visibleSchemas);
+      const totalSchemas = meta?.schemas.length ?? 0;
+      // MongoDB always has a database level, so it never shows the "default" node: the
+      // connection row spins until its databases arrive.
+      const isMongo = conn.engine === "mongoDb";
+      const isConnecting =
+        Boolean(connectingIds[conn.id]) ||
+        (isMongo && Boolean(meta?.loading) && totalSchemas === 0);
       const connMatches = fuzzyMatchLower(conn.name.toLowerCase(), needle);
 
       const childNodes: FlatTreeNode[] = [];
       if (session && isExpanded && meta) {
         const schemaNames =
-          meta.schemas.length > 0 ? meta.schemas.map((s) => s.name) : ["default"];
+          totalSchemas > 0 || isMongo ? shownSchemas.map((s) => s.name) : ["default"];
 
         for (const schemaName of schemaNames) {
           const schemaKey = `${session.sessionId}:${schemaName}`;
@@ -251,6 +270,10 @@ export const ObjectTree = React.memo(function ObjectTree() {
         session,
         isConnecting,
         expanded: isExpanded,
+        schemaCounts:
+          totalSchemas > 1 || shownSchemas.length < totalSchemas
+            ? { shown: shownSchemas.length, total: totalSchemas }
+            : null,
       });
       for (const child of childNodes) out.push(child);
     }
@@ -278,31 +301,49 @@ export const ObjectTree = React.memo(function ObjectTree() {
     virtualizer.measure();
   }, [itemHeight, virtualizer]);
 
-  /** Focus the existing Redis/Mongo tab for this session, or open a new one. */
-  const openEngineTab = useCallback(
+  /** Focus the existing Redis tab for this session, or open a new one. */
+  const openRedisTab = useCallback(
     (conn: ConnectionConfig, sessionId: string) => {
-      const kind = conn.engine === "redis" ? "redis" : "mongo";
       const ws = useWorkspaceStore.getState();
-      const existingTab = ws.tabs.find((t) => t.kind === kind && t.sessionId === sessionId);
+      const existingTab = ws.tabs.find((t) => t.kind === "redis" && t.sessionId === sessionId);
       if (existingTab) {
         ws.setActiveTab(existingTab.id);
         return;
       }
-      openTab(
-        kind === "redis"
-          ? { kind, title: `${conn.name} (Redis)`, sessionId, connectionId: conn.id }
-          : {
-              kind,
-              title: `${conn.name} (MongoDB)`,
-              sessionId,
-              connectionId: conn.id,
-              // Only a database named in the connection settings is pre-opened;
-              // the Mongo view lists every database the user can access.
-              database: conn.database || null,
-            },
-      );
+      openTab({
+        kind: "redis",
+        title: `${conn.name} (Redis)`,
+        sessionId,
+        connectionId: conn.id,
+      });
     },
     [openTab],
+  );
+
+  /** Open a leaf: the documents of a MongoDB collection, the rows of any other table. */
+  const openTableNode = useCallback(
+    (conn: ConnectionConfig, session: ActiveSessionInfo, t: TableSummary, preview: boolean) => {
+      const target = { sessionId: session.sessionId, connectionId: conn.id, preview };
+      if (conn.engine === "mongoDb") {
+        openCollectionTab({ ...target, database: t.schema ?? "", collection: t.name });
+      } else {
+        openTableTab({ ...target, schema: t.schema ?? null, table: t.name });
+      }
+    },
+    [openCollectionTab, openTableTab],
+  );
+
+  /** Expand or collapse a connected node, loading its tree if nothing has yet. */
+  const setConnExpanded = useCallback(
+    (conn: ConnectionConfig, session: ActiveSessionInfo, expanded: boolean) => {
+      setExpandedConnIds((p) => ({ ...p, [conn.id]: expanded }));
+      // Sessions opened from the command palette or quick connect may have no metadata.
+      const loaded = useSchemaStore.getState().bySession[session.sessionId];
+      if (expanded && !loaded && conn.engine !== "redis") {
+        void loadSessionMetadata(session.sessionId);
+      }
+    },
+    [loadSessionMetadata],
   );
 
   const handleConnect = useCallback(
@@ -310,20 +351,20 @@ export const ObjectTree = React.memo(function ObjectTree() {
       const existing = sessionByConnId.get(conn.id);
       if (existing) {
         selectSession(existing.sessionId);
-        // Redis / Mongo have no table tree: their workspace is the tab itself, so a
-        // click on an already-connected node must (re)open or focus that tab.
-        if (conn.engine === "redis" || conn.engine === "mongoDb") {
-          openEngineTab(conn, existing.sessionId);
+        // Redis has no table tree: its workspace is the tab itself, so a click on an
+        // already-connected node must (re)open or focus that tab.
+        if (conn.engine === "redis") {
+          openRedisTab(conn, existing.sessionId);
         } else {
-          setExpandedConnIds((p) => ({ ...p, [conn.id]: !p[conn.id] }));
+          setConnExpanded(conn, existing, !expandedConnIds[conn.id]);
         }
         return;
       }
       try {
         const session = await connect(conn.id);
         setExpandedConnIds((p) => ({ ...p, [conn.id]: true }));
-        if (conn.engine === "redis" || conn.engine === "mongoDb") {
-          openEngineTab(conn, session.sessionId);
+        if (conn.engine === "redis") {
+          openRedisTab(conn, session.sessionId);
         } else {
           await loadSessionMetadata(session.sessionId);
           await restoreDrafts(session.sessionId, conn.id);
@@ -341,7 +382,9 @@ export const ObjectTree = React.memo(function ObjectTree() {
       sessionByConnId,
       selectSession,
       connect,
-      openEngineTab,
+      openRedisTab,
+      expandedConnIds,
+      setConnExpanded,
       loadSessionMetadata,
       restoreDrafts,
       setStatusMessage,
@@ -355,6 +398,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
     const finish = async () => {
       await disconnect(session.sessionId);
       useTransactionStore.getState().clear(session.sessionId);
+      clearSchemaSession(session.sessionId);
     };
     if (!tx?.pending) {
       await finish();
@@ -391,10 +435,18 @@ export const ObjectTree = React.memo(function ObjectTree() {
           session.sessionId,
           null,
           schemaName === "default" ? null : schemaName,
-        );
+        ).catch((err) => {
+          // Close the node again instead of spinning forever; the next click retries.
+          setExpandedSchemas((p) => ({ ...p, [schemaKey]: false }));
+          pushToast({
+            kind: "error",
+            title: `Failed to open ${schemaName}`,
+            detail: errorText(err),
+          });
+        });
       }
     },
-    [schemaBySession, loadTablesForSchema],
+    [schemaBySession, loadTablesForSchema, pushToast],
   );
 
   const handleShowDdl = async (
@@ -521,7 +573,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
         if (!current.session) {
           void handleConnect(current.conn);
         } else if (!current.expanded) {
-          setExpandedConnIds((p) => ({ ...p, [current.conn.id]: true }));
+          setConnExpanded(current.conn, current.session, true);
         } else if (activeIdx + 1 < flatNodes.length && flatNodes[activeIdx + 1].parentId === current.id) {
           setFocusedId(flatNodes[activeIdx + 1].id);
           virtualizer.scrollToIndex(activeIdx + 1, { align: "auto" });
@@ -558,7 +610,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
       } else if (current.kind === "schema") {
         handleToggleSchema(current.session, current.schemaName, current.expanded);
       } else if (current.kind === "table") {
-        if (isModKey(e)) {
+        if (isModKey(e) && current.conn.engine !== "mongoDb") {
           openStructureTab({
             sessionId: current.session.sessionId,
             connectionId: current.conn.id,
@@ -566,13 +618,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
             table: current.table.name,
           });
         } else {
-          openTableTab({
-            sessionId: current.session.sessionId,
-            connectionId: current.conn.id,
-            schema: current.table.schema ?? null,
-            table: current.table.name,
-            preview: false,
-          });
+          openTableNode(current.conn, current.session, current.table, false);
         }
       }
       return;
@@ -613,7 +659,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
 
   const renderContextMenuItems = (node: FlatTreeNode) => {
     if (node.kind === "connection") {
-      const { conn, session } = node;
+      const { conn, session, schemaCounts } = node;
       return (
         <>
           {!session ? (
@@ -636,7 +682,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
                 className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
               >
                 <FileCode2 className="h-3.5 w-3.5 text-primary" />
-                New SQL Query
+                {conn.engine === "mongoDb" ? "New Command (JSON)" : "New SQL Query"}
               </ContextMenu.Item>
               <ContextMenu.Item
                 onSelect={() => void loadSessionMetadata(session.sessionId, true)}
@@ -645,18 +691,29 @@ export const ObjectTree = React.memo(function ObjectTree() {
                 <RefreshCw className="h-3.5 w-3.5" />
                 Refresh Metadata
               </ContextMenu.Item>
-              <ContextMenu.Item
-                onSelect={() =>
-                  openImportExportModal({
-                    mode: "sqlFile",
-                    sessionId: session.sessionId,
-                  })
-                }
-                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-                Run SQL File (Stream)
-              </ContextMenu.Item>
+              {schemaCounts && (
+                <ContextMenu.Item
+                  onSelect={() => setSchemaPicker({ conn, session })}
+                  className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  Choose {schemaNoun(conn, true)}...
+                </ContextMenu.Item>
+              )}
+              {conn.engine !== "mongoDb" && (
+                <ContextMenu.Item
+                  onSelect={() =>
+                    openImportExportModal({
+                      mode: "sqlFile",
+                      sessionId: session.sessionId,
+                    })
+                  }
+                  className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  Run SQL File (Stream)
+                </ContextMenu.Item>
+              )}
               <ContextMenu.Item
                 onSelect={() => void handleDisconnect(conn, session)}
                 className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
@@ -686,18 +743,28 @@ export const ObjectTree = React.memo(function ObjectTree() {
     }
     if (node.kind === "table") {
       const { conn, session, table: t } = node;
+      if (conn.engine === "mongoDb") {
+        return (
+          <>
+            <ContextMenu.Item
+              onSelect={() => openTableNode(conn, session, t, false)}
+              className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
+            >
+              Open Documents
+            </ContextMenu.Item>
+            <ContextMenu.Item
+              onSelect={() => void navigator.clipboard.writeText(t.name)}
+              className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
+            >
+              Copy Name
+            </ContextMenu.Item>
+          </>
+        );
+      }
       return (
         <>
           <ContextMenu.Item
-            onSelect={() =>
-              openTableTab({
-                sessionId: session.sessionId,
-                connectionId: conn.id,
-                schema: t.schema ?? null,
-                table: t.name,
-                preview: false,
-              })
-            }
+            onSelect={() => openTableNode(conn, session, t, false)}
             className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
           >
             Select Top 100
@@ -857,7 +924,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
                   const isFocused = node.id === focusedId;
 
                   if (node.kind === "connection") {
-                    const { conn, session, isConnecting, expanded } = node;
+                    const { conn, session, isConnecting, expanded, schemaCounts } = node;
                     return (
                       <div
                         key={node.id}
@@ -866,6 +933,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
                         aria-level={1}
                         aria-expanded={session ? expanded : undefined}
                         aria-selected={isFocused}
+                        className="flex items-center gap-0.5"
                         style={{
                           position: "absolute",
                           top: 0,
@@ -882,7 +950,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
                             void handleConnect(conn);
                           }}
                           className={cn(
-                            "flex h-full w-full items-center justify-between gap-1 rounded px-1.5 text-left hover:bg-surface-muted focus-visible:ring-2 focus-visible:ring-primary/50",
+                            "flex h-full min-w-0 flex-1 items-center justify-between gap-1 rounded px-1.5 text-left hover:bg-surface-muted focus-visible:ring-2 focus-visible:ring-primary/50",
                             session && "font-medium text-foreground",
                             isFocused && "bg-primary/15 text-foreground",
                           )}
@@ -919,6 +987,22 @@ export const ObjectTree = React.memo(function ObjectTree() {
                             </Badge>
                           </span>
                         </button>
+                        {session && schemaCounts && (
+                          <button
+                            type="button"
+                            onClick={() => setSchemaPicker({ conn, session })}
+                            onKeyDown={(e) => {
+                              // Activates this button, not the focused tree node.
+                              if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+                            }}
+                            title={`Showing ${schemaCounts.shown} of ${schemaCounts.total} ${schemaNoun(conn, true).toLowerCase()}. Click to choose.`}
+                            aria-label={`Choose ${schemaNoun(conn, true).toLowerCase()} of ${conn.name}`}
+                            className="flex h-full shrink-0 items-center gap-0.5 rounded px-1 text-[10px] text-muted hover:bg-surface-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/50"
+                          >
+                            <Layers className="h-3 w-3" />
+                            {schemaCounts.shown}/{schemaCounts.total}
+                          </button>
+                        )}
                       </div>
                     );
                   }
@@ -957,7 +1041,11 @@ export const ObjectTree = React.memo(function ObjectTree() {
                           ) : (
                             <ChevronRight className="h-3 w-3 shrink-0" />
                           )}
-                          <Layers className="h-3 w-3 shrink-0 text-primary/80" />
+                          {node.conn.engine === "mongoDb" ? (
+                            <Database className="h-3 w-3 shrink-0 text-emerald-500" />
+                          ) : (
+                            <Layers className="h-3 w-3 shrink-0 text-primary/80" />
+                          )}
                           <span className="truncate">{node.label}</span>
                           {node.tablesLoaded ? (
                             <span className="ml-auto text-[10px] opacity-75">{node.tableCount}</span>
@@ -993,36 +1081,31 @@ export const ObjectTree = React.memo(function ObjectTree() {
                         onClick={() => {
                           setFocusedId(node.id);
                           // U-41: Single-click opens as preview tab (VS Code style)
-                          openTableTab({
-                            sessionId: session.sessionId,
-                            connectionId: conn.id,
-                            schema: t.schema ?? null,
-                            table: t.name,
-                            preview: true,
-                          });
+                          openTableNode(conn, session, t, true);
                         }}
                         onDoubleClick={() => {
                           setFocusedId(node.id);
                           // U-41: Double-click pins the tab
-                          openTableTab({
-                            sessionId: session.sessionId,
-                            connectionId: conn.id,
-                            schema: t.schema ?? null,
-                            table: t.name,
-                            preview: false,
-                          });
+                          openTableNode(conn, session, t, false);
                         }}
                         className={cn(
                           "flex h-full w-full items-center gap-1.5 rounded px-1.5 text-left text-foreground/90 hover:bg-surface-muted focus-visible:ring-2 focus-visible:ring-primary/50",
                           isFocused && "bg-primary/15 text-foreground font-medium",
                         )}
                       >
-                        {t.kind === "view" || t.kind === "materializedView" ? (
+                        {t.kind === "collection" ? (
+                          <Folder className="h-3 w-3 shrink-0 text-amber-500" />
+                        ) : t.kind === "view" || t.kind === "materializedView" ? (
                           <Eye className="h-3 w-3 shrink-0 text-sky-500" />
                         ) : (
                           <Table2 className="h-3 w-3 shrink-0 text-muted" />
                         )}
                         <span className="truncate">{t.name}</span>
+                        {t.kind === "collection" && t.rowCountEstimate != null && (
+                          <span className="ml-auto shrink-0 text-[10px] text-muted">
+                            {t.rowCountEstimate.toLocaleString()}
+                          </span>
+                        )}
                       </button>
                     </div>
                   );
@@ -1038,6 +1121,8 @@ export const ObjectTree = React.memo(function ObjectTree() {
           </ContextMenu.Root>
         )}
       </div>
+
+      <SchemaPickerModal target={schemaPicker} onClose={() => setSchemaPicker(null)} />
     </div>
   );
 });

@@ -232,3 +232,8 @@ export function formatGridSelection(
         .join("\n");
   }
 }
+
+/** Message of a failed command (`ErrorPayload`) or any other thrown value. */
+export function errorText(err: unknown): string {
+  return typeof err === "object" && err && "message" in err ? String(err.message) : String(err);
+}

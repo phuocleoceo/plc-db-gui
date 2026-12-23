@@ -10,7 +10,11 @@
 //! - catalog queries use bind variables, so their SQL text never changes and the
 //!   statement cache reuses the parsed server cursor;
 //! - table structure is cached (60 s) for grid annotations; counts use optimizer
-//!   statistics (`NUM_ROWS`) instead of `COUNT(*)` on every page.
+//!   statistics (`NUM_ROWS`) instead of `COUNT(*)` on every page;
+//! - the login user's own objects are read through USER_* views, which skip the
+//!   per-object privilege checks of ALL_*;
+//! - a metadata refresh compares `LAST_DDL_TIME` per object and reloads only
+//!   changed tables; the schema cache covers just the visible schemas.
 //!
 //! `oracle-rs` never sends cursor-close messages, so every distinct SQL text leaves
 //! a cursor open server-side (ORA-01000 after `open_cursors`, default 300). The
@@ -39,8 +43,8 @@ use plc_db_core::{
     TransactionState, TruncatedKind, UniqueConstraintDef,
 };
 use plc_db_sql::{
-    build_count_sql, build_estimated_count_sql, build_oracle_select_page_sql_bound,
-    build_select_page_sql_with_keyset, is_oracle_plsql_block, SqlDialect,
+    build_count_sql, build_oracle_select_page_sql_bound, build_select_page_sql_with_keyset,
+    is_oracle_plsql_block, SqlDialect,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -55,6 +59,11 @@ const FETCH_BATCH: usize = 2_000;
 /// Reconnect (when no transaction is pending) after this many distinct SQL texts,
 /// well below Oracle's default `open_cursors` = 300.
 const CURSOR_RECYCLE_THRESHOLD: usize = 200;
+/// Session data unit requested at connect (default 8 KB): large results take fewer
+/// packets. The server lowers it to its own limit.
+const SESSION_DATA_UNIT: u32 = 32_767;
+/// Owners per `OWNER IN (…)` list (Oracle allows at most 1000 expressions).
+const OWNERS_PER_QUERY: usize = 200;
 /// Parsed statements kept per connection (catalog + recent user queries).
 const STATEMENT_CACHE_SIZE: usize = 50;
 
@@ -123,6 +132,7 @@ async fn open_connection(config: &ConnectionConfig) -> DbResult<Connection> {
         Config::new(host, port, service, user, password)
     }
     .with_statement_cache_size(STATEMENT_CACHE_SIZE)
+    .sdu(SESSION_DATA_UNIT)
     .connect_timeout(Duration::from_secs(20));
 
     if !matches!(config.ssl.mode, SslMode::Disable) {
@@ -154,8 +164,10 @@ const ALL_COLUMNS_SQL: &str = "SELECT COLUMN_NAME, DATA_TYPE, CHAR_LENGTH, DATA_
      DATA_PRECISION, DATA_SCALE, NULLABLE, COLUMN_ID \
      FROM ALL_TAB_COLUMNS WHERE OWNER = :1 AND TABLE_NAME = :2 ORDER BY COLUMN_ID";
 
-/// PK / FK / UNIQUE columns ('C' rows) and index columns ('I' rows) of a table
-/// owned by the login user. Referenced (FK target) constraints may live in another
+/// PK / FK / UNIQUE columns ('C' rows), index columns ('I' rows) and object types
+/// ('O' rows) of a table owned by the login user, in one round-trip. The types tell
+/// tables from views (U2-01): a materialized view has a TABLE and a MATERIALIZED
+/// VIEW object. Referenced (FK target) constraints may live in another
 /// schema, hence ALL_* for `r` / `rc`.
 const USER_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, cc.COLUMN_NAME, \
             r.OWNER, r.TABLE_NAME, rc.COLUMN_NAME, c.DELETE_RULE, cc.POSITION \
@@ -176,6 +188,10 @@ const USER_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, c
      FROM USER_INDEXES i \
      JOIN USER_IND_COLUMNS ic ON ic.INDEX_NAME = i.INDEX_NAME \
      WHERE i.TABLE_NAME = :2 AND i.TABLE_OWNER = USER \
+     UNION ALL \
+     SELECT 'O', OBJECT_TYPE, NULL, NULL, NULL, NULL, NULL, NULL, 0 \
+     FROM USER_OBJECTS \
+     WHERE OBJECT_NAME = :3 AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') \
      ORDER BY 1, 2, 9";
 
 const ALL_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, cc.COLUMN_NAME, \
@@ -198,13 +214,68 @@ const ALL_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, cc
      FROM ALL_INDEXES i \
      JOIN ALL_IND_COLUMNS ic ON ic.INDEX_OWNER = i.OWNER AND ic.INDEX_NAME = i.INDEX_NAME \
      WHERE i.TABLE_OWNER = :3 AND i.TABLE_NAME = :4 \
+     UNION ALL \
+     SELECT 'O', OBJECT_TYPE, NULL, NULL, NULL, NULL, NULL, NULL, 0 \
+     FROM ALL_OBJECTS \
+     WHERE OWNER = :5 AND OBJECT_NAME = :6 \
+       AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') \
      ORDER BY 1, 2, 9";
 
-/// Object types of a name (a materialized view has a TABLE and a MATERIALIZED
-/// VIEW object), to tell tables from views (U2-01).
-const OBJECT_TYPE_SQL: &str = "SELECT OBJECT_TYPE FROM ALL_OBJECTS \
-     WHERE OWNER = :1 AND OBJECT_NAME = :2 \
-       AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')";
+const USER_TABLES_SQL: &str = "SELECT TABLE_NAME, 'T', NUM_ROWS FROM USER_TABLES \
+     WHERE NESTED = 'NO' AND SECONDARY = 'N' AND DROPPED = 'NO' \
+     UNION ALL \
+     SELECT VIEW_NAME, 'V', NULL FROM USER_VIEWS \
+     ORDER BY 1";
+
+const ALL_TABLES_SQL: &str = "SELECT TABLE_NAME, 'T', NUM_ROWS FROM ALL_TABLES \
+     WHERE OWNER = :1 AND NESTED = 'NO' AND SECONDARY = 'N' AND DROPPED = 'NO' \
+     UNION ALL \
+     SELECT VIEW_NAME, 'V', NULL FROM ALL_VIEWS WHERE OWNER = :2 \
+     ORDER BY 1";
+
+/// Optimizer row count of one table (-1: never analyzed, or not a table).
+const USER_NUM_ROWS_SQL: &str =
+    "SELECT NVL(MAX(NUM_ROWS), -1) FROM USER_TABLES WHERE TABLE_NAME = :1";
+
+const ALL_NUM_ROWS_SQL: &str = "SELECT NVL(MAX(NUM_ROWS), -1) FROM ALL_TABLES \
+     WHERE OWNER = :1 AND TABLE_NAME = :2";
+
+// Bulk catalog queries of the schema cache: a USER_* form for the login user's own
+// schema and an ALL_* form for the others, `{owners}` being a list of binds.
+
+const USER_BULK_OBJECTS_SQL: &str = "SELECT USER, OBJECT_NAME, OBJECT_TYPE, \
+            TO_CHAR(LAST_DDL_TIME, 'YYYYMMDDHH24MISS') \
+     FROM USER_OBJECTS \
+     WHERE OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') \
+       AND SECONDARY = 'N' AND OBJECT_NAME NOT LIKE 'BIN$%' \
+     ORDER BY OBJECT_NAME, OBJECT_TYPE";
+
+const ALL_BULK_OBJECTS_SQL: &str = "SELECT OWNER, OBJECT_NAME, OBJECT_TYPE, \
+            TO_CHAR(LAST_DDL_TIME, 'YYYYMMDDHH24MISS') \
+     FROM ALL_OBJECTS \
+     WHERE OWNER IN ({owners}) \
+       AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') \
+       AND SECONDARY = 'N' AND OBJECT_NAME NOT LIKE 'BIN$%' \
+     ORDER BY OWNER, OBJECT_NAME, OBJECT_TYPE";
+
+const USER_BULK_COLUMNS_SQL: &str = "SELECT USER, TABLE_NAME, COLUMN_NAME, DATA_TYPE \
+     FROM USER_TAB_COLUMNS ORDER BY TABLE_NAME, COLUMN_ID";
+
+const ALL_BULK_COLUMNS_SQL: &str = "SELECT OWNER, TABLE_NAME, COLUMN_NAME, DATA_TYPE \
+     FROM ALL_TAB_COLUMNS WHERE OWNER IN ({owners}) \
+     ORDER BY OWNER, TABLE_NAME, COLUMN_ID";
+
+const USER_BULK_PK_SQL: &str = "SELECT USER, cc.TABLE_NAME, cc.COLUMN_NAME \
+     FROM USER_CONSTRAINTS k \
+     JOIN USER_CONS_COLUMNS cc \
+       ON cc.OWNER = k.OWNER AND cc.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+     WHERE k.CONSTRAINT_TYPE = 'P'";
+
+const ALL_BULK_PK_SQL: &str = "SELECT cc.OWNER, cc.TABLE_NAME, cc.COLUMN_NAME \
+     FROM ALL_CONSTRAINTS k \
+     JOIN ALL_CONS_COLUMNS cc \
+       ON cc.OWNER = k.OWNER AND cc.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+     WHERE k.CONSTRAINT_TYPE = 'P' AND k.OWNER IN ({owners})";
 
 const NLS_ISO_SESSION: &str = "ALTER SESSION SET \
      NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' \
@@ -580,6 +651,39 @@ fn int_at(row: &Row, idx: usize) -> Option<i64> {
 
 fn param(s: &str) -> Value {
     Value::String(s.to_string())
+}
+
+/// Fills the `{owners}` placeholder of a bulk catalog query with `count` binds.
+fn with_owner_binds(sql: &str, count: usize) -> String {
+    let binds: Vec<String> = (1..=count).map(|i| format!(":{i}")).collect();
+    sql.replace("{owners}", &binds.join(", "))
+}
+
+/// Kind and `LAST_DDL_TIME` fingerprint per `(owner, name)`.
+type CatalogObjects = BTreeMap<(String, String), (TableKind, String)>;
+
+/// Builds [`CatalogObjects`] from rows of
+/// `(owner, name, object type, last DDL time)`. The TABLE and MATERIALIZED VIEW
+/// objects of a materialized view become one entry.
+fn merge_catalog_objects(
+    rows: impl IntoIterator<Item = (String, String, String, String)>,
+) -> CatalogObjects {
+    let mut objects: CatalogObjects = BTreeMap::new();
+    for (owner, name, object_type, last_ddl) in rows {
+        let kind = match object_type.as_str() {
+            "MATERIALIZED VIEW" => TableKind::MaterializedView,
+            "VIEW" => TableKind::View,
+            _ => TableKind::Table,
+        };
+        let entry = objects
+            .entry((owner, name))
+            .or_insert_with(|| (kind, String::new()));
+        if kind == TableKind::MaterializedView {
+            entry.0 = kind;
+        }
+        entry.1.push_str(&last_ddl);
+    }
+    objects
 }
 
 struct FetchedRows {
@@ -1002,39 +1106,74 @@ impl OracleSession {
         })
     }
 
-    async fn bulk_columns(&self, owner: &str) -> DbResult<Vec<(String, String, CachedColumnMeta)>> {
+    /// Schemas covered by the schema cache: the visible ones, else the current schema.
+    fn cache_owners(&self, schemas: &[String]) -> Vec<String> {
+        if schemas.is_empty() {
+            vec![self.resolve_schema(None)]
+        } else {
+            schemas.to_vec()
+        }
+    }
+
+    /// Runs a bulk catalog query for `owners`: `user_sql` for the login user's own
+    /// schema, `all_sql` (with its `{owners}` placeholder) for the others.
+    async fn catalog_rows(
+        &self,
+        owners: &[String],
+        user_sql: &str,
+        all_sql: &str,
+    ) -> DbResult<Vec<Row>> {
         let conn = self.live_conn().await?;
-        let fetched = fetch_rows(
-            &conn,
-            "SELECT c.OWNER, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, \
-                    CASE WHEN pk.COLUMN_NAME IS NULL THEN 0 ELSE 1 END \
-             FROM ALL_TAB_COLUMNS c \
-             LEFT JOIN ( \
-                 SELECT cc.OWNER, cc.TABLE_NAME, cc.COLUMN_NAME \
-                 FROM ALL_CONSTRAINTS k \
-                 JOIN ALL_CONS_COLUMNS cc \
-                   ON cc.OWNER = k.OWNER AND cc.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
-                 WHERE k.CONSTRAINT_TYPE = 'P' AND k.OWNER = :1 \
-             ) pk ON pk.OWNER = c.OWNER AND pk.TABLE_NAME = c.TABLE_NAME \
-                 AND pk.COLUMN_NAME = c.COLUMN_NAME \
-             WHERE c.OWNER = :2 \
-             ORDER BY c.TABLE_NAME, c.COLUMN_ID",
-            &[param(owner), param(owner)],
-            None,
-            None,
-        )
-        .await?;
-        Ok(fetched
-            .rows
+        let mut rows = Vec::new();
+        if owners.contains(&self.session_user) {
+            rows = fetch_rows(&conn, user_sql, &[], None, None).await?.rows;
+        }
+        let others: Vec<&String> = owners.iter().filter(|o| **o != self.session_user).collect();
+        for chunk in others.chunks(OWNERS_PER_QUERY) {
+            let sql = with_owner_binds(all_sql, chunk.len());
+            let binds: Vec<Value> = chunk.iter().map(|o| param(o)).collect();
+            rows.extend(fetch_rows(&conn, &sql, &binds, None, None).await?.rows);
+        }
+        Ok(rows)
+    }
+
+    async fn catalog_objects(&self, owners: &[String]) -> DbResult<CatalogObjects> {
+        let rows = self
+            .catalog_rows(owners, USER_BULK_OBJECTS_SQL, ALL_BULK_OBJECTS_SQL)
+            .await?;
+        Ok(merge_catalog_objects(rows.iter().map(|r| {
+            (str_at(r, 0), str_at(r, 1), str_at(r, 2), str_at(r, 3))
+        })))
+    }
+
+    /// Columns and primary keys are read separately and joined here: joining the
+    /// dictionary views on the server is slow on large schemas.
+    async fn bulk_columns(
+        &self,
+        owners: &[String],
+    ) -> DbResult<Vec<(String, String, CachedColumnMeta)>> {
+        let pk: HashSet<(String, String, String)> = self
+            .catalog_rows(owners, USER_BULK_PK_SQL, ALL_BULK_PK_SQL)
+            .await?
+            .iter()
+            .map(|r| (str_at(r, 0), str_at(r, 1), str_at(r, 2)))
+            .collect();
+        let columns = self
+            .catalog_rows(owners, USER_BULK_COLUMNS_SQL, ALL_BULK_COLUMNS_SQL)
+            .await?;
+        Ok(columns
             .iter()
             .map(|r| {
+                let key = (str_at(r, 0), str_at(r, 1), str_at(r, 2));
+                let is_primary_key = pk.contains(&key);
+                let (owner, table, name) = key;
                 (
-                    str_at(r, 0),
-                    str_at(r, 1),
+                    owner,
+                    table,
                     CachedColumnMeta {
-                        name: str_at(r, 2),
+                        name,
                         data_type: str_at(r, 3),
-                        is_primary_key: int_at(r, 4) == Some(1),
+                        is_primary_key,
                     },
                 )
             })
@@ -1135,18 +1274,12 @@ impl DbSession for OracleSession {
     ) -> DbResult<Vec<TableSummary>> {
         let owner = self.resolve_schema(schema);
         let conn = self.live_conn().await?;
-        let fetched = fetch_rows(
-            &conn,
-            "SELECT TABLE_NAME, 'T', NUM_ROWS FROM ALL_TABLES \
-             WHERE OWNER = :1 AND NESTED = 'NO' AND SECONDARY = 'N' AND DROPPED = 'NO' \
-             UNION ALL \
-             SELECT VIEW_NAME, 'V', NULL FROM ALL_VIEWS WHERE OWNER = :2 \
-             ORDER BY 1",
-            &[param(&owner), param(&owner)],
-            None,
-            None,
-        )
-        .await?;
+        let fetched = if owner == self.session_user {
+            fetch_rows(&conn, USER_TABLES_SQL, &[], None, None).await?
+        } else {
+            let binds = [param(&owner), param(&owner)];
+            fetch_rows(&conn, ALL_TABLES_SQL, &binds, None, None).await?
+        };
         Ok(fetched
             .rows
             .iter()
@@ -1172,35 +1305,44 @@ impl DbSession for OracleSession {
         let owner = self.resolve_schema(schema);
         let conn = self.live_conn().await?;
         // Own objects: USER_* views skip the privilege checks that make ALL_* slow
-        // on large dictionaries. Constraints + indexes come in ONE round-trip.
+        // on large dictionaries. Constraints, indexes and object types come in ONE
+        // round-trip.
         let own = owner == self.session_user;
         let (cols_sql, keys_sql, cols_binds, keys_binds) = if own {
             (
                 USER_COLUMNS_SQL,
                 USER_KEYS_SQL,
                 vec![param(table)],
-                vec![param(table), param(table)],
+                vec![param(table), param(table), param(table)],
             )
         } else {
             (
                 ALL_COLUMNS_SQL,
                 ALL_KEYS_SQL,
                 vec![param(&owner), param(table)],
-                vec![param(&owner), param(table), param(&owner), param(table)],
+                vec![
+                    param(&owner),
+                    param(table),
+                    param(&owner),
+                    param(table),
+                    param(&owner),
+                    param(table),
+                ],
             )
         };
         let cols = fetch_rows(&conn, cols_sql, &cols_binds, None, None).await?;
         let keys = fetch_rows(&conn, keys_sql, &keys_binds, None, None).await?;
-        let object_types = fetch_rows(
-            &conn,
-            OBJECT_TYPE_SQL,
-            &[param(&owner), param(table)],
-            None,
-            None,
-        )
-        .await?;
         drop(conn);
-        let types: Vec<String> = object_types.rows.iter().map(|r| str_at(r, 0)).collect();
+        let mut types: Vec<String> = Vec::new();
+        let mut idx_rows: Vec<Row> = Vec::new();
+        let mut cons_rows: Vec<Row> = Vec::new();
+        for r in keys.rows {
+            match str_at(&r, 0).as_str() {
+                "O" => types.push(str_at(&r, 1)),
+                "I" => idx_rows.push(r),
+                _ => cons_rows.push(r),
+            }
+        }
         // Not found (e.g. reached through a synonym): read-only, never a table.
         let kind = if types.iter().any(|t| t == "MATERIALIZED VIEW") {
             TableKind::MaterializedView
@@ -1209,8 +1351,6 @@ impl DbSession for OracleSession {
         } else {
             TableKind::View
         };
-        let (idx_rows, cons_rows): (Vec<Row>, Vec<Row>) =
-            keys.rows.into_iter().partition(|r| str_at(r, 0) == "I");
 
         let mut pk: Option<PrimaryKeyDef> = None;
         let mut fks: BTreeMap<String, ForeignKeyDef> = BTreeMap::new();
@@ -1349,20 +1489,62 @@ impl DbSession for OracleSession {
             .to_string())
     }
 
-    async fn build_schema_cache(&self, _database: Option<&str>) -> DbResult<SchemaCache> {
-        // Current schema only: two bulk queries instead of one lookup per table.
-        let owner = self.resolve_schema(None);
-        let tables = self.list_tables(None, Some(&owner)).await?;
-        let columns = self.bulk_columns(&owner).await?;
+    async fn build_schema_cache(&self, database: Option<&str>) -> DbResult<SchemaCache> {
+        self.build_schema_cache_for(database, &[]).await
+    }
+
+    async fn schema_fingerprints(
+        &self,
+        database: Option<&str>,
+    ) -> DbResult<Option<HashMap<String, String>>> {
+        self.schema_fingerprints_for(database, &[]).await
+    }
+
+    async fn build_schema_cache_for(
+        &self,
+        _database: Option<&str>,
+        schemas: &[String],
+    ) -> DbResult<SchemaCache> {
+        // Bulk queries instead of one lookup per table. The object list also gives
+        // the fingerprints a later refresh is compared with.
+        let owners = self.cache_owners(schemas);
+        let objects = self.catalog_objects(&owners).await?;
+        let columns = self.bulk_columns(&owners).await?;
+        let mut table_hashes = HashMap::with_capacity(objects.len());
+        let mut tables = Vec::with_capacity(objects.len());
+        for ((owner, name), (kind, fingerprint)) in objects {
+            table_hashes.insert(format!("{owner}.{name}"), fingerprint);
+            tables.push(TableSummary {
+                schema: Some(owner),
+                name,
+                kind,
+                row_count_estimate: None,
+                comment: None,
+            });
+        }
         Ok(SchemaCache {
             database: self.config.database.clone(),
-            schemas: vec![owner],
+            schemas: owners,
             tables: group_cached_tables(tables, columns),
             version: 1,
             partial: false,
             error: None,
-            table_hashes: HashMap::new(),
+            table_hashes,
         })
+    }
+
+    async fn schema_fingerprints_for(
+        &self,
+        _database: Option<&str>,
+        schemas: &[String],
+    ) -> DbResult<Option<HashMap<String, String>>> {
+        let objects = self.catalog_objects(&self.cache_owners(schemas)).await?;
+        Ok(Some(
+            objects
+                .into_iter()
+                .map(|((owner, name), (_, fingerprint))| (format!("{owner}.{name}"), fingerprint))
+                .collect(),
+        ))
     }
 
     async fn execute_statement(
@@ -1575,22 +1757,25 @@ impl DbSession for OracleSession {
                     elapsed_ms: 0,
                 });
             }
-            if let Some(est_sql) =
-                build_estimated_count_sql(Some(&owner), table, SqlDialect::Oracle)
-            {
-                let conn = self.live_conn().await?;
-                if let Ok(res) = conn.query(&est_sql, &[]).await {
-                    if let Some(n) = res.rows.first().and_then(|r| int_at(r, 0)) {
-                        if n >= 0 {
-                            return Ok(TableCountResult {
-                                count: Some(n as u64),
-                                estimated: true,
-                                timed_out: false,
-                                elapsed_ms: start.elapsed().as_millis() as u64,
-                            });
-                        }
-                    }
-                }
+            // Bind variables: one SQL text (and parse) for every table.
+            let (sql, binds) = if owner == self.session_user {
+                (USER_NUM_ROWS_SQL, vec![param(table)])
+            } else {
+                (ALL_NUM_ROWS_SQL, vec![param(&owner), param(table)])
+            };
+            let conn = self.live_conn().await?;
+            let estimate = fetch_rows(&conn, sql, &binds, Some(1), None)
+                .await
+                .ok()
+                .and_then(|f| f.rows.first().and_then(|r| int_at(r, 0)))
+                .and_then(|n| u64::try_from(n).ok());
+            if let Some(count) = estimate {
+                return Ok(TableCountResult {
+                    count: Some(count),
+                    estimated: true,
+                    timed_out: false,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                });
             }
         }
 
@@ -1776,6 +1961,36 @@ mod tests {
             "SELECT 1 FROM dual"
         );
         assert_eq!(prepare_statement("BEGIN NULL; END;").0, "BEGIN NULL; END;");
+    }
+
+    #[test]
+    fn owner_binds_fill_the_placeholder() {
+        let sql = with_owner_binds(ALL_BULK_COLUMNS_SQL, 3);
+        assert!(sql.contains("OWNER IN (:1, :2, :3)"));
+        assert!(!sql.contains("{owners}"));
+    }
+
+    #[test]
+    fn materialized_view_objects_become_one_entry() {
+        let row = |name: &str, object_type: &str, ddl: &str| {
+            (
+                "APP".to_string(),
+                name.to_string(),
+                object_type.to_string(),
+                ddl.to_string(),
+            )
+        };
+        let objects = merge_catalog_objects([
+            row("MV", "MATERIALIZED VIEW", "1"),
+            row("MV", "TABLE", "2"),
+            row("T", "TABLE", "3"),
+            row("V", "VIEW", "4"),
+        ]);
+        let get = |name: &str| objects[&("APP".to_string(), name.to_string())].clone();
+        assert_eq!(objects.len(), 3);
+        assert_eq!(get("MV"), (TableKind::MaterializedView, "12".to_string()));
+        assert_eq!(get("T"), (TableKind::Table, "3".to_string()));
+        assert_eq!(get("V"), (TableKind::View, "4".to_string()));
     }
 
     #[test]

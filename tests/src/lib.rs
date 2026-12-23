@@ -27,6 +27,7 @@ pub fn make_test_config(engine: DatabaseEngine) -> ConnectionConfig {
         redis_db: None,
         oracle_use_sid: false,
         auto_commit: false,
+        visible_schemas: None,
         created_at: now.clone(),
         updated_at: now,
     }

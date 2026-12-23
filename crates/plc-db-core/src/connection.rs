@@ -189,6 +189,10 @@ pub struct ConnectionConfig {
     /// statement instead of leaving work pending until an explicit COMMIT.
     #[serde(default)]
     pub auto_commit: bool,
+    /// Schemas shown in the Object Tree and offered by autocomplete. `None` (or
+    /// empty): every schema.
+    #[serde(default)]
+    pub visible_schemas: Option<Vec<String>>,
     pub created_at: String,
     pub updated_at: String,
 }

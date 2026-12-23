@@ -7,9 +7,9 @@ use crate::{
         TransactionState,
     },
     schema::{
-        DatabaseInfo, MongoCollectionInfo, MongoDocumentsPage, MongoQueryRequest, RedisKeyDetail,
-        RedisKeyInfo, RedisValuePayload, RoutineDef, SchemaCache, SchemaInfo, TableStructure,
-        TableSummary, TriggerDef,
+        retain_fingerprints, DatabaseInfo, MongoCollectionInfo, MongoDocumentsPage,
+        MongoQueryRequest, RedisKeyDetail, RedisKeyInfo, RedisValuePayload, RoutineDef,
+        SchemaCache, SchemaInfo, TableStructure, TableSummary, TriggerDef,
     },
     value::{CellInspectorPayload, DbValue},
 };
@@ -88,6 +88,33 @@ pub trait DbSession: Send + Sync {
         _database: Option<&str>,
     ) -> DbResult<Option<HashMap<String, String>>> {
         Ok(None)
+    }
+
+    /// [`DbSession::build_schema_cache`] limited to `schemas` (the connection's
+    /// visible schemas; empty: the engine's default scope). By default the whole
+    /// cache is built and then filtered; engines with expensive catalogs override it.
+    async fn build_schema_cache_for(
+        &self,
+        database: Option<&str>,
+        schemas: &[String],
+    ) -> DbResult<SchemaCache> {
+        let mut cache = self.build_schema_cache(database).await?;
+        cache.retain_schemas(schemas);
+        Ok(cache)
+    }
+
+    /// [`DbSession::schema_fingerprints`] with the scope of
+    /// [`DbSession::build_schema_cache_for`].
+    async fn schema_fingerprints_for(
+        &self,
+        database: Option<&str>,
+        schemas: &[String],
+    ) -> DbResult<Option<HashMap<String, String>>> {
+        let mut hashes = self.schema_fingerprints(database).await?;
+        if let Some(map) = hashes.as_mut() {
+            retain_fingerprints(map, schemas);
+        }
+        Ok(hashes)
     }
 
     /// Executes a single SQL (or engine command) statement with streaming row limits (U-01)

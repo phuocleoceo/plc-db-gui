@@ -221,6 +221,11 @@ impl AppState {
                 entry.config.color = updated.color.clone();
                 entry.config.read_only = updated.read_only;
                 entry.resolved_config.read_only = updated.read_only;
+                if entry.config.visible_schemas != updated.visible_schemas {
+                    entry.config.visible_schemas = updated.visible_schemas.clone();
+                    // Built for the previous selection.
+                    entry.schema_cache = None;
+                }
             }
         }
     }

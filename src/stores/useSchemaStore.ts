@@ -7,6 +7,8 @@ import {
   type SchemaInfo,
   type TableSummary,
 } from "../lib/bindings";
+import { errorText } from "../lib/format";
+import { useConnectionStore } from "./useConnectionStore";
 import { useUiStore } from "./useUiStore";
 
 export interface SessionMetadata {
@@ -26,10 +28,32 @@ interface SchemaStoreState {
     database: string | null,
     schema: string | null,
   ) => Promise<TableSummary[]>;
+  /** Shifts a table's row estimate after a local insert / delete, without re-counting. */
+  adjustRowEstimate: (sessionId: string, schema: string, table: string, delta: number) => void;
   clearSession: (sessionId: string) => void;
 }
 
 const DEFAULT_SCHEMA_NAMES = ["public", "dbo", "main"];
+
+/** Schemas the user chose to see (`ConnectionConfig.visibleSchemas`); no choice: all of them. */
+export function filterVisibleSchemas(
+  schemas: SchemaInfo[],
+  visible: string[] | null | undefined,
+): SchemaInfo[] {
+  if (!visible || visible.length === 0) return schemas;
+  const wanted = new Set(visible);
+  return schemas.filter((s) => wanted.has(s.name));
+}
+
+function isMongoSession(sessionId: string): boolean {
+  return useConnectionStore.getState().activeSessions[sessionId]?.engine === "mongoDb";
+}
+
+function visibleSchemasOfSession(sessionId: string): string[] | null {
+  const { activeSessions, connections } = useConnectionStore.getState();
+  const connectionId = activeSessions[sessionId]?.connectionId;
+  return connections.find((c) => c.id === connectionId)?.visibleSchemas ?? null;
+}
 
 // Single-flight deduplication + generation counters inspired by DbGate's cache.ts (U-10)
 const inflightMetadata = new Map<string, Promise<void>>();
@@ -96,11 +120,14 @@ export const useSchemaStore = create<SchemaStoreState>((set, get) => ({
   bySession: {},
 
   loadSessionMetadata: async (sessionId, forceRefresh = false) => {
-    const inflightKey = `${sessionId}:${forceRefresh ? "refresh" : "init"}`;
+    const visible = visibleSchemasOfSession(sessionId);
+    // The selection is part of the key: a load started for the previous one is no match.
+    const inflightKey = JSON.stringify([sessionId, forceRefresh, visible]);
     const existingPromise = inflightMetadata.get(inflightKey);
     if (existingPromise) return existingPromise;
 
     const gen = nextGeneration(sessionId);
+    const isMongo = isMongoSession(sessionId);
 
     const task = (async () => {
       set((state) => ({
@@ -117,20 +144,85 @@ export const useSchemaStore = create<SchemaStoreState>((set, get) => ({
       }));
 
       try {
-        const [databases, schemas, rawCache] = await Promise.all([
+        const [databases, schemas] = await Promise.all([
           api.listDatabases(sessionId).catch(() => [] as DatabaseInfo[]),
-          api.listSchemas(sessionId, null).catch(() => [] as SchemaInfo[]),
-          api.getSchemaCache(sessionId, null, forceRefresh).catch((err) => {
+          api.listSchemas(sessionId, null).catch((err) => {
+            // Other engines fall back to a "default" node; MongoDB would show nothing.
+            if (isMongo) {
+              useUiStore.getState().pushToast({
+                kind: "error",
+                title: "Failed to list databases",
+                detail: errorText(err),
+              });
+            }
+            return [] as SchemaInfo[];
+          }),
+        ]);
+
+        // Discard stale response if a newer refresh superseded this one
+        if (generationBySession.get(sessionId) !== gen) return;
+
+        const before = get().bySession[sessionId]?.tablesBySchema ?? {};
+        const toLoad = new Set<string | null>();
+        if (schemas.length > 0) {
+          // Preload the engine's default schema (schemas are sorted alphabetically,
+          // so schemas[0] is often e.g. "audit" rather than "public").
+          const shown = filterVisibleSchemas(schemas, visible);
+          // MongoDB counts every collection of a database it lists: only preload the one
+          // named in the connection, the others load when opened.
+          const mongoDefault = databases.find((d) => d.isDefault && d.name !== "admin")?.name;
+          const first = isMongo
+            ? shown.find((s) => s.name === mongoDefault)
+            : (shown.find((s) => DEFAULT_SCHEMA_NAMES.includes(s.name)) ?? shown[0]);
+          if (first && (forceRefresh || !before[first.name])) toLoad.add(first.name);
+          // A refresh also reloads the other schemas opened so far.
+          if (forceRefresh) {
+            for (const s of schemas) if (before[s.name]) toLoad.add(s.name);
+          }
+        } else if (!isMongo) {
+          toLoad.add(null);
+        }
+        const loaded: Record<string, TableSummary[]> = {};
+        await Promise.all(
+          [...toLoad].map(async (name) => {
+            const key = name ?? "default";
+            try {
+              loaded[key] = await api.listTables(sessionId, null, name);
+            } catch {
+              // Left unloaded, not empty: opening the node retries and reports the error.
+              if (before[key]) loaded[key] = before[key];
+            }
+          }),
+        );
+
+        if (generationBySession.get(sessionId) !== gen) return;
+
+        // Show the tree now: the autocomplete cache below reads every column, which
+        // takes far longer on large schemas (and Oracle serves one call at a time).
+        set((state) => ({
+          bySession: {
+            ...state.bySession,
+            [sessionId]: {
+              databases,
+              schemas,
+              tablesBySchema: { ...state.bySession[sessionId]?.tablesBySchema, ...loaded },
+              cache: state.bySession[sessionId]?.cache ?? null,
+              loading: true,
+            },
+          },
+        }));
+
+        const rawCache = await api
+          .getSchemaCache(sessionId, null, forceRefresh)
+          .catch((err) => {
             useUiStore.getState().pushToast({
               kind: "warning",
               title: "Schema metadata loaded partially",
               detail: String(err),
             });
             return null;
-          }),
-        ]);
+          });
 
-        // Discard stale response if a newer refresh superseded this one
         if (generationBySession.get(sessionId) !== gen) return;
 
         if (rawCache?.partial) {
@@ -141,41 +233,20 @@ export const useSchemaStore = create<SchemaStoreState>((set, get) => ({
           });
         }
 
-        const prevMeta = get().bySession[sessionId];
-        const tablesBySchema: Record<string, TableSummary[]> = {
-          ...(prevMeta?.tablesBySchema ?? {}),
-        };
-
-        if (schemas.length > 0) {
-          // Preload the engine's default schema (schemas are sorted alphabetically,
-          // so schemas[0] is often e.g. "audit" rather than "public").
-          const preferred = schemas.find((s) => DEFAULT_SCHEMA_NAMES.includes(s.name));
-          const firstSchema = (preferred ?? schemas[0]).name;
-          tablesBySchema[firstSchema] = await api
-            .listTables(sessionId, null, firstSchema)
-            .catch(() => tablesBySchema[firstSchema] ?? []);
-        } else {
-          tablesBySchema["default"] = await api
-            .listTables(sessionId, null, null)
-            .catch(() => tablesBySchema["default"] ?? []);
-        }
-
-        if (generationBySession.get(sessionId) !== gen) return;
-
-        const mergedCache = mergeSchemaCacheWithSharing(prevMeta?.cache ?? null, rawCache);
-
-        set((state) => ({
-          bySession: {
-            ...state.bySession,
-            [sessionId]: {
-              databases,
-              schemas,
-              tablesBySchema,
-              cache: mergedCache,
-              loading: false,
+        set((state) => {
+          const current = state.bySession[sessionId];
+          if (!current) return state;
+          return {
+            bySession: {
+              ...state.bySession,
+              [sessionId]: {
+                ...current,
+                cache: mergeSchemaCacheWithSharing(current.cache, rawCache),
+                loading: false,
+              },
             },
-          },
-        }));
+          };
+        });
       } catch {
         if (generationBySession.get(sessionId) !== gen) return;
         set((state) => ({
@@ -235,6 +306,24 @@ export const useSchemaStore = create<SchemaStoreState>((set, get) => ({
     inflightTables.set(inflightKey, promise);
     return promise;
   },
+
+  adjustRowEstimate: (sessionId, schema, table, delta) =>
+    set((state) => {
+      const meta = state.bySession[sessionId];
+      const tables = meta?.tablesBySchema[schema];
+      if (!tables?.some((t) => t.name === table && t.rowCountEstimate != null)) return state;
+      const next = tables.map((t) =>
+        t.name === table && t.rowCountEstimate != null
+          ? { ...t, rowCountEstimate: Math.max(0, t.rowCountEstimate + delta) }
+          : t,
+      );
+      return {
+        bySession: {
+          ...state.bySession,
+          [sessionId]: { ...meta, tablesBySchema: { ...meta.tablesBySchema, [schema]: next } },
+        },
+      };
+    }),
 
   clearSession: (sessionId) => {
     generationBySession.delete(sessionId);

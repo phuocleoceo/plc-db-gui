@@ -259,6 +259,18 @@ async fn mongo_driver_documents_crud() {
     assert!(dbs.iter().any(|d| d.name == "testdb" && d.is_default));
     assert!(dbs.iter().any(|d| d.name == "admin"));
 
+    // The Object Tree reads databases as schemas and collections as their tables.
+    let schemas = session.list_schemas(None).await.expect("list schemas");
+    assert!(schemas.iter().any(|s| s.name == "testdb"));
+    let collections = session
+        .list_tables(None, Some("testdb"))
+        .await
+        .expect("list collections");
+    assert_eq!(collections.len(), 1);
+    assert_eq!(collections[0].name, "events");
+    assert_eq!(collections[0].schema.as_deref(), Some("testdb"));
+    assert_eq!(collections[0].row_count_estimate, Some(1));
+
     // The UI edits/deletes by the `_id` it was shown (`{"$oid": …}`): that must
     // match the stored ObjectId, not a literal `$oid` sub-document.
     let shown: serde_json::Value = serde_json::from_str(&page.documents[0]).unwrap();
@@ -340,6 +352,26 @@ async fn oracle_driver_transactions_and_paging() {
     assert!(
         st.manual && st.pending,
         "PL/SQL DML leaves the transaction pending"
+    );
+
+    // Schema cache: kinds, PK flags and fingerprints, for own and other schemas
+    let cache = session.build_schema_cache(None).await.expect("cache");
+    let items = cache
+        .tables
+        .iter()
+        .find(|t| t.name == "ITEMS")
+        .expect("ITEMS in schema cache");
+    assert_eq!(items.columns.len(), 3);
+    assert!(items.columns[0].is_primary_key && !items.columns[1].is_primary_key);
+    let scope = [cache.schemas[0].clone(), "SYSTEM".to_string()];
+    let scoped = session
+        .build_schema_cache_for(None, &scope)
+        .await
+        .expect("scoped cache");
+    assert!(scoped.tables.iter().any(|t| t.name == "ITEMS"));
+    assert_eq!(
+        session.schema_fingerprints_for(None, &scope).await.unwrap(),
+        Some(scoped.table_hashes)
     );
 
     // Uncommitted rows are invisible to another session

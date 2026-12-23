@@ -146,6 +146,8 @@ export interface ConnectionConfig {
   oracleUseSid?: boolean;
   /** Oracle: commit after every statement instead of manual COMMIT / ROLLBACK. */
   autoCommit?: boolean;
+  /** Schemas shown in the tree and offered by autocomplete; null / empty: every schema. */
+  visibleSchemas?: string[] | null;
   createdAt: string;
   updatedAt: string;
 }

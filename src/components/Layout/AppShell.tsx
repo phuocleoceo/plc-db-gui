@@ -79,7 +79,8 @@ function renderTabBody(tab: WorkspaceTab, isDark: boolean) {
     case "mongo":
       return (
         <Suspense fallback={<div className="p-4 text-xs text-muted">Loading MongoDB view...</div>}>
-          <MongoView tab={tab} isDark={isDark} />
+          {/* Keyed: split panes swap tabs in place, and a filter belongs to one collection. */}
+          <MongoView key={tab.id} tab={tab} isDark={isDark} />
         </Suspense>
       );
   }

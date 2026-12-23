@@ -52,6 +52,14 @@ interface WorkspaceState {
     initialFilters?: ColumnFilter[];
     preview?: boolean;
   }) => string;
+  /** Documents of a MongoDB collection (`tab.database` / `tab.table`). */
+  openCollectionTab: (params: {
+    sessionId: string;
+    connectionId: string;
+    database: string;
+    collection: string;
+    preview?: boolean;
+  }) => string;
   openStructureTab: (params: {
     sessionId: string;
     connectionId: string;
@@ -294,6 +302,30 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       schema,
       table,
       initialFilters,
+      isPreview: preview,
+    });
+  },
+
+  openCollectionTab: ({ sessionId, connectionId, database, collection, preview = false }) => {
+    const existing = get().tabs.find(
+      (t) =>
+        t.kind === "mongo" &&
+        t.sessionId === sessionId &&
+        t.database === database &&
+        t.table === collection,
+    );
+    if (existing) {
+      if (!preview && existing.isPreview) get().pinTab(existing.id);
+      get().setActiveTab(existing.id);
+      return existing.id;
+    }
+    return get().openTab({
+      kind: "mongo",
+      title: `${database}.${collection}`,
+      sessionId,
+      connectionId,
+      database,
+      table: collection,
       isPreview: preview,
     });
   },

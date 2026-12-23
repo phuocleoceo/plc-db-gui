@@ -166,6 +166,36 @@ pub struct SchemaCache {
     pub table_hashes: std::collections::HashMap<String, String>,
 }
 
+impl SchemaCache {
+    /// Keeps only objects of `schemas` (empty: no restriction). Tables without a
+    /// schema are kept.
+    pub fn retain_schemas(&mut self, schemas: &[String]) {
+        if schemas.is_empty() {
+            return;
+        }
+        self.schemas.retain(|s| schemas.contains(s));
+        self.tables
+            .retain(|t| t.schema.as_ref().is_none_or(|s| schemas.contains(s)));
+        retain_fingerprints(&mut self.table_hashes, schemas);
+    }
+}
+
+/// Keeps only the `schema.table` fingerprints of `schemas` (empty: no restriction).
+pub fn retain_fingerprints(
+    hashes: &mut std::collections::HashMap<String, String>,
+    schemas: &[String],
+) {
+    if schemas.is_empty() {
+        return;
+    }
+    hashes.retain(|key, _| {
+        schemas.iter().any(|s| {
+            key.strip_prefix(s.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+        })
+    });
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedTableMeta {
@@ -314,4 +344,55 @@ pub struct MongoDocumentsPage {
     pub documents: Vec<String>,
     pub total_count: Option<u64>,
     pub elapsed_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(schema: Option<&str>, name: &str) -> CachedTableMeta {
+        CachedTableMeta {
+            schema: schema.map(ToString::to_string),
+            name: name.into(),
+            kind: TableKind::Table,
+            columns: vec![],
+        }
+    }
+
+    fn sample() -> SchemaCache {
+        SchemaCache {
+            schemas: vec!["APP".into(), "APP2".into()],
+            tables: vec![
+                table(Some("APP"), "T"),
+                table(Some("APP2"), "T"),
+                table(None, "LOOSE"),
+            ],
+            table_hashes: [("APP.T", "1"), ("APP2.T", "2")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn retain_schemas_drops_other_schemas() {
+        let mut cache = sample();
+        cache.retain_schemas(&["APP".to_string()]);
+        assert_eq!(cache.schemas, ["APP"]);
+        let names: Vec<&str> = cache.tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["T", "LOOSE"]);
+        // `APP` is a prefix of `APP2`, but not the same schema.
+        assert_eq!(cache.table_hashes.len(), 1);
+        assert!(cache.table_hashes.contains_key("APP.T"));
+    }
+
+    #[test]
+    fn retain_schemas_without_selection_keeps_everything() {
+        let mut cache = sample();
+        cache.retain_schemas(&[]);
+        assert_eq!(cache.schemas.len(), 2);
+        assert_eq!(cache.tables.len(), 3);
+        assert_eq!(cache.table_hashes.len(), 2);
+    }
 }

@@ -145,14 +145,15 @@ pub async fn get_schema_cache(
     database: Option<String>,
     force_refresh: bool,
 ) -> Result<SchemaCache, ErrorPayload> {
-    let existing = {
-        state
-            .sessions
-            .read()
-            .await
-            .get(&session_id)
-            .and_then(|e| e.schema_cache.clone())
+    let (existing, visible) = {
+        let guard = state.sessions.read().await;
+        let entry = guard.get(&session_id);
+        (
+            entry.and_then(|e| e.schema_cache.clone()),
+            entry.and_then(|e| e.config.visible_schemas.clone()),
+        )
     };
+    let scope: &[String] = visible.as_deref().unwrap_or_default();
 
     if !force_refresh {
         if let Some(cached) = existing {
@@ -168,7 +169,10 @@ pub async fn get_schema_cache(
     // U-10: Incremental schema cache refresh using lightweight catalog fingerprints
     if let Some(prev) = existing {
         if !prev.table_hashes.is_empty() {
-            if let Ok(Some(new_hashes)) = session.schema_fingerprints(database.as_deref()).await {
+            if let Ok(Some(new_hashes)) = session
+                .schema_fingerprints_for(database.as_deref(), scope)
+                .await
+            {
                 if new_hashes == prev.table_hashes {
                     // Nothing changed in catalog — return existing cache with same version
                     return Ok(prev);
@@ -280,8 +284,11 @@ pub async fn get_schema_cache(
                     };
 
                     if let Some(entry) = state.sessions.write().await.get_mut(&session_id) {
-                        entry.schema_version = next_version;
-                        entry.schema_cache = Some(updated.clone());
+                        // Not stored if the user changed the visible schemas meanwhile.
+                        if entry.config.visible_schemas == visible {
+                            entry.schema_version = next_version;
+                            entry.schema_cache = Some(updated.clone());
+                        }
                     }
                     return Ok(updated);
                 }
@@ -290,14 +297,17 @@ pub async fn get_schema_cache(
     }
 
     let mut cache = session
-        .build_schema_cache(database.as_deref())
+        .build_schema_cache_for(database.as_deref(), scope)
         .await
         .map_err(ErrorPayload::from)?;
 
     if let Some(entry) = state.sessions.write().await.get_mut(&session_id) {
         entry.schema_version += 1;
         cache.version = entry.schema_version;
-        entry.schema_cache = Some(cache.clone());
+        // Not stored if the user changed the visible schemas meanwhile.
+        if entry.config.visible_schemas == visible {
+            entry.schema_cache = Some(cache.clone());
+        }
     }
 
     Ok(cache)
