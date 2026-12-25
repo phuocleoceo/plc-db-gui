@@ -113,6 +113,8 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
   const [rowCount, setRowCount] = useState<number | null>(null);
   const [rowCountEstimated, setRowCountEstimated] = useState<boolean>(true);
   const [countingExact, setCountingExact] = useState<boolean>(false);
+  /** The first total of this table is still loading (the page itself is already shown). */
+  const [countPending, setCountPending] = useState<boolean>(false);
   /** Background exact count for a filtered view timed out: total stays unknown, paging uses `hasMore`. */
   const [countTimedOut, setCountTimedOut] = useState<boolean>(false);
   const lastCountKeyRef = useRef<string>("");
@@ -210,9 +212,11 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
           offset: pageIndex * pageSize,
           sorts,
           filters: appliedFilters,
-          // U-07: Only fetch fast catalog estimate on initial load or filter change; never COUNT(*) on page flip
+          // The total is loaded after the page is shown (below). Even an estimate can be
+          // slow: without table statistics it becomes a COUNT(*) of up to 3 s, for which
+          // Oracle also has to log in on a separate connection first.
           includeTotalCount: false,
-          countMode: needsCount ? "estimated" : "none",
+          countMode: "none",
           keysetCursor: cursor,
         });
         setResult(res);
@@ -223,43 +227,42 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
         const detectedPkCols = keysetColumnsOf(res);
 
         if (needsCount) {
+          // A refresh keeps showing the previous total until the new one arrives.
+          if (lastCountKeyRef.current !== countKey) setRowCount(null);
           lastCountKeyRef.current = countKey;
           const seq = ++countSeqRef.current;
-          setRowCount(res.totalRows ?? null);
-          setRowCountEstimated(Boolean(res.totalRowsEstimated));
+          // U-07: catalog estimate, or a bounded exact count for a filtered view
+          // (estimates know nothing about filters). Never repeated on a page flip.
+          const exact = hasActiveFilters(appliedFilters);
           setCountTimedOut(false);
-          setCountingExact(false);
-
-          // Filtered views: the backend returns the page immediately without a total
-          // instead of blocking on COUNT(*); count exactly in the background (bounded).
-          if (res.totalRows == null && hasActiveFilters(appliedFilters)) {
-            setCountingExact(true);
-            const countFilters = appliedFilters;
-            void api
-              .countTableRows(
-                tab.sessionId,
-                tab.schema ?? null,
-                tableName,
-                countFilters,
-                true,
-                BACKGROUND_COUNT_TIMEOUT_MS,
-              )
-              .then((countRes) => {
-                if (seq !== countSeqRef.current) return;
-                if (countRes.timedOut || countRes.count == null) {
-                  setCountTimedOut(true);
-                } else {
-                  setRowCount(countRes.count);
-                  setRowCountEstimated(countRes.estimated);
-                }
-              })
-              .catch(() => {
-                if (seq === countSeqRef.current) setCountTimedOut(true);
-              })
-              .finally(() => {
-                if (seq === countSeqRef.current) setCountingExact(false);
-              });
-          }
+          setCountingExact(exact);
+          setCountPending(true);
+          void api
+            .countTableRows(
+              tab.sessionId,
+              tab.schema ?? null,
+              tableName,
+              appliedFilters,
+              exact,
+              BACKGROUND_COUNT_TIMEOUT_MS,
+            )
+            .then((countRes) => {
+              if (seq !== countSeqRef.current) return;
+              const unknown = countRes.timedOut || countRes.count == null;
+              setRowCount(unknown ? null : (countRes.count ?? null));
+              setRowCountEstimated(countRes.estimated);
+              setCountTimedOut(unknown);
+            })
+            .catch(() => {
+              if (seq !== countSeqRef.current) return;
+              setRowCount(null);
+              setCountTimedOut(exact);
+            })
+            .finally(() => {
+              if (seq !== countSeqRef.current) return;
+              setCountingExact(false);
+              setCountPending(false);
+            });
         }
 
         // Save keyset cursor for the next page (pageIndex + 1) when sorted by PK (U-11)
@@ -347,7 +350,9 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
 
   // U-07: On-demand bounded exact count running in background on meta_session
   const handleExactCount = async () => {
+    // Also takes over from a background estimate that is still running.
     const seq = ++countSeqRef.current;
+    setCountPending(false);
     setCountingExact(true);
     try {
       const res = await api.countTableRows(
@@ -668,10 +673,10 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
         {/* Pagination + Estimated / On-demand Exact Row Count (U-07 & U-11) */}
         <div className="flex items-center gap-2 text-muted">
           {usedKeyset && <Badge variant="dev">Keyset</Badge>}
-          {rowCount == null && countingExact ? (
+          {rowCount == null && (countingExact || countPending) ? (
             <span
               className="text-[11px] text-muted"
-              title="Counting matching rows in the background (3s limit)"
+              title="Counting rows in the background (3s limit)"
             >
               Counting…
             </span>
