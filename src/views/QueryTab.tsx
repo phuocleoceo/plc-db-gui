@@ -4,6 +4,8 @@ import {
   Download,
   History,
   Loader2,
+  PanelRightClose,
+  PanelRightOpen,
   Play,
   PlayCircle,
   Save,
@@ -14,6 +16,11 @@ import {
 } from "lucide-react";
 import { type ComponentProps, memo, useCallback, useEffect, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
+import {
+  CellInspector,
+  CellInspectorEdgeToggle,
+  type InspectedCellTarget,
+} from "../components/DataGrid/CellInspector";
 import { DataGrid } from "../components/DataGrid/DataGrid";
 import {
   SqlEditor,
@@ -172,6 +179,8 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
   const [activeOutputTab, setActiveOutputTab] = useState<string>("messages");
   const [explainPlan, setExplainPlan] = useState<string | null>(null);
   const [openTxWarning, setOpenTxWarning] = useState<boolean>(false);
+  const [inspectedCell, setInspectedCell] = useState<InspectedCellTarget | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
 
   const [sideDrawer, setSideDrawer] = useState<"none" | "history" | "scripts">("none");
   const [historyItems, setHistoryItems] = useState<QueryHistoryEntry[]>([]);
@@ -270,6 +279,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
       const execId = `exec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       setRunningExecId(execId);
       setResultSets([]);
+      setInspectedCell(null);
       setExplainPlan(null);
       setSqlErrors([]);
       setOpenTxWarning(false);
@@ -643,6 +653,10 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
   const handleGoToLine = useCallback((line: number, col: number) => {
     editorRef.current?.goToLine(line, col);
   }, []);
+  const handleOpenInspector = useCallback((target: InspectedCellTarget) => {
+    setInspectedCell(target);
+    setInspectorOpen(true);
+  }, []);
 
   const messages = messageLog.items;
   const totalMessages = messageLog.items.length + messageLog.dropped;
@@ -849,7 +863,10 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                             role="tab"
                             aria-selected={activeOutputTab === `result-${idx}`}
                             type="button"
-                            onClick={() => setActiveOutputTab(`result-${idx}`)}
+                            onClick={() => {
+                              setActiveOutputTab(`result-${idx}`);
+                              setInspectedCell(null);
+                            }}
                             className={`rounded px-2.5 py-1 font-medium focus-visible:ring-2 focus-visible:ring-primary/50 ${
                               activeOutputTab === `result-${idx}`
                                 ? "bg-primary text-primary-foreground"
@@ -893,24 +910,43 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                       </button>
                     </div>
 
-                    {/* U-02: Load more rows from Rust ResultStore when hasMore is true */}
+                    {/* U-02: Load more rows + Cell Inspector toggle when viewing a result grid */}
                     {activeOutputTab.startsWith("result-") &&
                       (() => {
                         const idx = Number(activeOutputTab.replace("result-", ""));
                         const rs = resultSets[idx];
-                        if (!rs?.hasMore || !rs.resultId) return null;
+                        if (!rs) return null;
                         return (
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            disabled={loadingMoreIdx === idx}
-                            onClick={() => void handleLoadMore(idx)}
-                          >
-                            {loadingMoreIdx === idx && (
-                              <Loader2 className="h-3 w-3 animate-spin" />
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {rs.hasMore && rs.resultId && (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                disabled={loadingMoreIdx === idx}
+                                onClick={() => void handleLoadMore(idx)}
+                              >
+                                {loadingMoreIdx === idx && (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                )}
+                                Load +{rowLimit.toLocaleString()} more
+                              </Button>
                             )}
-                            Load +{rowLimit.toLocaleString()} more
-                          </Button>
+                            <Button
+                              variant={inspectorOpen ? "primary" : "ghost"}
+                              size="xs"
+                              onClick={() => setInspectorOpen((o) => !o)}
+                              title={inspectorOpen ? "Hide Cell Inspector" : "Show Cell Inspector"}
+                              aria-label={inspectorOpen ? "Hide Cell Inspector" : "Show Cell Inspector"}
+                              aria-pressed={inspectorOpen}
+                            >
+                              {inspectorOpen ? (
+                                <PanelRightClose className="h-3.5 w-3.5" />
+                              ) : (
+                                <PanelRightOpen className="h-3.5 w-3.5" />
+                              )}
+                              Inspector
+                            </Button>
+                          </div>
                         );
                       })()}
                   </div>
@@ -951,12 +987,45 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                         const idx = Number(activeOutputTab.replace("result-", ""));
                         const rs = resultSets[idx];
                         return rs ? (
-                          <DataGrid
-                            columns={rs.columns}
-                            rows={rs.rows}
-                            resultId={rs.resultId}
-                            totalRowCount={rs.totalRows ?? rs.rows.length}
-                          />
+                          <div className="flex h-full min-h-0">
+                            <PanelGroup direction="horizontal" className="min-w-0 flex-1">
+                              <Panel id="query-result-grid" order={1} minSize={40}>
+                                <DataGrid
+                                  columns={rs.columns}
+                                  rows={rs.rows}
+                                  resultId={rs.resultId}
+                                  totalRowCount={rs.totalRows ?? rs.rows.length}
+                                  onInspectCell={setInspectedCell}
+                                  onOpenInspector={handleOpenInspector}
+                                />
+                              </Panel>
+                              {inspectorOpen && (
+                                <>
+                                  <PanelResizeHandle className="w-1 bg-border hover:bg-primary/60 transition-colors" />
+                                  <Panel
+                                    id="query-result-inspector"
+                                    order={2}
+                                    defaultSize={30}
+                                    minSize={20}
+                                    maxSize={55}
+                                  >
+                                    <CellInspector
+                                      target={inspectedCell}
+                                      isDark={isDark}
+                                      editable={false}
+                                      onClose={() => setInspectorOpen(false)}
+                                    />
+                                  </Panel>
+                                </>
+                              )}
+                            </PanelGroup>
+                            <CellInspectorEdgeToggle
+                              open={inspectorOpen}
+                              hasTarget={Boolean(inspectedCell)}
+                              columnName={inspectedCell?.columnName}
+                              onToggle={() => setInspectorOpen(true)}
+                            />
+                          </div>
                         ) : null;
                       })()
                     )}

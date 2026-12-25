@@ -1,33 +1,122 @@
-import { Check, Copy, Loader2, Save, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import {
+  Braces,
+  Check,
+  ChevronLeft,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  CircleAlert,
+  Code2,
+  Copy,
+  ListTree,
+  Loader2,
+  Maximize2,
+  PanelRightClose,
+  Save,
+  WrapText,
+} from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type CellInspectorPayload,
   type DbValue,
   type RowLocator,
 } from "../../lib/bindings";
+import { cn } from "../../lib/cn";
+import { formatBytes, formatDbValue, parseEditedCellValue } from "../../lib/format";
+import {
+  compactJson,
+  formatJson,
+  isJsonContainerText,
+  parseJson,
+  tryFormatJson,
+  type JsonValue,
+} from "../../lib/json";
 import type { RowRef } from "../../stores/useChangesetStore";
-import { formatBytes, formatDbValue } from "../../lib/format";
+import { JsonTreeView } from "../Json/JsonTreeView";
 import { Badge, Button, Textarea } from "../ui/primitives";
+
+// Keep CodeMirror out of the initial bundle (U-13): only loads when JSON Code view or modal opens.
+const JsonCodeEditor = lazy(() =>
+  import("../Json/JsonCodeEditor").then((m) => ({ default: m.JsonCodeEditor })),
+);
+const JsonEditorDialog = lazy(() =>
+  import("../Json/JsonEditorDialog").then((m) => ({ default: m.JsonEditorDialog })),
+);
 
 export interface InspectedCellTarget {
   columnName: string;
   value: DbValue;
   rowIndex: number;
-  /** Set when the row can be edited (changeset identity). */
+  /** Set when an existing row can be edited (changeset identity). */
   rowRef?: RowRef;
+  /** Set when the cell belongs to a newly inserted (uncommitted) row. */
+  clientRowId?: string;
   /** Set when the full value of a truncated cell can be read for this row. */
   locator?: RowLocator;
 }
+
+type InspectorViewMode = "text" | "json" | "hex";
+type JsonSubMode = "code" | "tree";
 
 interface CellInspectorProps {
   sessionId?: string;
   schema?: string | null;
   table?: string | null;
   target: InspectedCellTarget | null;
+  isDark?: boolean;
   editable?: boolean;
   onSaveValue?: (newValue: DbValue) => void;
   onClose: () => void;
+}
+
+const HEX_DUMP_MAX_BYTES = 64 * 1024;
+
+function decodeBase64Bytes(base64: string): Uint8Array | null {
+  try {
+    const bin = atob(base64);
+    const len = Math.min(bin.length, HEX_DUMP_MAX_BYTES);
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function formatHexDump(bytes: Uint8Array, totalByteLen = bytes.length): string {
+  const shown = bytes.length > HEX_DUMP_MAX_BYTES ? bytes.subarray(0, HEX_DUMP_MAX_BYTES) : bytes;
+  const lines: string[] = [];
+  for (let offset = 0; offset < shown.length; offset += 16) {
+    let hex = "";
+    let ascii = "";
+    for (let i = 0; i < 16; i += 1) {
+      if (offset + i < shown.length) {
+        const b = shown[offset + i];
+        hex += `${b.toString(16).padStart(2, "0")} `;
+        ascii += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : ".";
+      } else {
+        hex += "   ";
+      }
+      if (i === 7) hex += " ";
+    }
+    lines.push(`${offset.toString(16).padStart(8, "0")}  ${hex} |${ascii}|`);
+  }
+  if (totalByteLen > shown.length) {
+    lines.push(
+      `… showing first ${formatBytes(shown.length)} of ${formatBytes(totalByteLen)}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+function detectInitialMode(value: DbValue, rawText: string, hasPrettyJson: boolean): InspectorViewMode {
+  if (value.type === "bytes") return "hex";
+  if (value.type === "json") return "json";
+  if (hasPrettyJson) return "json";
+  if (value.type === "text" && isJsonContainerText(rawText)) return "json";
+  return "text";
 }
 
 export function CellInspector({
@@ -35,110 +124,337 @@ export function CellInspector({
   schema,
   table,
   target,
+  isDark = false,
   editable = false,
   onSaveValue,
   onClose,
 }: CellInspectorProps) {
-  const [viewMode, setViewMode] = useState<"text" | "json" | "hex">("text");
+  const [viewMode, setViewMode] = useState<InspectorViewMode>("text");
+  const [jsonSubMode, setJsonSubMode] = useState<JsonSubMode>("code");
+  const [wrapLines, setWrapLines] = useState(true);
+  const [treeKey, setTreeKey] = useState(0);
+  const [expandDepth, setExpandDepth] = useState(2);
+  const [modalOpen, setModalOpen] = useState(false);
+
   const [fullPayload, setFullPayload] = useState<CellInspectorPayload | null>(null);
   const [loadingFull, setLoadingFull] = useState(false);
   const [fullError, setFullError] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
+
+  const [textDraft, setTextDraft] = useState("");
+  const [jsonDraft, setJsonDraft] = useState("");
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
+  /** Remembers whether original text was multi-line pretty JSON, or user explicitly formatted/compacted. */
+  const preferPrettyRef = useRef(false);
+  /** Baseline formatted JSON when entering JSON mode, so merely switching tabs never mutates textDraft. */
+  const jsonBaselineRef = useRef("");
+  /** Tracks the last inspected cell identity so saving the same cell preserves viewMode. */
+  const lastCellKeyRef = useRef<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  const cellKey = target
+    ? `${target.rowIndex}:${target.columnName}:${target.rowRef?.rowKey ?? target.clientRowId ?? ""}`
+    : null;
+
+  const initDraftsForValue = useCallback(
+    (value: DbValue, prettyFromServer?: string | null, preserveMode = false) => {
+      const raw = value.type === "null" ? "" : formatDbValue(value);
+      const isPretty = raw.includes("\n");
+      preferPrettyRef.current = isPretty;
+      const formatted =
+        prettyFromServer ??
+        (value.type === "json" || (value.type === "text" && isJsonContainerText(raw))
+          ? tryFormatJson(raw)
+          : raw);
+      setTextDraft(raw);
+      setJsonDraft(formatted);
+      jsonBaselineRef.current = formatted;
+      setSaveError(null);
+      if (!preserveMode) {
+        setViewMode(detectInitialMode(value, raw, Boolean(prettyFromServer)));
+      } else if (value.type === "null") {
+        setViewMode("text");
+      } else if (value.type === "bytes") {
+        setViewMode("hex");
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
+    setModalOpen(false);
+    setSaveError(null);
     if (!target) {
+      lastCellKeyRef.current = null;
       setFullPayload(null);
+      setFullError(null);
+      setLoadingFull(false);
+      setTextDraft("");
+      setJsonDraft("");
       return;
     }
-    setDraft(target.value.type === "null" ? "" : formatDbValue(target.value));
-    if (target.value.type === "json") setViewMode("json");
-    else if (target.value.type === "bytes") setViewMode("hex");
-    else setViewMode("text");
 
+    const sameCell = lastCellKeyRef.current === cellKey;
+    lastCellKeyRef.current = cellKey;
+    initDraftsForValue(target.value, null, sameCell);
     setFullError(null);
-    if (
+    setFullPayload(null);
+
+    const canFetchFull =
       target.value.type === "truncated" &&
-      sessionId &&
-      table &&
-      target.locator &&
-      (Object.keys(target.locator.matchValues).length > 0 || target.locator.rowLocator)
-    ) {
-      setLoadingFull(true);
-      api
-        .fetchFullCell(sessionId, schema ?? null, table, target.columnName, target.locator)
-        .then((payload) => {
-          setFullPayload(payload);
-          setDraft(payload.value.type === "null" ? "" : formatDbValue(payload.value));
-        })
-        .catch((err: unknown) => {
-          setFullPayload(null);
-          // The backend refuses unless exactly one row matches: say why the preview stays.
-          setFullError(
-            typeof err === "object" && err && "message" in err
-              ? String((err as { message: unknown }).message)
-              : String(err),
-          );
-        })
-        .finally(() => setLoadingFull(false));
-    } else {
-      setFullPayload(null);
+      Boolean(sessionId) &&
+      Boolean(table) &&
+      Boolean(target.locator) &&
+      (Object.keys(target.locator!.matchValues).length > 0 || Boolean(target.locator!.rowLocator));
+
+    if (!canFetchFull || !sessionId || !table || !target.locator) {
+      setLoadingFull(false);
+      return;
     }
-  }, [target, sessionId, schema, table]);
+
+    let cancelled = false;
+    setLoadingFull(true);
+    api
+      .fetchFullCell(sessionId, schema ?? null, table, target.columnName, target.locator)
+      .then((payload) => {
+        if (cancelled) return;
+        setFullPayload(payload);
+        initDraftsForValue(payload.value, payload.prettyJson, false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setFullPayload(null);
+        // The backend refuses unless exactly one row matches: say why the preview stays.
+        setFullError(
+          typeof err === "object" && err && "message" in err
+            ? String((err as { message: unknown }).message)
+            : String(err),
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingFull(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [target, cellKey, sessionId, schema, table, initDraftsForValue]);
 
   const activeValue = fullPayload?.value ?? target?.value ?? null;
-  // Only parse/pretty-print when the JSON view is shown, and once per value (not per render).
-  const prettyJson = useMemo(() => {
-    if (viewMode !== "json" || !activeValue) return null;
-    if (fullPayload?.prettyJson) return fullPayload.prettyJson;
-    if (activeValue.type !== "json" && activeValue.type !== "text") return null;
-    try {
-      return JSON.stringify(JSON.parse(activeValue.value), null, 2);
-    } catch {
-      return null;
-    }
-  }, [viewMode, activeValue, fullPayload]);
+  const canEditValue =
+    Boolean(editable && onSaveValue && activeValue) &&
+    !loadingFull &&
+    activeValue?.type !== "bytes" &&
+    activeValue?.type !== "truncated";
 
-  if (!target || !activeValue) return null;
+  const jsonParse = useMemo(() => {
+    if (viewMode !== "json") return null;
+    if (!jsonDraft.trim()) return { ok: false as const, error: "Empty value" };
+    return parseJson(jsonDraft);
+  }, [viewMode, jsonDraft]);
+
+  const hexDump = useMemo(() => {
+    if (viewMode !== "hex" || !activeValue) return "";
+    if (fullPayload?.hexDump) return fullPayload.hexDump;
+    if (activeValue.type === "null") return "NULL (0 B)";
+    if (activeValue.type === "bytes") {
+      const decoded = decodeBase64Bytes(activeValue.value.base64);
+      if (decoded) return formatHexDump(decoded, activeValue.value.byte_len);
+      return `Base64 (${formatBytes(activeValue.value.byte_len)}):\n${activeValue.value.base64}`;
+    }
+    const bytes = new TextEncoder().encode(textDraft);
+    if (bytes.length === 0) return "(empty · 0 B)";
+    return formatHexDump(bytes);
+  }, [viewMode, activeValue, fullPayload, textDraft]);
+
+  const serializeJsonDraftForStorage = useCallback((sourceJsonText: string): string | null => {
+    const parsed = parseJson(sourceJsonText);
+    if (!parsed.ok) return null;
+    return preferPrettyRef.current ? formatJson(parsed.value) : compactJson(parsed.value);
+  }, []);
+
+  const switchViewMode = (next: InspectorViewMode) => {
+    if (next === viewMode) return;
+    setSaveError(null);
+    if (viewMode === "json") {
+      // Sync edits made in JSON view back to textDraft only if user actually edited jsonDraft.
+      if (jsonDraft !== jsonBaselineRef.current) {
+        setTextDraft(serializeJsonDraftForStorage(jsonDraft) ?? jsonDraft);
+      }
+    }
+    if (next === "json") {
+      const formatted = tryFormatJson(textDraft);
+      setJsonDraft(formatted);
+      jsonBaselineRef.current = formatted;
+    }
+    setViewMode(next);
+  };
+
+  const handleFormatJson = (pretty: boolean) => {
+    const parsed = parseJson(jsonDraft);
+    if (!parsed.ok) {
+      setSaveError(`Cannot format invalid JSON: ${parsed.error}`);
+      return;
+    }
+    setSaveError(null);
+    preferPrettyRef.current = pretty;
+    setJsonDraft(pretty ? formatJson(parsed.value) : compactJson(parsed.value));
+  };
+
+  const handleTreeChange = useCallback((nextVal: JsonValue) => {
+    setSaveError(null);
+    setJsonDraft(formatJson(nextVal));
+  }, []);
+
+  const handleApply = () => {
+    if (!canEditValue || !onSaveValue || !activeValue) return;
+    setSaveError(null);
+
+    let rawToSave = textDraft;
+    if (viewMode === "json") {
+      const parsed = parseJson(jsonDraft);
+      if (!parsed.ok) {
+        if (activeValue.type === "json") {
+          setSaveError(
+            `Invalid JSON${parsed.line ? ` (line ${parsed.line}, col ${parsed.col})` : ""}: ${parsed.error}`,
+          );
+          return;
+        }
+        // For text columns, allow saving raw text even if invalid JSON.
+        rawToSave = jsonDraft;
+      } else {
+        rawToSave = preferPrettyRef.current ? formatJson(parsed.value) : compactJson(parsed.value);
+      }
+    } else if (activeValue.type === "json") {
+      const parsed = parseJson(textDraft);
+      if (!parsed.ok) {
+        setSaveError(
+          `Invalid JSON${parsed.line ? ` (line ${parsed.line}, col ${parsed.col})` : ""}: ${parsed.error}`,
+        );
+        return;
+      }
+    }
+
+    onSaveValue(parseEditedCellValue(rawToSave, activeValue, true));
+  };
+
+  const handleSaveFromModal = (val: JsonValue) => {
+    if (!canEditValue || !onSaveValue || !activeValue) return;
+    const pretty = formatJson(val);
+    setJsonDraft(pretty);
+    const rawToSave = preferPrettyRef.current ? pretty : compactJson(val);
+    setTextDraft(rawToSave);
+    jsonBaselineRef.current = pretty;
+    onSaveValue(parseEditedCellValue(rawToSave, activeValue, true));
+    setModalOpen(false);
+  };
 
   const handleCopy = async () => {
-    const content = viewMode === "json" && prettyJson ? prettyJson : draft;
-    await navigator.clipboard.writeText(content);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    const content =
+      viewMode === "hex"
+        ? hexDump
+        : viewMode === "json"
+          ? jsonDraft
+          : textDraft;
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setSaveError("Could not copy to the clipboard");
+    }
   };
+
+  const expandTreeAll = (depth: number) => {
+    setExpandDepth(depth);
+    setTreeKey((k) => k + 1);
+  };
+
+  const byteSize = useMemo(() => {
+    if (!activeValue) return null;
+    if (fullPayload?.byteLen != null) return fullPayload.byteLen;
+    if (activeValue.type === "bytes") return activeValue.value.byte_len;
+    if (activeValue.type === "truncated") return activeValue.value.total_bytes;
+    if (activeValue.type === "null") return null;
+    const text = viewMode === "json" ? jsonDraft : textDraft;
+    return new TextEncoder().encode(text).length;
+  }, [activeValue, fullPayload, viewMode, jsonDraft, textDraft]);
+
+  if (!target || !activeValue) {
+    return (
+      <div className="flex h-full flex-col border-l border-border bg-background">
+        <div className="flex items-center justify-between border-b border-border bg-surface px-3 py-2">
+          <div className="text-xs font-semibold text-foreground">Cell Inspector</div>
+          <button
+            type="button"
+            onClick={onClose}
+            title="Hide Cell Inspector"
+            aria-label="Hide Cell Inspector"
+            className="rounded p-1 text-muted hover:bg-surface-muted hover:text-foreground"
+          >
+            <PanelRightClose className="h-3.5 w-3.5" />
+          </button>
+        </div>
+        <div className="flex flex-1 flex-col items-center justify-center gap-1.5 p-4 text-center text-xs text-muted">
+          <span>Select a cell in the grid to inspect its value.</span>
+          <span className="text-[11px] opacity-80">
+            Supports Text, syntax-highlighted JSON / Tree, and Hex dump views.
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full flex-col border-l border-border bg-background">
-      <div className="flex items-center justify-between border-b border-border bg-surface px-3 py-2">
+      {/* Header */}
+      <div className="flex items-center justify-between gap-2 border-b border-border bg-surface px-3 py-2">
         <div className="min-w-0">
-          <div className="truncate text-xs font-semibold text-foreground">{target.columnName}</div>
-          <div className="flex items-center gap-1.5 text-[11px] text-muted">
+          <div className="truncate text-xs font-semibold text-foreground" title={target.columnName}>
+            {target.columnName}
+          </div>
+          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted">
             <Badge>{activeValue.type}</Badge>
-            {fullPayload && <span>{formatBytes(fullPayload.byteLen)}</span>}
+            <span>Row {target.rowIndex + 1}</span>
+            {byteSize != null && <span>· {formatBytes(byteSize)}</span>}
           </div>
         </div>
         <button
           type="button"
           onClick={onClose}
-          className="rounded p-1 text-muted hover:bg-surface-muted hover:text-foreground"
+          title="Hide Cell Inspector"
+          aria-label="Hide Cell Inspector"
+          className="shrink-0 rounded p-1 text-muted hover:bg-surface-muted hover:text-foreground"
         >
-          <X className="h-3.5 w-3.5" />
+          <PanelRightClose className="h-3.5 w-3.5" />
         </button>
       </div>
 
-      <div className="flex items-center justify-between border-b border-border px-2.5 py-1.5">
-        <div className="flex gap-1">
+      {/* Mode Switcher & Primary Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-border px-2.5 py-1.5">
+        <div className="flex gap-1" role="tablist" aria-label="Cell view format">
           {(["text", "json", "hex"] as const).map((mode) => (
             <button
               key={mode}
               type="button"
-              onClick={() => setViewMode(mode)}
-              className={`rounded px-2 py-0.5 text-[11px] font-medium uppercase ${
+              role="tab"
+              aria-selected={viewMode === mode}
+              onClick={() => switchViewMode(mode)}
+              className={cn(
+                "rounded px-2 py-0.5 text-[11px] font-medium uppercase transition-colors",
                 viewMode === mode
                   ? "bg-primary text-primary-foreground"
-                  : "text-muted hover:bg-surface-muted"
-              }`}
+                  : "text-muted hover:bg-surface-muted hover:text-foreground",
+              )}
             >
               {mode}
             </button>
@@ -146,7 +462,7 @@ export function CellInspector({
         </div>
 
         <div className="flex items-center gap-1">
-          <Button variant="ghost" size="xs" onClick={handleCopy}>
+          <Button variant="ghost" size="xs" onClick={() => void handleCopy()} title="Copy value">
             {copied ? <Check className="h-3 w-3 text-success" /> : <Copy className="h-3 w-3" />}
           </Button>
           {editable && onSaveValue && (
@@ -154,7 +470,10 @@ export function CellInspector({
               <Button
                 variant="outline"
                 size="xs"
-                onClick={() => onSaveValue({ type: "null" })}
+                onClick={() => {
+                  setSaveError(null);
+                  onSaveValue({ type: "null" });
+                }}
                 title="Set cell to NULL"
               >
                 NULL
@@ -162,12 +481,14 @@ export function CellInspector({
               <Button
                 variant="primary"
                 size="xs"
-                onClick={() =>
-                  onSaveValue(
-                    activeValue.type === "json"
-                      ? { type: "json", value: draft }
-                      : { type: "text", value: draft },
-                  )
+                disabled={!canEditValue}
+                onClick={handleApply}
+                title={
+                  canEditValue
+                    ? "Apply edit to changeset"
+                    : activeValue.type === "bytes"
+                      ? "Binary values cannot be edited as text"
+                      : "Wait for full value to load before editing"
                 }
               >
                 <Save className="h-3 w-3" />
@@ -178,6 +499,110 @@ export function CellInspector({
         </div>
       </div>
 
+      {/* JSON Sub-Toolbar */}
+      {viewMode === "json" && !loadingFull && (
+        <div className="flex flex-wrap items-center justify-between gap-1 border-b border-border bg-surface/60 px-2 py-1 text-[11px]">
+          <div className="flex items-center gap-0.5 rounded border border-border bg-background p-0.5">
+            <button
+              type="button"
+              onClick={() => setJsonSubMode("code")}
+              className={cn(
+                "flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium",
+                jsonSubMode === "code"
+                  ? "bg-primary text-primary-foreground"
+                  : "text-muted hover:bg-surface-muted hover:text-foreground",
+              )}
+            >
+              <Code2 className="h-3 w-3" />
+              Code
+            </button>
+            <button
+              type="button"
+              onClick={() => setJsonSubMode("tree")}
+              className={cn(
+                "flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium",
+                jsonSubMode === "tree"
+                  ? "bg-primary text-primary-foreground"
+                  : "text-muted hover:bg-surface-muted hover:text-foreground",
+              )}
+            >
+              <ListTree className="h-3 w-3" />
+              Tree
+            </button>
+          </div>
+
+          <div className="flex items-center gap-0.5">
+            {jsonSubMode === "code" ? (
+              <>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="h-5 px-1.5 text-[10px]"
+                  disabled={!jsonParse?.ok}
+                  onClick={() => handleFormatJson(true)}
+                  title="Pretty-print JSON"
+                >
+                  <Braces className="h-3 w-3" />
+                  Format
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="h-5 px-1.5 text-[10px]"
+                  disabled={!jsonParse?.ok}
+                  onClick={() => handleFormatJson(false)}
+                  title="Compact to single line"
+                >
+                  Compact
+                </Button>
+                <Button
+                  variant={wrapLines ? "outline" : "ghost"}
+                  size="xs"
+                  className="h-5 px-1.5 text-[10px]"
+                  onClick={() => setWrapLines((w) => !w)}
+                  title="Toggle line wrap"
+                >
+                  <WrapText className="h-3 w-3" />
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="h-5 px-1.5 text-[10px]"
+                  disabled={!jsonParse?.ok}
+                  onClick={() => expandTreeAll(Number.POSITIVE_INFINITY)}
+                  title="Expand all nodes"
+                >
+                  <ChevronsUpDown className="h-3 w-3" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="h-5 px-1.5 text-[10px]"
+                  disabled={!jsonParse?.ok}
+                  onClick={() => expandTreeAll(1)}
+                  title="Collapse all nodes"
+                >
+                  <ChevronsDownUp className="h-3 w-3" />
+                </Button>
+              </>
+            )}
+            <Button
+              variant="ghost"
+              size="xs"
+              className="h-5 px-1.5 text-[10px]"
+              onClick={() => setModalOpen(true)}
+              title="Open full JSON editor"
+            >
+              <Maximize2 className="h-3 w-3" />
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Alerts */}
       {fullError && activeValue.type === "truncated" && (
         <div
           role="alert"
@@ -187,36 +612,160 @@ export function CellInspector({
         </div>
       )}
 
-      <div className="flex-1 overflow-auto p-2.5">
+      {viewMode === "json" && !loadingFull && jsonParse && !jsonParse.ok && (
+        <div
+          role="status"
+          className="flex items-start gap-1.5 border-b border-warning/40 bg-warning/10 px-2.5 py-1.5 text-[11px] text-warning"
+        >
+          <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 break-words">
+            Not valid JSON
+            {jsonParse.line ? ` (line ${jsonParse.line}, col ${jsonParse.col})` : ""}
+            {jsonParse.error ? `: ${jsonParse.error}` : ""}
+          </span>
+        </div>
+      )}
+
+      {saveError && (
+        <div
+          role="alert"
+          className="flex items-start gap-1.5 border-b border-danger/40 bg-danger/10 px-2.5 py-1.5 text-[11px] text-danger"
+        >
+          <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 break-words">{saveError}</span>
+        </div>
+      )}
+
+      {/* Content Area */}
+      <div className="min-h-0 flex-1 overflow-hidden">
         {loadingFull ? (
           <div className="flex h-full items-center justify-center gap-2 text-xs text-muted">
             <Loader2 className="h-4 w-4 animate-spin" />
             Loading full cell value...
           </div>
         ) : viewMode === "hex" ? (
-          <pre className="whitespace-pre font-mono text-[11px] text-foreground">
-            {fullPayload?.hexDump ??
-              (activeValue.type === "bytes"
-                ? `Base64 (${formatBytes(activeValue.value.byte_len)}):\n${activeValue.value.base64}`
-                : "Not a binary value")}
-          </pre>
-        ) : viewMode === "json" && prettyJson ? (
-          <Textarea
-            value={editable ? draft : prettyJson}
-            readOnly={!editable}
-            onChange={(e) => setDraft(e.target.value)}
-            className="h-full resize-none font-mono"
-          />
+          <div className="h-full overflow-auto p-2.5">
+            <pre className="whitespace-pre font-mono text-[11px] leading-relaxed text-foreground">
+              {hexDump}
+            </pre>
+          </div>
+        ) : viewMode === "json" ? (
+          jsonSubMode === "tree" ? (
+            jsonParse?.ok ? (
+              <div className="h-full overflow-auto bg-input p-2">
+                <JsonTreeView
+                  key={treeKey}
+                  value={jsonParse.value}
+                  editable={canEditValue}
+                  onChange={handleTreeChange}
+                  defaultExpandDepth={expandDepth}
+                />
+              </div>
+            ) : (
+              <div className="flex h-full flex-col items-center justify-center gap-2 p-4 text-center text-xs text-muted">
+                <CircleAlert className="h-5 w-5 text-warning" />
+                <span>This cell does not contain valid JSON to display as a tree.</span>
+                <Button variant="outline" size="xs" onClick={() => setJsonSubMode("code")}>
+                  <Code2 className="h-3.5 w-3.5" />
+                  View in Code mode
+                </Button>
+              </div>
+            )
+          ) : (
+            <Suspense
+              fallback={
+                <div className="flex h-full items-center justify-center gap-2 text-xs text-muted">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Loading JSON viewer...
+                </div>
+              }
+            >
+              <JsonCodeEditor
+                key={cellKey ?? "empty"}
+                value={jsonDraft}
+                onChange={(val) => {
+                  setSaveError(null);
+                  setJsonDraft(val);
+                }}
+                isDark={isDark}
+                readOnly={!canEditValue}
+                lint
+                lineWrapping={wrapLines}
+                placeholder={activeValue.type === "null" ? "NULL" : ""}
+                onSave={canEditValue ? handleApply : undefined}
+                className="h-full min-h-0 overflow-hidden"
+              />
+            </Suspense>
+          )
         ) : (
-          <Textarea
-            value={draft}
-            readOnly={!editable}
-            onChange={(e) => setDraft(e.target.value)}
-            placeholder={activeValue.type === "null" ? "NULL" : ""}
-            className="h-full resize-none font-mono"
-          />
+          <div className="h-full p-2.5">
+            <Textarea
+              value={textDraft}
+              readOnly={!canEditValue}
+              onChange={(e) => {
+                setSaveError(null);
+                setTextDraft(e.target.value);
+              }}
+              placeholder={activeValue.type === "null" ? "NULL" : ""}
+              spellCheck={false}
+              className="h-full resize-none font-mono"
+            />
+          </div>
         )}
       </div>
+
+      {/* Fullscreen / Modal JSON Editor */}
+      {modalOpen && (
+        <Suspense fallback={null}>
+          <JsonEditorDialog
+            title={target.columnName}
+            subtitle={`Row ${target.rowIndex + 1}${table ? ` · ${table}` : ""}`}
+            initialText={jsonDraft}
+            readOnly={!canEditValue}
+            isDark={isDark}
+            initialMode={jsonSubMode === "tree" ? "tree" : "text"}
+            saveLabel="Apply"
+            onSave={canEditValue ? handleSaveFromModal : undefined}
+            onClose={() => setModalOpen(false)}
+          />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Slim docked right-edge rail with a vertically centered arrow toggle button.
+ * Keeps the Cell Inspector collapsed by default without overlapping the grid's
+ * vertical scrollbar or cells.
+ */
+export function CellInspectorEdgeToggle({
+  open,
+  hasTarget,
+  columnName,
+  onToggle,
+}: {
+  open: boolean;
+  hasTarget: boolean;
+  columnName?: string | null;
+  onToggle: () => void;
+}) {
+  if (open) return null;
+  const label = hasTarget && columnName
+    ? `Open Cell Inspector (${columnName})`
+    : "Open Cell Inspector";
+
+  return (
+    <div className="flex h-full w-4 shrink-0 flex-col items-center justify-center border-l border-border bg-surface/60">
+      <button
+        type="button"
+        onClick={onToggle}
+        title={label}
+        aria-label={label}
+        className="flex h-14 w-full items-center justify-center text-muted transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/50"
+      >
+        <ChevronLeft className="h-3.5 w-3.5" />
+      </button>
     </div>
   );
 }

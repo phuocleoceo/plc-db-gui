@@ -4,6 +4,8 @@ import {
   ChevronRight,
   Download,
   Loader2,
+  PanelRightClose,
+  PanelRightOpen,
   Plus,
   RefreshCw,
   Wrench,
@@ -12,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import {
   CellInspector,
+  CellInspectorEdgeToggle,
   type InspectedCellTarget,
 } from "../components/DataGrid/CellInspector";
 import { ChangesetBar } from "../components/DataGrid/ChangesetBar";
@@ -61,7 +64,7 @@ function errorMessage(err: unknown): string {
     : String(err);
 }
 
-export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
+export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDark?: boolean }) {
   const session = useConnectionStore((s) => s.activeSessions[tab.sessionId]);
   const connection = useConnectionStore((s) =>
     s.connections.find((c) => c.id === tab.connectionId),
@@ -98,6 +101,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [inspected, setInspected] = useState<InspectedCellTarget | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [previewModal, setPreviewModal] = useState<ChangesetPreview | null>(null);
   const [committing, setCommitting] = useState(false);
   /** Row whose statement failed the affected-rows guard on the last save (highlighted). */
@@ -213,6 +217,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
         });
         setResult(res);
         setErrorRowKey(null);
+        setInspected(null);
 
         // Keyset paging needs a non-null unique key: primary key or unique NOT NULL key.
         const detectedPkCols = keysetColumnsOf(res);
@@ -509,11 +514,25 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
 
   // Stable grid callbacks keep the memoized DataGrid from re-rendering on unrelated state changes
   const handleGridEditCell = useCallback(
-    (row: RowRef, col: string, val: DbValue) => recordCellEdit(tab.id, row, col, val),
+    (row: RowRef, col: string, val: DbValue) => {
+      recordCellEdit(tab.id, row, col, val);
+      setInspected((prev) =>
+        prev && prev.rowRef?.rowKey === row.rowKey && prev.columnName === col
+          ? { ...prev, value: val }
+          : prev,
+      );
+    },
     [recordCellEdit, tab.id],
   );
   const handleGridEditInsertedCell = useCallback(
-    (rowId: string, col: string, val: DbValue) => updateInsertedRowCell(tab.id, rowId, col, val),
+    (rowId: string, col: string, val: DbValue) => {
+      updateInsertedRowCell(tab.id, rowId, col, val);
+      setInspected((prev) =>
+        prev && prev.clientRowId === rowId && prev.columnName === col
+          ? { ...prev, value: val }
+          : prev,
+      );
+    },
     [updateInsertedRowCell, tab.id],
   );
   const handleGridToggleDeleteRow = useCallback(
@@ -521,13 +540,23 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
     [toggleDeleteRow, tab.id],
   );
   const handleGridRevertRow = useCallback(
-    (row: RowRef) => revertRow(tab.id, row),
+    (row: RowRef) => {
+      revertRow(tab.id, row);
+      setInspected((prev) => (prev && prev.rowRef?.rowKey === row.rowKey ? null : prev));
+    },
     [revertRow, tab.id],
   );
   const handleGridRemoveInsertedRow = useCallback(
-    (rowId: string) => removeInsertedRow(tab.id, rowId),
+    (rowId: string) => {
+      removeInsertedRow(tab.id, rowId);
+      setInspected((prev) => (prev && prev.clientRowId === rowId ? null : prev));
+    },
     [removeInsertedRow, tab.id],
   );
+  const handleOpenInspector = useCallback((target: InspectedCellTarget) => {
+    setInspected(target);
+    setInspectorOpen(true);
+  }, []);
   const handleGridUndo = useEventCallback(() => {
     if (undoLast(tab.id)) {
       setStatusMessage("Undid last grid edit");
@@ -707,6 +736,22 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
           >
             <ChevronRight className="h-3.5 w-3.5" />
           </Button>
+          <span className="h-4 w-px bg-border" />
+          <Button
+            variant={inspectorOpen ? "primary" : "ghost"}
+            size="xs"
+            onClick={() => setInspectorOpen((o) => !o)}
+            title={inspectorOpen ? "Hide Cell Inspector" : "Show Cell Inspector"}
+            aria-label={inspectorOpen ? "Hide Cell Inspector" : "Show Cell Inspector"}
+            aria-pressed={inspectorOpen}
+          >
+            {inspectorOpen ? (
+              <PanelRightClose className="h-3.5 w-3.5" />
+            ) : (
+              <PanelRightOpen className="h-3.5 w-3.5" />
+            )}
+            Inspector
+          </Button>
         </div>
       </div>
 
@@ -732,10 +777,10 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
         </div>
       )}
 
-      {/* Main Grid + Optional Cell Inspector */}
-      <div className="min-h-0 flex-1">
-        <PanelGroup direction="horizontal">
-          <Panel minSize={40}>
+      {/* Main Grid + Collapsible Cell Inspector (collapsed by default) */}
+      <div className="flex min-h-0 flex-1">
+        <PanelGroup direction="horizontal" className="min-w-0 flex-1">
+          <Panel id="table-grid" order={1} minSize={40}>
             <DataGrid
               tableName={tableName}
               columns={result?.columns ?? EMPTY_COLUMNS}
@@ -756,32 +801,49 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
               onUndo={handleGridUndo}
               onSave={handleGridSave}
               onInspectCell={setInspected}
+              onOpenInspector={handleOpenInspector}
               onForeignKeyJump={handleForeignKeyJump}
             />
           </Panel>
 
-          {inspected && (
+          {inspectorOpen && (
             <>
               <PanelResizeHandle className="w-1 bg-border hover:bg-primary/60 transition-colors" />
-              <Panel defaultSize={28} minSize={20} maxSize={50}>
+              <Panel id="table-inspector" order={2} defaultSize={30} minSize={20} maxSize={55}>
                 <CellInspector
                   sessionId={tab.sessionId}
                   schema={tab.schema ?? null}
                   table={tableName}
                   target={inspected}
-                  editable={!readOnly && !identityLocked && Boolean(inspected.rowRef)}
+                  isDark={isDark}
+                  editable={
+                    !readOnly &&
+                    !identityLocked &&
+                    Boolean(inspected?.rowRef || inspected?.clientRowId)
+                  }
                   onSaveValue={(newVal) => {
+                    if (!inspected) return;
                     if (inspected.rowRef) {
                       recordCellEdit(tab.id, inspected.rowRef, inspected.columnName, newVal);
                       setInspected({ ...inspected, value: newVal });
+                    } else if (inspected.clientRowId) {
+                      updateInsertedRowCell(tab.id, inspected.clientRowId, inspected.columnName, newVal);
+                      setInspected({ ...inspected, value: newVal });
                     }
                   }}
-                  onClose={() => setInspected(null)}
+                  onClose={() => setInspectorOpen(false)}
                 />
               </Panel>
             </>
           )}
         </PanelGroup>
+
+        <CellInspectorEdgeToggle
+          open={inspectorOpen}
+          hasTarget={Boolean(inspected)}
+          columnName={inspected?.columnName}
+          onToggle={() => setInspectorOpen(true)}
+        />
       </div>
 
       {/* Changeset Bar (U-21) */}
@@ -799,6 +861,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
         onDiscard={() => {
           discardTab(tab.id);
           setErrorRowKey(null);
+          setInspected(null);
         }}
       />
 
