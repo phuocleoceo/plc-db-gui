@@ -99,6 +99,18 @@ Chỉ sinh ra tại **1 nơi duy nhất**: `ConnectionInner::handle_marker_reset
 
 ---
 
+### Phần D — Tối ưu giới hạn dòng phía server cho MSSQL (`SET ROWCOUNT`)
+
+- **File**: `crates/plc-db-drivers/src/mssql.rs`
+- **Thay đổi**:
+  - Thêm `is_plain_read_select(sql)` chỉ chấp nhận `SELECT` / `WITH` thuần đọc (loại trừ `SELECT ... INTO`, `WITH ... INSERT/UPDATE/DELETE/MERGE`, `EXEC`, DDL và batch tự gọi `ROWCOUNT`).
+  - Tách `MssqlSession::run_statement(..., cap_selects: bool)`:
+    - Với `execute_statement` (`cap_selects = true`): đặt `SET ROWCOUNT (max_rows + 1)` trước khi chạy `SELECT` thuần đọc, và luôn reset `SET ROWCOUNT 0` ngay sau đó (nếu reset thất bại hoặc bị cancel, hủy kết nối `*guard = None` để không bao giờ rò rỉ `ROWCOUNT` sang lệnh sau).
+    - Tránh việc phải drop/reconnect trên session thường, và tránh phải đọc bỏ (drain) hàng triệu dòng qua mạng khi đang mở `BEGIN TRAN` / `#temp` table.
+    - `query_table_page` truyền `cap_selects = false` (vì SQL phân trang đã có `OFFSET ... FETCH NEXT`).
+
+---
+
 ## 3. Kế hoạch kiểm tra
 
 - **Không** chạy `cargo build` / `cargo test`.

@@ -48,7 +48,236 @@ pub struct MssqlSession {
     sticky_state: AtomicBool,
 }
 
+/// True for read-only SELECT / WITH queries (after leading whitespace and
+/// comments) where `SET ROWCOUNT` can safely cap output server-side.
+/// Excludes mutating statements (`SELECT ... INTO`, `WITH ... INSERT/UPDATE/
+/// DELETE/MERGE`, `EXEC`, DDL) and batches that mention `ROWCOUNT` themselves.
+fn is_plain_read_select(sql: &str) -> bool {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(r) = rest.strip_prefix("/*") {
+            match r.find("*/") {
+                Some(end) => rest = r[end + 2..].trim_start(),
+                None => return false,
+            }
+        } else if rest.starts_with("--") {
+            match rest.find('\n') {
+                Some(end) => rest = rest[end + 1..].trim_start(),
+                None => return false,
+            }
+        } else {
+            break;
+        }
+    }
+    let starts_select = if rest.starts_with('(') {
+        true
+    } else {
+        let word: String = rest
+            .chars()
+            .take_while(char::is_ascii_alphabetic)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        matches!(word.as_str(), "SELECT" | "WITH")
+    };
+    if !starts_select {
+        return false;
+    }
+    // Reject statements that mutate data or manage ROWCOUNT themselves.
+    !rest
+        .to_ascii_uppercase()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|w| {
+            matches!(
+                w,
+                "INTO"
+                    | "INSERT"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "MERGE"
+                    | "EXEC"
+                    | "EXECUTE"
+                    | "CREATE"
+                    | "ALTER"
+                    | "DROP"
+                    | "TRUNCATE"
+                    | "ROWCOUNT"
+            )
+        })
+}
+
 impl MssqlSession {
+    /// Runs user / grid SQL, streaming at most `max_rows + 1` rows per result set.
+    ///
+    /// With `cap_selects`, a plain read-only SELECT runs under
+    /// `SET ROWCOUNT (max_rows + 1)` (reset to `0` right after), so SQL Server
+    /// stops producing rows on its own: no connection drop/reconnect is needed on
+    /// stateless sessions, and open-transaction / `#temp` sessions do not have to
+    /// drain millions of unread rows over the wire. Grid pages pass `false`
+    /// because their SQL already carries `OFFSET ... FETCH NEXT`.
+    async fn run_statement(
+        &self,
+        sql: &str,
+        cancel: CancellationToken,
+        limits: FetchLimits,
+        cap_selects: bool,
+    ) -> DbResult<Vec<QueryResult>> {
+        let start = Instant::now();
+        if may_change_structure(sql) {
+            self.structure_cache.clear();
+        }
+        let mut guard = self.lock_client().await?;
+        let discardable = self.can_discard_connection();
+        let client = live(&mut guard)?;
+        let max_rows = limits.max_rows.map(|m| m as usize);
+        let grid = !limits.full_values;
+        // Set when rows were left unread on the wire (early stop at `max_rows`).
+        let mut left_pending = false;
+
+        let mut rowcount_set = false;
+        if let Some(limit) = max_rows.filter(|&m| cap_selects && m < i32::MAX as usize) {
+            if is_plain_read_select(sql) {
+                let cap_sql = format!("SET ROWCOUNT {}", limit + 1);
+                if let Ok(stream) = client.simple_query(cap_sql).await {
+                    rowcount_set = stream.into_results().await.is_ok();
+                }
+            }
+        }
+
+        let fut = async {
+            // U-01: Stream QueryItems from tiberius and stop at max_rows + 1
+            let mut stream = client.simple_query(sql).await.map_err(map_tds_err)?;
+            let mut out: Vec<QueryResult> = Vec::new();
+            let mut current_cols: Option<Vec<ColumnMeta>> = None;
+            let mut current_rows: Vec<Vec<DbValue>> = Vec::new();
+            let mut current_has_more = false;
+
+            while let Some(item) = stream.try_next().await.map_err(map_tds_err)? {
+                match item {
+                    QueryItem::Metadata(meta) => {
+                        if let Some(cols) = current_cols.take() {
+                            out.push(QueryResult {
+                                columns: cols,
+                                rows: std::mem::take(&mut current_rows),
+                                rows_affected: None,
+                                total_rows: None,
+                                total_rows_estimated: false,
+                                elapsed_ms: start.elapsed().as_millis() as u64,
+                                has_more: current_has_more,
+                                message: None,
+                                result_id: None,
+                                row_identity_mode: None,
+                                row_identity_columns: vec![],
+                                row_locators: None,
+                                metadata_warning: None,
+                            });
+                            current_has_more = false;
+                        }
+                        current_cols = Some(column_metas(meta.columns()));
+                    }
+                    QueryItem::Row(row) => {
+                        if current_cols.is_none() {
+                            current_cols = Some(column_metas(row.columns()));
+                        }
+                        if let Some(limit) = max_rows {
+                            if current_rows.len() >= limit {
+                                current_has_more = true;
+                                if rowcount_set {
+                                    // Server already capped output at `limit + 1`:
+                                    // drain only the trailing DONE token so the
+                                    // connection stays warm and reusable.
+                                    while stream.try_next().await.map_err(map_tds_err)?.is_some() {}
+                                    break;
+                                }
+                                if discardable {
+                                    // The connection is dropped below instead of
+                                    // draining the remaining rows.
+                                    left_pending = true;
+                                    break;
+                                }
+                                // Open transaction / #temp state: keep the
+                                // connection, so the rest must be read off the wire.
+                                while stream.try_next().await.map_err(map_tds_err)?.is_some() {}
+                                break;
+                            }
+                        }
+                        current_rows.push(row_to_values(row, grid));
+                    }
+                }
+            }
+
+            if let Some(cols) = current_cols {
+                out.push(QueryResult {
+                    columns: cols,
+                    rows: current_rows,
+                    rows_affected: None,
+                    total_rows: None,
+                    total_rows_estimated: false,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    has_more: current_has_more,
+                    message: None,
+                    result_id: None,
+                    row_identity_mode: None,
+                    row_identity_columns: vec![],
+                    row_locators: None,
+                    metadata_warning: None,
+                });
+            }
+
+            if out.is_empty() {
+                out.push(QueryResult {
+                    columns: vec![],
+                    rows: vec![],
+                    rows_affected: Some(0),
+                    total_rows: None,
+                    total_rows_estimated: false,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    has_more: false,
+                    message: Some("Command completed successfully".into()),
+                    result_id: None,
+                    row_identity_mode: None,
+                    row_identity_columns: vec![],
+                    row_locators: None,
+                    metadata_warning: None,
+                });
+            }
+            Ok::<Vec<QueryResult>, DbError>(out)
+        };
+
+        let res = tokio::select! {
+            _ = cancel.cancelled() => None,
+            res = fut => Some(res),
+        };
+        match res {
+            None => {
+                // Dropping the TCP connection stops the server side and avoids
+                // leaving SET ROWCOUNT active on a cancelled session.
+                if discardable || rowcount_set {
+                    *guard = None;
+                }
+                Err(DbError::Cancelled)
+            }
+            Some(res) => {
+                if left_pending {
+                    *guard = None;
+                } else if let Some(client) = guard.as_mut() {
+                    if rowcount_set {
+                        let reset_ok = match client.simple_query("SET ROWCOUNT 0").await {
+                            Ok(stream) => stream.into_results().await.is_ok(),
+                            Err(_) => false,
+                        };
+                        if !reset_ok {
+                            // Never reuse a connection that may still have ROWCOUNT set.
+                            *guard = None;
+                            return res;
+                        }
+                    }
+                    self.track_session_state(client, sql, res.is_ok()).await;
+                }
+                res
+            }
+        }
+    }
+
     /// Table structure for grid annotations, served from a short TTL cache.
     async fn cached_table_structure(
         &self,
@@ -700,134 +929,7 @@ impl DbSession for MssqlSession {
         cancel: CancellationToken,
         limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
-        let start = Instant::now();
-        if may_change_structure(sql) {
-            self.structure_cache.clear();
-        }
-        let mut guard = self.lock_client().await?;
-        let discardable = self.can_discard_connection();
-        let client = live(&mut guard)?;
-        let max_rows = limits.max_rows.map(|m| m as usize);
-        let grid = !limits.full_values;
-        // Set when rows were left unread on the wire (early stop at `max_rows`).
-        let mut left_pending = false;
-
-        let fut = async {
-            // U-01: Stream QueryItems from tiberius and stop at max_rows + 1
-            let mut stream = client.simple_query(sql).await.map_err(map_tds_err)?;
-            let mut out: Vec<QueryResult> = Vec::new();
-            let mut current_cols: Option<Vec<ColumnMeta>> = None;
-            let mut current_rows: Vec<Vec<DbValue>> = Vec::new();
-            let mut current_has_more = false;
-
-            while let Some(item) = stream.try_next().await.map_err(map_tds_err)? {
-                match item {
-                    QueryItem::Metadata(meta) => {
-                        if let Some(cols) = current_cols.take() {
-                            out.push(QueryResult {
-                                columns: cols,
-                                rows: std::mem::take(&mut current_rows),
-                                rows_affected: None,
-                                total_rows: None,
-                                total_rows_estimated: false,
-                                elapsed_ms: start.elapsed().as_millis() as u64,
-                                has_more: current_has_more,
-                                message: None,
-                                result_id: None,
-                                row_identity_mode: None,
-                                row_identity_columns: vec![],
-                                row_locators: None,
-                                metadata_warning: None,
-                            });
-                            current_has_more = false;
-                        }
-                        current_cols = Some(column_metas(meta.columns()));
-                    }
-                    QueryItem::Row(row) => {
-                        if current_cols.is_none() {
-                            current_cols = Some(column_metas(row.columns()));
-                        }
-                        if let Some(limit) = max_rows {
-                            if current_rows.len() >= limit {
-                                current_has_more = true;
-                                if discardable {
-                                    // The connection is dropped below instead of
-                                    // draining the remaining rows.
-                                    left_pending = true;
-                                    break;
-                                }
-                                // Open transaction / #temp state: keep the
-                                // connection, so the rest must be read off the wire.
-                                while stream.try_next().await.map_err(map_tds_err)?.is_some() {}
-                                break;
-                            }
-                        }
-                        current_rows.push(row_to_values(row, grid));
-                    }
-                }
-            }
-
-            if let Some(cols) = current_cols {
-                out.push(QueryResult {
-                    columns: cols,
-                    rows: current_rows,
-                    rows_affected: None,
-                    total_rows: None,
-                    total_rows_estimated: false,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                    has_more: current_has_more,
-                    message: None,
-                    result_id: None,
-                    row_identity_mode: None,
-                    row_identity_columns: vec![],
-                    row_locators: None,
-                    metadata_warning: None,
-                });
-            }
-
-            if out.is_empty() {
-                out.push(QueryResult {
-                    columns: vec![],
-                    rows: vec![],
-                    rows_affected: Some(0),
-                    total_rows: None,
-                    total_rows_estimated: false,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                    has_more: false,
-                    message: Some("Command completed successfully".into()),
-                    result_id: None,
-                    row_identity_mode: None,
-                    row_identity_columns: vec![],
-                    row_locators: None,
-                    metadata_warning: None,
-                });
-            }
-            Ok::<Vec<QueryResult>, DbError>(out)
-        };
-
-        let res = tokio::select! {
-            _ = cancel.cancelled() => None,
-            res = fut => Some(res),
-        };
-        match res {
-            None => {
-                // Dropping the TCP connection is the only way to stop the server
-                // side with tiberius; otherwise the next request would wait for the
-                // cancelled query to finish and drain its whole result.
-                if discardable {
-                    *guard = None;
-                }
-                Err(DbError::Cancelled)
-            }
-            Some(res) => {
-                if left_pending {
-                    *guard = None;
-                } else if let Some(client) = guard.as_mut() {
-                    self.track_session_state(client, sql, res.is_ok()).await;
-                }
-                res
-            }
-        }
+        self.run_statement(sql, cancel, limits, true).await
     }
 
     async fn execute_checked_transaction(
@@ -955,13 +1057,14 @@ impl DbSession for MssqlSession {
         // `max_rows` = LIMIT + 1: the page SQL already has FETCH NEXT, so the
         // stream ends right after the sentinel row and nothing is left to drain.
         let mut results = self
-            .execute_statement(
+            .run_statement(
                 &sql,
                 cancel.clone(),
                 FetchLimits {
                     max_rows: Some(fetch_limit),
                     ..Default::default()
                 },
+                false,
             )
             .await?;
         let mut page = results.pop().unwrap_or_else(empty_query_result);
@@ -1169,5 +1272,31 @@ impl DbSession for MssqlSession {
             plan,
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_read_select_detects_safe_queries_for_rowcount() {
+        assert!(is_plain_read_select("SELECT * FROM dbo.orders"));
+        assert!(is_plain_read_select(
+            "  /* note */\n-- line\nselect a, updated_at from t"
+        ));
+        assert!(is_plain_read_select(
+            "WITH cte AS (SELECT 1 AS n) SELECT * FROM cte"
+        ));
+        assert!(is_plain_read_select("(SELECT 1)"));
+
+        assert!(!is_plain_read_select("SELECT * INTO #tmp FROM dbo.orders"));
+        assert!(!is_plain_read_select(
+            "WITH cte AS (SELECT * FROM t) DELETE FROM cte"
+        ));
+        assert!(!is_plain_read_select("UPDATE t SET a = 1"));
+        assert!(!is_plain_read_select("EXEC sp_who2"));
+        assert!(!is_plain_read_select("SET ROWCOUNT 10; SELECT * FROM t"));
+        assert!(!is_plain_read_select("/* unterminated SELECT 1"));
     }
 }
