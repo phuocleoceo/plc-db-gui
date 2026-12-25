@@ -5163,7 +5163,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plc-db-core"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5182,7 +5182,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-drivers"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5214,7 +5214,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-gui"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "chrono",
  "futures",
@@ -5244,7 +5244,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-io"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "calamine",
  "csv",
@@ -5260,7 +5260,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-sql"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -5274,7 +5274,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-ssh"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "async-trait",
  "plc-db-core",
@@ -5287,7 +5287,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-storage"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -5307,7 +5307,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-tests"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "chrono",
  "plc-db-core",

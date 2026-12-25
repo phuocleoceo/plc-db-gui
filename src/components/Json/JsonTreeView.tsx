@@ -11,9 +11,12 @@ import {
 import { cn } from "../../lib/cn";
 import {
   asExtJsonScalar,
+  compactJson,
   formatJson,
   isEditableExtJson,
   isPlainObject,
+  JsonNumber,
+  parseJsonLossless,
   renameKeyAtPath,
   uniqueKey,
   updateAtPath,
@@ -196,13 +199,10 @@ const JsonNode = memo(function JsonNode({
     else if (typeof value === "string") next = text;
     else {
       // Numbers / booleans / null: parse as a JSON literal, fall back to a string.
-      try {
-        next = JSON.parse(text) as JsonValue;
-      } catch {
-        next = text;
-      }
+      const parsed = parseJsonLossless(text);
+      next = parsed.ok ? parsed.value : text;
     }
-    if (JSON.stringify(next) !== JSON.stringify(value)) {
+    if (compactJson(next) !== compactJson(value)) {
       ctx.onChange(updateAtPath(ctx.root, path, next));
     }
   };
@@ -292,7 +292,7 @@ const JsonNode = memo(function JsonNode({
                   ? ext.text
                   : typeof value === "string"
                     ? value
-                    : JSON.stringify(value)
+                    : compactJson(value)
               }
               onCommit={commitValue}
               onCancel={() => ctx.setEdit(null)}
@@ -381,6 +381,8 @@ function ScalarValue({ value }: { value: JsonValue }) {
     );
   if (typeof value === "number")
     return <span className="text-(--json-number)">{value}</span>;
+  if (value instanceof JsonNumber)
+    return <span className="text-(--json-number)">{value.raw}</span>;
   if (typeof value === "string") {
     const cut = value.length > STRING_PREVIEW;
     return (
@@ -398,7 +400,7 @@ function ScalarValue({ value }: { value: JsonValue }) {
     );
   }
   // Non-scalar Extended JSON wrapper we do not special-case: show compact JSON.
-  return <span className="text-(--json-ext)">{JSON.stringify(value)}</span>;
+  return <span className="text-(--json-ext)">{compactJson(value)}</span>;
 }
 
 function RowAction({

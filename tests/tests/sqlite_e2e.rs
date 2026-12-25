@@ -285,3 +285,38 @@ fn local_store_and_aes_gcm_fallback_vault() {
     vault.delete_secret("k1").unwrap();
     assert_eq!(vault.get_secret("k1").unwrap(), None);
 }
+
+/// The row limit only cuts what is shown: a write returning more rows than the
+/// limit is still applied completely, and exactly once.
+#[tokio::test]
+async fn sqlite_row_limit_does_not_cut_a_write_short() {
+    let mut cfg = make_test_config(DatabaseEngine::Sqlite);
+    cfg.file_path = Some(":memory:".into());
+    let session = SqliteDriver.connect(&cfg).await.expect("connect sqlite");
+    let cancel = CancellationToken::new();
+    session
+        .execute_transaction(&["CREATE TABLE log (id INTEGER)".into()], cancel.clone())
+        .await
+        .expect("create table");
+
+    let inserted = session
+        .execute_statement(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 800) \
+             INSERT INTO log SELECT i FROM n RETURNING id",
+            cancel.clone(),
+            FetchLimits {
+                max_rows: Some(500),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("insert returning");
+    assert_eq!(inserted[0].rows.len(), 500);
+    assert!(inserted[0].has_more);
+
+    let count = session
+        .execute_statement("SELECT COUNT(*) FROM log", cancel, FetchLimits::default())
+        .await
+        .expect("count");
+    assert_eq!(count[0].rows[0][0], DbValue::Int64("800".into()));
+}

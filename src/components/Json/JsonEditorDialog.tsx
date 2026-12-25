@@ -19,7 +19,15 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "../../lib/cn";
-import { compactJson, formatJson, parseJson, type JsonValue } from "../../lib/json";
+import {
+  compactJson,
+  formatJson,
+  parseJson,
+  parseJsonLossless,
+  tryCompactJson,
+  tryFormatJson,
+  type JsonValue,
+} from "../../lib/json";
 import { Badge, Button } from "../ui/primitives";
 import { JsonCodeEditor, type JsonCodeEditorHandle } from "./JsonCodeEditor";
 import { JsonTreeView } from "./JsonTreeView";
@@ -35,8 +43,11 @@ export interface JsonEditorDialogProps {
   isDark: boolean;
   initialMode?: JsonEditorMode;
   saveLabel?: string;
-  /** Throw (or reject) to keep the dialog open and show the error. */
-  onSave?: (value: JsonValue) => Promise<void> | void;
+  /**
+   * Gets the edited JSON as plain JS values and as text (`text` keeps numbers that
+   * JS would round). Throw (or reject) to keep the dialog open and show the error.
+   */
+  onSave?: (value: JsonValue, text: string) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -59,9 +70,9 @@ export function JsonEditorDialog({
   onClose,
 }: JsonEditorDialogProps) {
   const initial = useMemo(() => {
-    const parsed = parseJson(initialText);
+    const parsed = parseJsonLossless(initialText);
     return parsed.ok
-      ? { value: parsed.value, text: formatJson(parsed.value), valid: true }
+      ? { value: parsed.value, text: tryFormatJson(initialText), valid: true }
       : { value: {} as JsonValue, text: initialText, valid: false };
   }, [initialText]);
 
@@ -84,7 +95,7 @@ export function JsonEditorDialog({
   const [copied, setCopied] = useState(false);
   const editorRef = useRef<JsonCodeEditorHandle>(null);
 
-  const textParse = useMemo(() => (mode === "text" ? parseJson(text) : null), [mode, text]);
+  const textParse = useMemo(() => (mode === "text" ? parseJsonLossless(text) : null), [mode, text]);
 
   const setTreeValue = useCallback((next: JsonValue) => {
     setTree((h) => ({
@@ -134,7 +145,7 @@ export function JsonEditorDialog({
       setMode("text");
       return;
     }
-    const parsed = parseJson(text);
+    const parsed = parseJsonLossless(text);
     if (!parsed.ok) {
       setError(`Fix the JSON before switching to Tree mode: ${parsed.error}`);
       if (parsed.line) editorRef.current?.goTo(parsed.line, parsed.col);
@@ -162,7 +173,8 @@ export function JsonEditorDialog({
     setSaving(true);
     setError(null);
     try {
-      await onSave(value);
+      const savedText = mode === "tree" ? formatJson(value) : text;
+      await onSave(JSON.parse(savedText) as JsonValue, savedText);
     } catch (err) {
       setError(typeof err === "object" && err && "message" in err ? String(err.message) : String(err));
     } finally {
@@ -188,7 +200,7 @@ export function JsonEditorDialog({
       return;
     }
     setError(null);
-    setText(pretty ? formatJson(parsed.value) : compactJson(parsed.value));
+    setText(pretty ? tryFormatJson(text) : tryCompactJson(text));
   };
 
   const expandAll = (depth: number) => {

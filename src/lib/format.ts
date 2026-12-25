@@ -60,6 +60,14 @@ export function parseEditedCellValue(raw: string, original?: DbValue, dirty = tr
   }
 }
 
+/** Reads the usual true / false spellings; `null` when `raw` is neither. */
+export function parseBoolText(raw: string): boolean | null {
+  const text = raw.trim().toLowerCase();
+  if (["true", "t", "yes", "y", "on", "1"].includes(text)) return true;
+  if (["false", "f", "no", "n", "off", "0"].includes(text)) return false;
+  return null;
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;

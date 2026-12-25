@@ -151,6 +151,9 @@ pub enum QueryExecutionEvent {
         statement_index: u32,
         result_set_index: u32,
         result: QueryResult,
+        /// `fetch_more_result_rows` works for this result. It re-runs the
+        /// statement, so this is `false` for anything that may write.
+        can_load_more: bool,
     },
     Message {
         statement_index: u32,

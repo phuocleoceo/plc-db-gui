@@ -3,8 +3,18 @@ export type JsonValue =
   | boolean
   | number
   | string
+  | JsonNumber
   | JsonValue[]
   | { [key: string]: JsonValue };
+
+/**
+ * A number literal that a JS number cannot reproduce exactly (`1234567890123456789`,
+ * `1.0`). Only `parseJsonLossless` creates it; `formatJson` / `compactJson` write
+ * `raw` back unchanged.
+ */
+export class JsonNumber {
+  constructor(readonly raw: string) {}
+}
 
 export type JsonObject = { [key: string]: JsonValue };
 export type JsonPath = (string | number)[];
@@ -33,13 +43,113 @@ export function parseJson(text: string): JsonParseResult {
   }
 }
 
-export const formatJson = (value: unknown) => JSON.stringify(value, null, 2);
-export const compactJson = (value: unknown) => JSON.stringify(value);
+/** Like `parseJson`, but numbers JS would round or rewrite are kept as `JsonNumber`. */
+export function parseJsonLossless(text: string): JsonParseResult {
+  const plain = parseJson(text);
+  if (!plain.ok) return plain;
+  try {
+    return { ok: true, value: readLossless(text) };
+  } catch (err) {
+    // Nested deeper than the stack allows: refuse rather than return rounded numbers.
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** Strings, numbers / literals and structural characters of (valid) JSON text. */
+const JSON_TOKEN = /"[^"\\]*(?:\\.[^"\\]*)*"|[-+.\w]+|[{}[\]:,]/g;
+
+/** Reads JSON text that `JSON.parse` already accepted. */
+function readLossless(text: string): JsonValue {
+  const tokens = text.match(JSON_TOKEN) ?? [];
+  let i = 0;
+  const read = (): JsonValue => {
+    const token = tokens[i++];
+    if (token === "[") {
+      const arr: JsonValue[] = [];
+      while (tokens[i] !== "]") {
+        arr.push(read());
+        if (tokens[i] === ",") i += 1;
+      }
+      i += 1;
+      return arr;
+    }
+    if (token === "{") {
+      const entries: [string, JsonValue][] = [];
+      while (tokens[i] !== "}") {
+        const key = JSON.parse(tokens[i]) as string;
+        i += 2; // key and ":"
+        entries.push([key, read()]);
+        if (tokens[i] === ",") i += 1;
+      }
+      i += 1;
+      return Object.fromEntries(entries);
+    }
+    const value = JSON.parse(token) as JsonValue;
+    return typeof value === "number" && JSON.stringify(value) !== token
+      ? new JsonNumber(token)
+      : value;
+  };
+  return read();
+}
+
+/** Marks `JsonNumber` values inside `JSON.stringify` output; random, so no real string matches. */
+const RAW_NUMBER_TAG = `raw-number-${Math.random().toString(36).slice(2)}:`;
+const RAW_NUMBER = new RegExp(`"${RAW_NUMBER_TAG}([^"]*)"`, "g");
+
+function stringify(value: unknown, indent?: number): string {
+  let hasRaw = false;
+  const out = JSON.stringify(
+    value,
+    (_key, v: unknown) => {
+      if (!(v instanceof JsonNumber)) return v;
+      hasRaw = true;
+      return RAW_NUMBER_TAG + v.raw;
+    },
+    indent,
+  );
+  return hasRaw ? out.replace(RAW_NUMBER, "$1") : out;
+}
+
+export const formatJson = (value: unknown) => stringify(value, 2);
+export const compactJson = (value: unknown) => stringify(value);
+
+/**
+ * Re-indents (or compacts) valid JSON text without parsing its values: numbers,
+ * string escapes and duplicate keys all stay exactly as written.
+ */
+function relayoutJson(text: string, pretty: boolean): string {
+  const tokens = text.match(JSON_TOKEN) ?? [];
+  if (!pretty) return tokens.join("");
+  const out: string[] = [];
+  let depth = 0;
+  const newline = () => out.push("\n", "  ".repeat(depth));
+  tokens.forEach((token, i) => {
+    if (token === "{" || token === "[") {
+      out.push(token);
+      depth += 1;
+      if (tokens[i + 1] !== "}" && tokens[i + 1] !== "]") newline();
+    } else if (token === "}" || token === "]") {
+      depth -= 1;
+      if (tokens[i - 1] !== "{" && tokens[i - 1] !== "[") newline();
+      out.push(token);
+    } else if (token === ",") {
+      out.push(token);
+      newline();
+    } else {
+      out.push(token === ":" ? ": " : token);
+    }
+  });
+  return out.join("");
+}
 
 /** Pretty-prints `text` if it is valid JSON, otherwise returns it unchanged. */
 export function tryFormatJson(text: string): string {
-  const res = parseJson(text);
-  return res.ok ? formatJson(res.value) : text;
+  return parseJson(text).ok ? relayoutJson(text, true) : text;
+}
+
+/** Puts `text` on a single line if it is valid JSON, otherwise returns it unchanged. */
+export function tryCompactJson(text: string): string {
+  return parseJson(text).ok ? relayoutJson(text, false) : text;
 }
 
 /** True for a JSON object or array (the values worth showing as a tree). */
@@ -50,7 +160,7 @@ export function isJsonContainerText(text: string): boolean {
 }
 
 export const isPlainObject = (v: unknown): v is JsonObject =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
+  typeof v === "object" && v !== null && !Array.isArray(v) && !(v instanceof JsonNumber);
 
 // ─── MongoDB Extended JSON ────────────────────────────────────────────────────
 
@@ -109,6 +219,7 @@ export function asExtJsonScalar(value: JsonValue): ExtJsonScalar | null {
       return { label, key, text: inner.$numberLong, quoted: false };
     }
     if (typeof inner === "string") return { label, key, text: inner, quoted: true };
+    if (inner instanceof JsonNumber) return { label, key, text: inner.raw, quoted: false };
     if (typeof inner === "number" || typeof inner === "boolean") {
       return { label, key, text: String(inner), quoted: false };
     }
@@ -123,9 +234,11 @@ export function withExtJsonText(original: JsonValue, text: string): JsonValue {
   const inner = original[scalar.key];
   if (scalar.key === "$date" && isPlainObject(inner)) return { $date: { $numberLong: text } };
   if (typeof inner === "string") return { [scalar.key]: text };
-  if (typeof inner === "number") {
-    const n = Number(text);
-    return { [scalar.key]: Number.isFinite(n) ? n : inner };
+  if (typeof inner === "number" || inner instanceof JsonNumber) {
+    const parsed = parseJsonLossless(text);
+    const isNumber =
+      parsed.ok && (typeof parsed.value === "number" || parsed.value instanceof JsonNumber);
+    return { [scalar.key]: isNumber ? parsed.value : inner };
   }
   return original;
 }
@@ -202,6 +315,6 @@ export function previewJson(value: JsonValue, max = 120): string {
     ? `${ext.label}(${ext.quoted ? JSON.stringify(ext.text) : ext.text})`
     : typeof value === "string"
       ? value
-      : JSON.stringify(value);
+      : compactJson(value);
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }

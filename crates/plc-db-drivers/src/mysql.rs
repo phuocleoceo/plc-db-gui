@@ -14,7 +14,8 @@ use plc_db_core::{
     TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary, TriggerDef,
 };
 use plc_db_sql::{
-    build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
+    build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset,
+    is_repeatable_read, SqlDialect,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -1190,10 +1191,12 @@ impl MySqlSession {
                     if has_more {
                         // With sql_select_limit in force the server has already
                         // stopped at max_rows + 1: just read the end packet.
-                        // Otherwise (explicit LIMIT, non-SELECT, multi-statement)
-                        // kill the remainder first — awaited, so the KILL
-                        // lands before this connection can be reused.
-                        if !select_limit_set || explicit_limit {
+                        // Otherwise (explicit LIMIT, SHOW, ...) kill the remainder
+                        // first — awaited, so the KILL lands before this
+                        // connection can be reused. A statement that may write
+                        // (CALL, INSERT ... RETURNING) is never killed: that would
+                        // undo or cut short its work, so its rows are just drained.
+                        if (!select_limit_set || explicit_limit) && is_repeatable_read(sql) {
                             self.kill_query(conn_id).await;
                         }
                         let _ = result_set.drop_result().await;

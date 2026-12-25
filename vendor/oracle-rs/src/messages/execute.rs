@@ -227,12 +227,11 @@ impl<'a> ExecuteMessage<'a> {
         self.build_request_with_sdu(caps, false)
     }
 
-    /// Build the execute request packet with large SDU support
-    pub fn build_request_with_sdu(&self, caps: &Capabilities, large_sdu: bool) -> Result<Bytes> {
+    /// Build the raw TTC execute message payload (without the 8-byte TNS header
+    /// or 2-byte data flags), suitable for single- or multi-packet send
+    /// (local patch, PATCHES.md #5).
+    pub fn build_message_payload(&self, caps: &Capabilities) -> Result<Bytes> {
         let mut buf = WriteBuffer::new();
-
-        // Data flags (2 bytes)
-        buf.write_u16_be(0)?;
 
         match self.function_code {
             FunctionCode::Execute => self.write_execute_message(&mut buf, caps)?,
@@ -242,15 +241,19 @@ impl<'a> ExecuteMessage<'a> {
             _ => unreachable!(),
         }
 
-        // Build packet with header
-        let payload = buf.freeze();
-        let packet_len = PACKET_HEADER_SIZE + payload.len();
+        Ok(buf.freeze())
+    }
+
+    /// Build the execute request packet with large SDU support
+    pub fn build_request_with_sdu(&self, caps: &Capabilities, large_sdu: bool) -> Result<Bytes> {
+        let msg_payload = self.build_message_payload(caps)?;
+        let packet_len = PACKET_HEADER_SIZE + 2 + msg_payload.len();
 
         let mut packet = BytesMut::with_capacity(packet_len);
 
         // Packet header - use 4-byte length for large SDU
         if large_sdu {
-            packet.put_u32((packet_len) as u32);
+            packet.put_u32(packet_len as u32);
         } else {
             packet.put_u16(packet_len as u16);
             packet.put_u16(0); // Checksum (not used for large SDU)
@@ -259,8 +262,11 @@ impl<'a> ExecuteMessage<'a> {
         packet.put_u8(0); // Flags
         packet.put_u16(0); // Header checksum
 
-        // Payload (includes data flags)
-        packet.extend_from_slice(&payload);
+        // Data flags (2 bytes)
+        packet.put_u16(0);
+
+        // Payload
+        packet.extend_from_slice(&msg_payload);
 
         Ok(packet.freeze())
     }
@@ -273,17 +279,15 @@ impl<'a> ExecuteMessage<'a> {
         // Build execute options flags
         let mut exec_opts: u32 = 0;
         let mut exec_flgs: u32 = 0;
-        // Use bind_info length if available, otherwise use bind_values count
-        // Important: don't count binds when requires_define is true (LOB re-execute case)
-        // because we write column defines instead of bind params
-        let num_params = if stmt.requires_define() {
-            0 // No bind params when defining columns
+        // Only advertise bind parameters when we actually have bind values to
+        // write; otherwise the server reads past the end of the Execute message
+        // (local patch, PATCHES.md #5).
+        let num_params = if stmt.requires_define() || !self.has_bind_values() {
+            0
         } else if !stmt.bind_info().is_empty() {
             stmt.bind_info().len() as u32
-        } else if self.has_bind_values() {
-            self.batch_bind_values[0].len() as u32
         } else {
-            0
+            self.batch_bind_values[0].len() as u32
         };
         if stmt.requires_define() {
             exec_opts |= exec_option::DEFINE;
@@ -1273,5 +1277,25 @@ mod tests {
         // - write_ub2(300) = [0x02, 0x01, 0x2C] (3 bytes) - same for values up to 65535
         // But for values > 65535, ub4 would use 4 bytes while ub2 would overflow
         assert_eq!(scalar_meta.len(), 2, "Scalar: ub4(0) + ub2(0) = 2 bytes (variable-length encoding)");
+    }
+
+    #[test]
+    fn test_execute_without_bind_values_does_not_set_bind_flag() {
+        let stmt = Statement::new("SELECT * FROM dual WHERE x = :1");
+        assert_eq!(stmt.bind_info().len(), 1);
+        let opts = ExecuteOptions::for_query(100);
+        let msg = ExecuteMessage::new(&stmt, opts);
+        let mut caps = Capabilities::new();
+        caps.ttc_field_version = 12;
+
+        let payload = msg.build_message_payload(&caps).unwrap();
+        let packet = msg.build_request_with_sdu(&caps, true).unwrap();
+        let hdr_len = u32::from_be_bytes([packet[0], packet[1], packet[2], packet[3]]) as usize;
+        assert_eq!(hdr_len, packet.len());
+        assert_eq!(packet.len(), PACKET_HEADER_SIZE + 2 + payload.len());
+
+        let mut r = crate::buffer::ReadBuffer::from_slice(&payload[3..]);
+        let exec_opts = r.read_ub4().unwrap();
+        assert_eq!(exec_opts & exec_option::BIND, 0);
     }
 }

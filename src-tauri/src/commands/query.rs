@@ -9,7 +9,7 @@ use plc_db_core::{
 };
 use plc_db_sql::{
     build_order_by_clause, build_where_clause, check_dangerous_sql, format_sql,
-    is_read_only_sql_statement, split_sql_statements, statement_at_cursor,
+    is_read_only_sql_statement, is_repeatable_read, split_sql_statements, statement_at_cursor,
     validate_filter_expression as validate_filter_expr_sql, FilterValidationResult, SqlDialect,
     SqlStatementSpan,
 };
@@ -130,6 +130,9 @@ pub async fn execute_script(
             start_line: span.start_line,
         });
 
+        // "Load more" executes the statement again: never offer it for a write.
+        let repeatable = session.engine().is_sql() && is_repeatable_read(&span.sql);
+
         let stmt_start = Instant::now();
         // U-01: Streaming row limit is pushed directly into driver `execute_statement`
         match session
@@ -159,7 +162,7 @@ pub async fn execute_script(
                             .result_store
                             .create_buffer(
                                 request.session_id.clone(),
-                                Some(span.sql.clone()),
+                                repeatable.then(|| span.sql.clone()),
                                 rs.columns.clone(),
                                 rs.rows,
                                 rs.has_more,
@@ -171,11 +174,13 @@ pub async fn execute_script(
                         rs.total_rows = Some(loaded_count as u64);
                         rs.total_rows_estimated = rs.has_more;
                         rs.result_id = result_id;
+                        let can_load_more = repeatable && rs.has_more && rs.result_id.is_some();
 
                         let _ = on_event.send(QueryExecutionEvent::ResultSetReady {
                             statement_index: stmt_index,
                             result_set_index: rs_idx as u32,
                             result: rs,
+                            can_load_more,
                         });
                     } else if let Some(msg) = rs.message {
                         let _ = on_event.send(QueryExecutionEvent::Message {
@@ -301,7 +306,9 @@ pub async fn fetch_more_result_rows(
 
     let sql = source_sql.ok_or_else(|| ErrorPayload {
         code: "INVALID_STATE".into(),
-        message: "Cannot fetch more rows: source SQL is unavailable".into(),
+        message: "Cannot load more rows: this statement may modify data, and loading more \
+                  would run it again. Raise the row limit before running it instead."
+            .into(),
         line: None,
         col: None,
         detail: None,

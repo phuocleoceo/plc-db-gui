@@ -57,7 +57,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 function renderTabBody(tab: WorkspaceTab, isDark: boolean) {
   switch (tab.kind) {
     case "table":
-      return <TableDataTab tab={tab} />;
+      return <TableDataTab tab={tab} isDark={isDark} />;
     case "query":
       return (
         <Suspense fallback={<div className="p-4 text-xs text-muted">Loading SQL editor...</div>}>

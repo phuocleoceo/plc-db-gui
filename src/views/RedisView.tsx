@@ -22,7 +22,7 @@ import {
   type RedisKeyTreeNode,
   type RedisValuePayload,
 } from "../lib/bindings";
-import { compactJson, formatJson, isJsonContainerText, parseJson, tryFormatJson } from "../lib/json";
+import { isJsonContainerText, parseJson, tryCompactJson, tryFormatJson } from "../lib/json";
 import { useUiStore } from "../stores/useUiStore";
 import type { WorkspaceTab } from "../stores/useWorkspaceStore";
 
@@ -166,9 +166,10 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
 
   /** The string value to store, from whichever view is active. */
   const stringValueFromJsonDraft = (): string | null => {
-    const parsed = parseJson(stringJsonDraft);
-    if (!parsed.ok) return null;
-    return stringWasPrettyRef.current ? formatJson(parsed.value) : compactJson(parsed.value);
+    if (!parseJson(stringJsonDraft).ok) return null;
+    return stringWasPrettyRef.current
+      ? tryFormatJson(stringJsonDraft)
+      : tryCompactJson(stringJsonDraft);
   };
 
   const changeValueFormat = (next: ValueFormat) => {

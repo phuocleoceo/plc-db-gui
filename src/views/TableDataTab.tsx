@@ -4,6 +4,8 @@ import {
   ChevronRight,
   Download,
   Loader2,
+  PanelRightClose,
+  PanelRightOpen,
   Plus,
   RefreshCw,
   Wrench,
@@ -12,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import {
   CellInspector,
+  CellInspectorEdgeToggle,
   type InspectedCellTarget,
 } from "../components/DataGrid/CellInspector";
 import { ChangesetBar } from "../components/DataGrid/ChangesetBar";
@@ -61,7 +64,7 @@ function errorMessage(err: unknown): string {
     : String(err);
 }
 
-export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
+export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDark?: boolean }) {
   const session = useConnectionStore((s) => s.activeSessions[tab.sessionId]);
   const connection = useConnectionStore((s) =>
     s.connections.find((c) => c.id === tab.connectionId),
@@ -98,6 +101,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [inspected, setInspected] = useState<InspectedCellTarget | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [previewModal, setPreviewModal] = useState<ChangesetPreview | null>(null);
   const [committing, setCommitting] = useState(false);
   /** Row whose statement failed the affected-rows guard on the last save (highlighted). */
@@ -109,6 +113,8 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
   const [rowCount, setRowCount] = useState<number | null>(null);
   const [rowCountEstimated, setRowCountEstimated] = useState<boolean>(true);
   const [countingExact, setCountingExact] = useState<boolean>(false);
+  /** The first total of this table is still loading (the page itself is already shown). */
+  const [countPending, setCountPending] = useState<boolean>(false);
   /** Background exact count for a filtered view timed out: total stays unknown, paging uses `hasMore`. */
   const [countTimedOut, setCountTimedOut] = useState<boolean>(false);
   const lastCountKeyRef = useRef<string>("");
@@ -206,55 +212,57 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
           offset: pageIndex * pageSize,
           sorts,
           filters: appliedFilters,
-          // U-07: Only fetch fast catalog estimate on initial load or filter change; never COUNT(*) on page flip
+          // The total is loaded after the page is shown (below). Even an estimate can be
+          // slow: without table statistics it becomes a COUNT(*) of up to 3 s, for which
+          // Oracle also has to log in on a separate connection first.
           includeTotalCount: false,
-          countMode: needsCount ? "estimated" : "none",
+          countMode: "none",
           keysetCursor: cursor,
         });
         setResult(res);
         setErrorRowKey(null);
+        setInspected(null);
 
         // Keyset paging needs a non-null unique key: primary key or unique NOT NULL key.
         const detectedPkCols = keysetColumnsOf(res);
 
         if (needsCount) {
+          // A refresh keeps showing the previous total until the new one arrives.
+          if (lastCountKeyRef.current !== countKey) setRowCount(null);
           lastCountKeyRef.current = countKey;
           const seq = ++countSeqRef.current;
-          setRowCount(res.totalRows ?? null);
-          setRowCountEstimated(Boolean(res.totalRowsEstimated));
+          // U-07: catalog estimate, or a bounded exact count for a filtered view
+          // (estimates know nothing about filters). Never repeated on a page flip.
+          const exact = hasActiveFilters(appliedFilters);
           setCountTimedOut(false);
-          setCountingExact(false);
-
-          // Filtered views: the backend returns the page immediately without a total
-          // instead of blocking on COUNT(*); count exactly in the background (bounded).
-          if (res.totalRows == null && hasActiveFilters(appliedFilters)) {
-            setCountingExact(true);
-            const countFilters = appliedFilters;
-            void api
-              .countTableRows(
-                tab.sessionId,
-                tab.schema ?? null,
-                tableName,
-                countFilters,
-                true,
-                BACKGROUND_COUNT_TIMEOUT_MS,
-              )
-              .then((countRes) => {
-                if (seq !== countSeqRef.current) return;
-                if (countRes.timedOut || countRes.count == null) {
-                  setCountTimedOut(true);
-                } else {
-                  setRowCount(countRes.count);
-                  setRowCountEstimated(countRes.estimated);
-                }
-              })
-              .catch(() => {
-                if (seq === countSeqRef.current) setCountTimedOut(true);
-              })
-              .finally(() => {
-                if (seq === countSeqRef.current) setCountingExact(false);
-              });
-          }
+          setCountingExact(exact);
+          setCountPending(true);
+          void api
+            .countTableRows(
+              tab.sessionId,
+              tab.schema ?? null,
+              tableName,
+              appliedFilters,
+              exact,
+              BACKGROUND_COUNT_TIMEOUT_MS,
+            )
+            .then((countRes) => {
+              if (seq !== countSeqRef.current) return;
+              const unknown = countRes.timedOut || countRes.count == null;
+              setRowCount(unknown ? null : (countRes.count ?? null));
+              setRowCountEstimated(countRes.estimated);
+              setCountTimedOut(unknown);
+            })
+            .catch(() => {
+              if (seq !== countSeqRef.current) return;
+              setRowCount(null);
+              setCountTimedOut(exact);
+            })
+            .finally(() => {
+              if (seq !== countSeqRef.current) return;
+              setCountingExact(false);
+              setCountPending(false);
+            });
         }
 
         // Save keyset cursor for the next page (pageIndex + 1) when sorted by PK (U-11)
@@ -342,7 +350,9 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
 
   // U-07: On-demand bounded exact count running in background on meta_session
   const handleExactCount = async () => {
+    // Also takes over from a background estimate that is still running.
     const seq = ++countSeqRef.current;
+    setCountPending(false);
     setCountingExact(true);
     try {
       const res = await api.countTableRows(
@@ -509,11 +519,25 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
 
   // Stable grid callbacks keep the memoized DataGrid from re-rendering on unrelated state changes
   const handleGridEditCell = useCallback(
-    (row: RowRef, col: string, val: DbValue) => recordCellEdit(tab.id, row, col, val),
+    (row: RowRef, col: string, val: DbValue) => {
+      recordCellEdit(tab.id, row, col, val);
+      setInspected((prev) =>
+        prev && prev.rowRef?.rowKey === row.rowKey && prev.columnName === col
+          ? { ...prev, value: val }
+          : prev,
+      );
+    },
     [recordCellEdit, tab.id],
   );
   const handleGridEditInsertedCell = useCallback(
-    (rowId: string, col: string, val: DbValue) => updateInsertedRowCell(tab.id, rowId, col, val),
+    (rowId: string, col: string, val: DbValue) => {
+      updateInsertedRowCell(tab.id, rowId, col, val);
+      setInspected((prev) =>
+        prev && prev.clientRowId === rowId && prev.columnName === col
+          ? { ...prev, value: val }
+          : prev,
+      );
+    },
     [updateInsertedRowCell, tab.id],
   );
   const handleGridToggleDeleteRow = useCallback(
@@ -521,16 +545,45 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
     [toggleDeleteRow, tab.id],
   );
   const handleGridRevertRow = useCallback(
-    (row: RowRef) => revertRow(tab.id, row),
+    (row: RowRef) => {
+      revertRow(tab.id, row);
+      setInspected((prev) => (prev && prev.rowRef?.rowKey === row.rowKey ? null : prev));
+    },
     [revertRow, tab.id],
   );
   const handleGridRemoveInsertedRow = useCallback(
-    (rowId: string) => removeInsertedRow(tab.id, rowId),
+    (rowId: string) => {
+      removeInsertedRow(tab.id, rowId);
+      setInspected((prev) => (prev && prev.clientRowId === rowId ? null : prev));
+    },
     [removeInsertedRow, tab.id],
   );
+  const handleOpenInspector = useCallback((target: InspectedCellTarget) => {
+    setInspected(target);
+    setInspectorOpen(true);
+  }, []);
   const handleGridUndo = useEventCallback(() => {
+    // The pending value of the inspected cell, `undefined` when it has none.
+    const pendingValue = (cell: InspectedCellTarget): DbValue | undefined => {
+      const bucket = useChangesetStore.getState().byTab[tab.id];
+      if (cell.rowRef) return bucket?.updatesByRow[cell.rowRef.rowKey]?.changes[cell.columnName];
+      return bucket?.inserts.find((row) => row.clientRowId === cell.clientRowId)?.values[
+        cell.columnName
+      ];
+    };
+    const before = inspected && pendingValue(inspected);
     if (undoLast(tab.id)) {
       setStatusMessage("Undid last grid edit");
+      if (!inspected) return;
+      const after = pendingValue(inspected);
+      const rowGone =
+        !!inspected.clientRowId &&
+        !useChangesetStore
+          .getState()
+          .byTab[tab.id]?.inserts.some((row) => row.clientRowId === inspected.clientRowId);
+      // Never keep showing (and offering to apply) the value that was just undone.
+      if (rowGone) setInspected(null);
+      else if (after !== before) setInspected(after ? { ...inspected, value: after } : null);
     }
   });
   const handleGridSave = useEventCallback(() => {
@@ -620,10 +673,10 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
         {/* Pagination + Estimated / On-demand Exact Row Count (U-07 & U-11) */}
         <div className="flex items-center gap-2 text-muted">
           {usedKeyset && <Badge variant="dev">Keyset</Badge>}
-          {rowCount == null && countingExact ? (
+          {rowCount == null && (countingExact || countPending) ? (
             <span
               className="text-[11px] text-muted"
-              title="Counting matching rows in the background (3s limit)"
+              title="Counting rows in the background (3s limit)"
             >
               Counting…
             </span>
@@ -707,6 +760,22 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
           >
             <ChevronRight className="h-3.5 w-3.5" />
           </Button>
+          <span className="h-4 w-px bg-border" />
+          <Button
+            variant={inspectorOpen ? "primary" : "ghost"}
+            size="xs"
+            onClick={() => setInspectorOpen((o) => !o)}
+            title={inspectorOpen ? "Hide Cell Inspector" : "Show Cell Inspector"}
+            aria-label={inspectorOpen ? "Hide Cell Inspector" : "Show Cell Inspector"}
+            aria-pressed={inspectorOpen}
+          >
+            {inspectorOpen ? (
+              <PanelRightClose className="h-3.5 w-3.5" />
+            ) : (
+              <PanelRightOpen className="h-3.5 w-3.5" />
+            )}
+            Inspector
+          </Button>
         </div>
       </div>
 
@@ -732,10 +801,10 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
         </div>
       )}
 
-      {/* Main Grid + Optional Cell Inspector */}
-      <div className="min-h-0 flex-1">
-        <PanelGroup direction="horizontal">
-          <Panel minSize={40}>
+      {/* Main Grid + Collapsible Cell Inspector (collapsed by default) */}
+      <div className="flex min-h-0 flex-1">
+        <PanelGroup direction="horizontal" className="min-w-0 flex-1">
+          <Panel id="table-grid" order={1} minSize={40}>
             <DataGrid
               tableName={tableName}
               columns={result?.columns ?? EMPTY_COLUMNS}
@@ -756,32 +825,49 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
               onUndo={handleGridUndo}
               onSave={handleGridSave}
               onInspectCell={setInspected}
+              onOpenInspector={handleOpenInspector}
               onForeignKeyJump={handleForeignKeyJump}
             />
           </Panel>
 
-          {inspected && (
+          {inspectorOpen && (
             <>
               <PanelResizeHandle className="w-1 bg-border hover:bg-primary/60 transition-colors" />
-              <Panel defaultSize={28} minSize={20} maxSize={50}>
+              <Panel id="table-inspector" order={2} defaultSize={30} minSize={20} maxSize={55}>
                 <CellInspector
                   sessionId={tab.sessionId}
                   schema={tab.schema ?? null}
                   table={tableName}
                   target={inspected}
-                  editable={!readOnly && !identityLocked && Boolean(inspected.rowRef)}
+                  isDark={isDark}
+                  editable={
+                    !readOnly &&
+                    !identityLocked &&
+                    Boolean(inspected?.rowRef || inspected?.clientRowId)
+                  }
                   onSaveValue={(newVal) => {
+                    if (!inspected) return;
                     if (inspected.rowRef) {
                       recordCellEdit(tab.id, inspected.rowRef, inspected.columnName, newVal);
                       setInspected({ ...inspected, value: newVal });
+                    } else if (inspected.clientRowId) {
+                      updateInsertedRowCell(tab.id, inspected.clientRowId, inspected.columnName, newVal);
+                      setInspected({ ...inspected, value: newVal });
                     }
                   }}
-                  onClose={() => setInspected(null)}
+                  onClose={() => setInspectorOpen(false)}
                 />
               </Panel>
             </>
           )}
         </PanelGroup>
+
+        <CellInspectorEdgeToggle
+          open={inspectorOpen}
+          hasTarget={Boolean(inspected)}
+          columnName={inspected?.columnName}
+          onToggle={() => setInspectorOpen(true)}
+        />
       </div>
 
       {/* Changeset Bar (U-21) */}
@@ -799,6 +885,7 @@ export function TableDataTab({ tab }: { tab: WorkspaceTab }) {
         onDiscard={() => {
           discardTab(tab.id);
           setErrorRowKey(null);
+          setInspected(null);
         }}
       />
 

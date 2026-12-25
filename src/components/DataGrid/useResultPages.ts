@@ -28,11 +28,17 @@ function maxPagesFor(pageSize: number, columnCount: number): number {
   );
 }
 
+interface CachedPage {
+  rows: DbValue[][];
+  /** Rows loaded in the Rust buffer when the page was requested. */
+  total: number;
+}
+
 interface PageCache {
   resultId: string | null | undefined;
   pageSize: number;
   /** Insertion order doubles as LRU order (oldest first). */
-  pages: Map<number, DbValue[][]>;
+  pages: Map<number, CachedPage>;
   inflight: Set<number>;
 }
 
@@ -96,7 +102,9 @@ export function useResultPages(
       // Fully covered by inline rows: nothing to fetch.
       if ((p + 1) * size <= inline.length) continue;
       const hit = cache.pages.get(p);
-      if (hit) {
+      // A page that was only partly filled is stale once "Load more" added rows; its
+      // rows stay visible until the refetch replaces it.
+      if (hit && (hit.rows.length >= size || hit.total === total)) {
         // Touch LRU order
         cache.pages.delete(p);
         cache.pages.set(p, hit);
@@ -111,7 +119,7 @@ export function useResultPages(
         .then((res) => {
           // Drop stale replies for a replaced/released result.
           if (!mountedRef.current || cacheRef.current !== cache) return;
-          cache.pages.set(p, res.rows);
+          cache.pages.set(p, { rows: res.rows, total });
           // Evict least-recently-used pages, never the ones currently on screen.
           const visible = windowRef.current;
           const visFirst = visible ? Math.floor(visible.first / size) : -1;
@@ -153,7 +161,7 @@ export function useResultPages(
       if (rowIndex < initialRows.length || !resultId) return initialRows[rowIndex];
       const cache = cacheRef.current;
       const page = cache.pages.get(Math.floor(rowIndex / cache.pageSize));
-      return page?.[rowIndex % cache.pageSize];
+      return page?.rows[rowIndex % cache.pageSize];
     },
     // `pageSize` re-keys the cache, so the callback must change with it.
     // eslint-disable-next-line react-hooks/exhaustive-deps

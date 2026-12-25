@@ -7,6 +7,7 @@ import {
   Copy,
   ExternalLink,
   KeyRound,
+  PanelRight,
   RotateCcw,
   Trash2,
 } from "lucide-react";
@@ -90,6 +91,8 @@ interface DataGridProps {
   onUndo?: () => void;
   onSave?: () => void;
   onInspectCell?: (target: InspectedCellTarget) => void;
+  /** Called when the user explicitly asks to inspect a cell (e.g. context menu "Inspect Cell"). */
+  onOpenInspector?: (target: InspectedCellTarget) => void;
   onForeignKeyJump?: (refTable: string, refColumn: string, value: DbValue) => void;
 }
 
@@ -253,6 +256,7 @@ export const DataGrid = React.memo(function DataGrid({
   onUndo,
   onSave,
   onInspectCell,
+  onOpenInspector,
   onForeignKeyJump,
 }: DataGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -288,6 +292,7 @@ export const DataGrid = React.memo(function DataGrid({
   const editingCellRef = useRef(editingCell);
   editingCellRef.current = editingCell;
   const [contextRowIdx, setContextRowIdx] = useState<number>(0);
+  const [contextCell, setContextCell] = useState<{ row: number; col: number } | null>(null);
 
   // U-08: Auto-measured column widths via canvas.measureText on first 20 rows, plus user overrides
   const columnKey = useMemo(() => columns.map((c) => c.name).join("\0"), [columns]);
@@ -685,22 +690,31 @@ export const DataGrid = React.memo(function DataGrid({
     return { row, col };
   };
 
-  const inspectCellAt = useCallback(
-    (rowIdx: number, colIdx: number) => {
-      if (!onInspectCell) return;
+  const buildInspectedTarget = useCallback(
+    (rowIdx: number, colIdx: number): InspectedCellTarget | null => {
       const model = resolveRow(rowIdx);
       const col = columns[colIdx];
       const val = getDisplayCellValue(rowIdx, colIdx);
-      if (!col || !val) return;
-      onInspectCell({
+      if (!col || !val) return null;
+      return {
         columnName: col.name,
         value: val,
         rowIndex: rowIdx,
         rowRef: rowRefOf(model),
+        clientRowId: model.kind === "inserted" ? model.clientRowId : undefined,
         locator: inspectorLocatorOf(model),
-      });
+      };
     },
-    [onInspectCell, resolveRow, rowRefOf, inspectorLocatorOf, columns, getDisplayCellValue],
+    [resolveRow, rowRefOf, inspectorLocatorOf, columns, getDisplayCellValue],
+  );
+
+  const inspectCellAt = useCallback(
+    (rowIdx: number, colIdx: number) => {
+      if (!onInspectCell) return;
+      const target = buildInspectedTarget(rowIdx, colIdx);
+      if (target) onInspectCell(target);
+    },
+    [onInspectCell, buildInspectedTarget],
   );
 
   const handleContainerMouseDown = (e: React.MouseEvent) => {
@@ -738,9 +752,11 @@ export const DataGrid = React.memo(function DataGrid({
     const coords = extractCellCoords(e.target);
     if (coords) {
       setContextRowIdx(coords.row);
+      setContextCell(coords);
       if (!isCellSelected(selection, coords.row, coords.col)) {
         setSelection(selectSingleCell(coords.row, coords.col));
       }
+      inspectCellAt(coords.row, coords.col);
     }
   };
 
@@ -1077,6 +1093,22 @@ export const DataGrid = React.memo(function DataGrid({
 
       <ContextMenu.Portal>
         <ContextMenu.Content className="z-50 min-w-52 rounded-md border border-border bg-surface p-1 text-xs shadow-lg">
+          {onOpenInspector && contextCell && (
+            <>
+              <ContextMenu.Item
+                onSelect={() => {
+                  const target = buildInspectedTarget(contextCell.row, contextCell.col);
+                  if (target) onOpenInspector(target);
+                }}
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
+              >
+                <PanelRight className="h-3.5 w-3.5 text-muted" />
+                Inspect Cell
+              </ContextMenu.Item>
+              <ContextMenu.Separator className="my-1 h-px bg-border" />
+            </>
+          )}
+
           <ContextMenu.Item
             onSelect={() => void copySelection(defaultCopyFormat)}
             className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
