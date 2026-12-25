@@ -102,3 +102,43 @@ schema lists cut off at 100 entries.
 
 Wire-format unit tests: `connection::ttc_message_tests` (responses cut at every
 byte, ORA-01403 vs. more rows, end-of-response detection).
+
+## 5. `FetchMessage`, `MARKER` reset framing, multi-packet requests, and bind parsing
+
+Symptoms: running `SELECT *` without `WHERE`/`LIMIT` on a table larger than
+`FETCH_BATCH` (2,000 rows), or hitting a runtime error delivered via a TNS
+`MARKER` packet, failed with `Query failed - Oracle closed the connection
+without providing error details` and reset the session.
+
+- **`FetchMessage` (`fetch_more`).** `FetchMessage::build_request` had four
+  wire-protocol bugs: it omitted the 2-byte data flags from `packet_len`,
+  always wrote a 2-byte small-SDU length header instead of 4 bytes when
+  `large_sdu` is negotiated (Oracle 12c+, protocol >= 315), hard-coded
+  `sequence_number = 0`, and omitted the 23ai `token_num` (`ub8(0)` when
+  `ttc_field_version >= 18`). Added `set_sequence_number` and
+  `build_request_with_sdu`, wired into `Connection::fetch_more`.
+- **`MARKER` reset & `send_simple_function_inner` framing.**
+  `ConnectionInner::send_marker`, `Connection::send_marker`, and
+  `Connection::send_simple_function_inner` wrote a 2-byte length followed by
+  two zero bytes (`00 0B 00 00` = 720,896 bytes under `large_sdu`), causing
+  the server to close the connection during error reset instead of sending the
+  `ORA-xxxxx` error packet. Shared `build_marker_packet(marker_type, large_sdu)`
+  and `large_sdu` framing now match `send_oob_check`. `handle_marker_reset`
+  also preserves the underlying transport error in its error message instead of
+  discarding `Err(_)`.
+- **`parse_error_response`.** Now takes `ttc_field_version`, skips any leading
+  `Warning` / `ServerSidePiggyback` / `Parameter` messages, and delegates to
+  `parse_error_info_with_rowcount` so 20c+/23ai errors after a `MARKER` reset
+  decode cleanly.
+- **Multi-packet requests.** `ExecuteMessage::build_message_payload` +
+  `ConnectionInner::send_data_payload` split execute/DML/PL/SQL/batch/cursor
+  requests across multiple TNS DATA packets via `send_multi_packet` whenever
+  the payload exceeds `sdu_size` (e.g. SQL > 8 KB on default 19c SDU).
+- **Bind parsing.** `Statement::parse_bind_variables` now skips Oracle
+  alternative quote literals (`q'[...]'`, `nq'{...}'`, …) and double-quoted
+  identifiers (`"col:1"`), and `ExecuteMessage::write_execute_message` only
+  sets `exec_option::BIND` / `num_params > 0` when bind values are actually
+  present.
+
+Wire-format unit tests: `messages::fetch::tests`, `messages::execute::tests`,
+`statement::tests`, `connection::ttc_message_tests`.

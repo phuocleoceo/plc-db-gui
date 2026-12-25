@@ -593,6 +593,62 @@ impl Statement {
         while i < len {
             let ch = chars[i];
 
+            // Handle Oracle alternative quote literals: q'[...]' / Q'[...]' / nq'[...]'
+            // (local patch, PATCHES.md #5)
+            if !in_string
+                && !in_comment
+                && !in_line_comment
+                && (ch == 'q' || ch == 'Q')
+                && i + 2 < len
+                && chars[i + 1] == '\''
+            {
+                let starts_quote = if i == 0 {
+                    true
+                } else {
+                    let prev = chars[i - 1];
+                    if prev == 'n' || prev == 'N' {
+                        i < 2 || !(chars[i - 2].is_alphanumeric() || chars[i - 2] == '_')
+                    } else {
+                        !(prev.is_alphanumeric() || prev == '_')
+                    }
+                };
+                if starts_quote {
+                    let close_delim = match chars[i + 2] {
+                        '[' => ']',
+                        '{' => '}',
+                        '(' => ')',
+                        '<' => '>',
+                        other => other,
+                    };
+                    let mut j = i + 3;
+                    while j + 1 < len {
+                        if chars[j] == close_delim && chars[j + 1] == '\'' {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = if j + 1 < len { j + 2 } else { len };
+                    continue;
+                }
+            }
+
+            // Handle double-quoted identifiers ("col:1") outside strings/comments
+            if ch == '"' && !in_string && !in_comment && !in_line_comment {
+                i += 1;
+                while i < len {
+                    if chars[i] == '"' {
+                        if i + 1 < len && chars[i + 1] == '"' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+
             // Handle string literals
             if ch == '\'' && !in_comment && !in_line_comment {
                 in_string = !in_string;
@@ -658,7 +714,7 @@ impl Statement {
 
             // Parse bind variable
             if ch == ':' && i + 1 < len {
-                let bind_name = self.extract_bind_name(&chars, i + 1);
+                let (bind_name, consumed) = self.extract_bind_name(&chars, i + 1);
                 if !bind_name.is_empty() {
                     // Check if bind already exists for PL/SQL (allow duplicates otherwise)
                     let should_add = if self.statement_type == StatementType::PlSql {
@@ -669,9 +725,9 @@ impl Statement {
 
                     if should_add {
                         self.bind_info_list
-                            .push(BindInfo::new(bind_name.clone(), into_found));
+                            .push(BindInfo::new(bind_name, into_found));
                     }
-                    i += 1 + bind_name.len();
+                    i += 1 + consumed;
                     continue;
                 }
             }
@@ -713,8 +769,8 @@ impl Statement {
         true
     }
 
-    /// Extract bind variable name starting at position
-    fn extract_bind_name(&self, chars: &[char], start: usize) -> String {
+    /// Extract bind variable name starting at position, returning `(name, chars_consumed)`
+    fn extract_bind_name(&self, chars: &[char], start: usize) -> (String, usize) {
         let len = chars.len();
 
         // Skip leading whitespace
@@ -724,7 +780,7 @@ impl Statement {
         }
 
         if i >= len {
-            return String::new();
+            return (String::new(), 0);
         }
 
         let first_char = chars[i];
@@ -737,9 +793,11 @@ impl Statement {
                 i += 1;
             }
             if i > name_start {
-                return chars[name_start..i].iter().collect();
+                let name: String = chars[name_start..i].iter().collect();
+                let end = if i < len && chars[i] == '"' { i + 1 } else { i };
+                return (name, end - start);
             }
-            return String::new();
+            return (String::new(), 0);
         }
 
         // Numeric bind (positional)
@@ -748,12 +806,12 @@ impl Statement {
             while i < len && chars[i].is_ascii_digit() {
                 i += 1;
             }
-            return chars[name_start..i].iter().collect();
+            return (chars[name_start..i].iter().collect(), i - start);
         }
 
         // Regular bind name (must start with letter)
         if !first_char.is_alphabetic() {
-            return String::new();
+            return (String::new(), 0);
         }
 
         let name_start = i;
@@ -767,10 +825,11 @@ impl Statement {
         }
 
         // Convert to uppercase for non-quoted names
-        chars[name_start..i]
+        let name = chars[name_start..i]
             .iter()
             .collect::<String>()
-            .to_uppercase()
+            .to_uppercase();
+        (name, i - start)
     }
 
     /// Clear statement state for re-execution
@@ -913,5 +972,22 @@ mod tests {
         assert!(Statement::new("select * from dual").is_query());
         assert!(Statement::new("Select * From dual").is_query());
         assert!(Statement::new("INSERT into t values (1)").is_dml());
+    }
+
+    #[test]
+    fn test_alternative_quotes_and_quoted_identifiers_ignored() {
+        let stmt = Statement::new(
+            "SELECT q'[http://host:8080]', nq'{a:1}', \"col:1\" FROM dual WHERE id = :id",
+        );
+        assert_eq!(stmt.bind_info().len(), 1);
+        assert_eq!(stmt.bind_info()[0].name, "ID");
+    }
+
+    #[test]
+    fn test_quoted_bind_followed_by_another_bind() {
+        let stmt = Statement::new("SELECT * FROM t WHERE x = :\"MyBind\" AND y = :other");
+        assert_eq!(stmt.bind_info().len(), 2);
+        assert_eq!(stmt.bind_info()[0].name, "MyBind");
+        assert_eq!(stmt.bind_info()[1].name, "OTHER");
     }
 }

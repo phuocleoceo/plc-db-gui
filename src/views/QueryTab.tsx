@@ -20,7 +20,7 @@ import {
   type SqlEditorHandle,
   type SqlErrorDiagnostic,
 } from "../components/SqlEditor/SqlEditor";
-import { Badge, Button, Input } from "../components/ui/primitives";
+import { Badge, Button, Input, Select } from "../components/ui/primitives";
 import {
   api,
   type DangerWarning,
@@ -57,6 +57,9 @@ interface LogMessage {
 const MAX_LOG_MESSAGES = 2000;
 /** History drawer renders this many items at a time (the backend returns up to 1000). */
 const HISTORY_PAGE = 200;
+/** Default max rows fetched per result set in QueryTab (matches backend INITIAL_INLINE_WINDOW). */
+const DEFAULT_ROW_LIMIT = 500;
+const ROW_LIMIT_OPTIONS = [200, 500, 1000, 2000, 5000, 10000] as const;
 
 interface MessageLog {
   items: LogMessage[];
@@ -159,6 +162,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
   const pushToast = useUiStore((s) => s.pushToast);
 
   const [runningExecId, setRunningExecId] = useState<string | null>(null);
+  const [rowLimit, setRowLimit] = useState<number>(DEFAULT_ROW_LIMIT);
   const [resultSets, setResultSets] = useState<QueryResult[]>([]);
   const [loadingMoreIdx, setLoadingMoreIdx] = useState<number | null>(null);
   const [messageLog, setMessageLog] = useState<MessageLog>(EMPTY_LOG);
@@ -352,7 +356,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
             sql: effectiveSql,
             mode,
             cursorOffset: cursorUtf8Offset,
-            maxRowsPerResult: 5000,
+            maxRowsPerResult: rowLimit,
             confirmDangerous,
           },
           handleEvent,
@@ -413,6 +417,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
       dbName,
       environment,
       readOnly,
+      rowLimit,
       requestDangerConfirm,
       setStatusMessage,
       pushToast,
@@ -562,7 +567,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
     if (!rs?.resultId || loadingMoreIdx !== null) return;
     setLoadingMoreIdx(idx);
     try {
-      const page = await api.fetchMoreResultRows(rs.resultId, 5000);
+      const page = await api.fetchMoreResultRows(rs.resultId, rowLimit);
       setResultSets((prev) =>
         prev.map((item, i) =>
           i === idx
@@ -723,6 +728,18 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
             <Download className="h-3.5 w-3.5" />
             Export
           </Button>
+          <Select
+            aria-label="Row limit"
+            size="xs"
+            className="w-28"
+            value={String(rowLimit)}
+            disabled={Boolean(runningExecId)}
+            onValueChange={(val) => setRowLimit(Number(val))}
+            options={ROW_LIMIT_OPTIONS.map((n) => ({
+              value: String(n),
+              label: `Limit: ${n.toLocaleString()}`,
+            }))}
+          />
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -892,7 +909,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                             {loadingMoreIdx === idx && (
                               <Loader2 className="h-3 w-3 animate-spin" />
                             )}
-                            Load +5,000 more
+                            Load +{rowLimit.toLocaleString()} more
                           </Button>
                         );
                       })()}

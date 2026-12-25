@@ -17,6 +17,8 @@ pub struct FetchMessage {
     cursor_id: u16,
     /// Number of rows to fetch
     num_rows: u32,
+    /// Sequence number for TTC protocol
+    sequence_number: u8,
     /// Fetch orientation for scrollable cursors
     orientation: Option<FetchOrientation>,
     /// Fetch offset/position for scrollable cursors
@@ -29,6 +31,7 @@ impl FetchMessage {
         Self {
             cursor_id,
             num_rows,
+            sequence_number: 0,
             orientation: None,
             offset: 0,
         }
@@ -44,19 +47,35 @@ impl FetchMessage {
         Self {
             cursor_id,
             num_rows,
+            sequence_number: 0,
             orientation: Some(orientation),
             offset,
         }
     }
 
-    /// Build the fetch request packet
-    pub fn build_request(&self, _caps: &Capabilities) -> Result<Bytes> {
+    /// Set the sequence number for TTC protocol
+    pub fn set_sequence_number(&mut self, seq: u8) {
+        self.sequence_number = seq;
+    }
+
+    /// Build the fetch request packet (small SDU header)
+    pub fn build_request(&self, caps: &Capabilities) -> Result<Bytes> {
+        self.build_request_with_sdu(caps, false)
+    }
+
+    /// Build the fetch request packet with large SDU support (local patch, PATCHES.md #5)
+    pub fn build_request_with_sdu(&self, caps: &Capabilities, large_sdu: bool) -> Result<Bytes> {
         let mut buf = WriteBuffer::new();
 
         // Write message header
         buf.write_u8(MessageType::Function as u8)?;
         buf.write_u8(FunctionCode::Fetch as u8)?;
-        buf.write_u8(0)?; // Sequence number
+        buf.write_u8(self.sequence_number)?;
+
+        // Token number (required for TTC field version >= 18, i.e. Oracle 23ai)
+        if caps.ttc_field_version >= 18 {
+            buf.write_ub8(0)?;
+        }
 
         // Write fetch body
         buf.write_ub4(self.cursor_id as u32)?;
@@ -68,15 +87,19 @@ impl FetchMessage {
             buf.write_ub4(self.offset as u32)?; // Fetch position (for absolute/relative)
         }
 
-        // Build packet with header
+        // Build packet with header + 2-byte data flags + payload
         let payload = buf.freeze();
-        let packet_len = PACKET_HEADER_SIZE + payload.len();
+        let packet_len = PACKET_HEADER_SIZE + 2 + payload.len();
 
         let mut packet = BytesMut::with_capacity(packet_len);
 
-        // Packet header
-        packet.put_u16(packet_len as u16); // Length
-        packet.put_u16(0); // Checksum
+        // Packet header - use 4-byte length for large SDU
+        if large_sdu {
+            packet.put_u32(packet_len as u32);
+        } else {
+            packet.put_u16(packet_len as u16); // Length
+            packet.put_u16(0); // Checksum
+        }
         packet.put_u8(PacketType::Data as u8);
         packet.put_u8(0); // Flags
         packet.put_u16(0); // Header checksum
@@ -132,5 +155,36 @@ mod tests {
 
         // Check function code (byte 11) is Fetch (5)
         assert_eq!(packet[11], FunctionCode::Fetch as u8);
+    }
+
+    #[test]
+    fn test_fetch_message_packet_length_and_large_sdu() {
+        let mut msg = FetchMessage::new(1, 2000);
+        msg.set_sequence_number(7);
+
+        let mut caps_19c = Capabilities::new();
+        caps_19c.ttc_field_version = 12;
+
+        let small = msg.build_request_with_sdu(&caps_19c, false).unwrap();
+        let small_len = u16::from_be_bytes([small[0], small[1]]) as usize;
+        assert_eq!(small_len, small.len());
+        assert_eq!(&small[2..4], &[0, 0]);
+        assert_eq!(small[4], PacketType::Data as u8);
+        assert_eq!(small[12], 7);
+
+        let large = msg.build_request_with_sdu(&caps_19c, true).unwrap();
+        let large_len = u32::from_be_bytes([large[0], large[1], large[2], large[3]]) as usize;
+        assert_eq!(large_len, large.len());
+        assert_eq!(large[4], PacketType::Data as u8);
+        assert_eq!(large[12], 7);
+
+        let mut caps_23ai = Capabilities::new();
+        caps_23ai.ttc_field_version = 18;
+        let pkt_23ai = msg.build_request_with_sdu(&caps_23ai, true).unwrap();
+        let len_23ai =
+            u32::from_be_bytes([pkt_23ai[0], pkt_23ai[1], pkt_23ai[2], pkt_23ai[3]]) as usize;
+        assert_eq!(len_23ai, pkt_23ai.len());
+        assert_eq!(pkt_23ai.len(), large.len() + 1);
+        assert_eq!(pkt_23ai[13], 0);
     }
 }

@@ -337,7 +337,9 @@ impl ConnectionInner {
         let stream = self.stream.as_mut().ok_or(Error::ConnectionClosed)?;
 
         // Calculate max payload per packet: SDU - header (8) - data flags (2)
-        let max_payload_per_packet = self.sdu_size as usize - PACKET_HEADER_SIZE - 2;
+        let max_payload_per_packet = (self.sdu_size as usize)
+            .saturating_sub(PACKET_HEADER_SIZE + 2)
+            .max(1);
 
         let mut offset = 0;
         let mut is_first = true;
@@ -386,6 +388,13 @@ impl ConnectionInner {
         }
 
         Ok(())
+    }
+
+    /// Send a DATA message payload (without the 8-byte TNS header or 2-byte
+    /// data flags), splitting across multiple TNS DATA packets when it exceeds
+    /// the negotiated SDU (local patch, PATCHES.md #5).
+    async fn send_data_payload(&mut self, payload: &[u8]) -> Result<()> {
+        self.send_multi_packet(payload, 0).await
     }
 
     async fn receive(&mut self) -> Result<bytes::Bytes> {
@@ -625,27 +634,8 @@ impl ConnectionInner {
 
     /// Send a marker packet with the specified marker type
     async fn send_marker(&mut self, marker_type: u8) -> Result<()> {
-        let mut buf = WriteBuffer::with_capacity(16);
-
-        // Build marker packet header
-        // Marker packet structure: [length][0x00][0x00][0x00][0x0c][flags][0x00][0x00] + payload
-        // Payload: [0x01][0x00][marker_type]
-        let payload_len = 3; // 0x01, 0x00, marker_type
-        let total_len = (PACKET_HEADER_SIZE + payload_len) as u16;
-
-        // Header
-        buf.write_u16_be(total_len)?;
-        buf.write_u16_be(0)?; // zeros in large_sdu position
-        buf.write_u8(PacketType::Marker as u8)?;
-        buf.write_u8(0)?; // flags
-        buf.write_u16_be(0)?; // reserved
-
-        // Payload
-        buf.write_u8(0x01)?; // constant
-        buf.write_u8(0x00)?; // constant
-        buf.write_u8(marker_type)?;
-
-        self.send(buf.as_slice()).await
+        let packet = build_marker_packet(marker_type, self.large_sdu)?;
+        self.send(&packet).await
     }
 
     /// Handle the reset protocol after receiving a MARKER packet
@@ -694,21 +684,43 @@ impl ConnectionInner {
                     }
                     // Skip additional marker packets
                 }
-                Err(_) => {
-                    // Connection closed after reset - Oracle Free and some versions
-                    // close the connection instead of sending the error details.
-                    // This typically happens when:
-                    // - Table or view doesn't exist
-                    // - Insufficient privileges to access the object
-                    // - Invalid SQL syntax
-                    return Err(Error::ConnectionClosedByServer(
-                        "Query failed - Oracle closed the connection without providing error details. \
-                         This typically indicates insufficient privileges or the object doesn't exist.".to_string()
-                    ));
+                Err(e) => {
+                    // Connection closed after reset (or read error) - surface the
+                    // underlying transport error rather than discarding it
+                    // (local patch, PATCHES.md #5).
+                    return Err(Error::ConnectionClosedByServer(format!(
+                        "Query failed - Oracle closed the connection without providing error \
+                         details ({e}). This typically indicates insufficient privileges, \
+                         an invalid request, or that the object doesn't exist."
+                    )));
                 }
             }
         }
     }
+}
+
+/// Build a TNS MARKER packet with the 4-byte length header when `large_sdu` is
+/// negotiated (local patch, PATCHES.md #5).
+fn build_marker_packet(marker_type: u8, large_sdu: bool) -> Result<Bytes> {
+    let mut buf = WriteBuffer::with_capacity(PACKET_HEADER_SIZE + 3);
+    let total_len = (PACKET_HEADER_SIZE + 3) as u32;
+
+    if large_sdu {
+        buf.write_u32_be(total_len)?;
+    } else {
+        buf.write_u16_be(total_len as u16)?;
+        buf.write_u16_be(0)?; // Checksum
+    }
+    buf.write_u8(PacketType::Marker as u8)?;
+    buf.write_u8(0)?; // Flags
+    buf.write_u16_be(0)?; // Header checksum
+
+    // Marker payload: [1, 0, marker_type] per python-oracledb `_send_marker`
+    buf.write_u8(0x01)?;
+    buf.write_u8(0x00)?;
+    buf.write_u8(marker_type)?;
+
+    Ok(buf.freeze())
 }
 
 /// An Oracle database connection.
@@ -919,21 +931,8 @@ impl Connection {
         inner.send(&[0x21]).await?;
 
         // Step 2: Send MARKER packet with Reset
-        let marker_payload = [1u8, 0u8, crate::constants::MarkerType::Reset as u8];
-        let mut packet_buf = WriteBuffer::new();
-
-        if large_sdu {
-            packet_buf.write_u32_be((PACKET_HEADER_SIZE + marker_payload.len()) as u32)?;
-        } else {
-            packet_buf.write_u16_be((PACKET_HEADER_SIZE + marker_payload.len()) as u16)?;
-            packet_buf.write_u16_be(0)?; // Checksum
-        }
-        packet_buf.write_u8(PacketType::Marker as u8)?;
-        packet_buf.write_u8(0)?; // Flags
-        packet_buf.write_u16_be(0)?; // Header checksum
-        packet_buf.write_bytes(&marker_payload)?;
-
-        inner.send(&packet_buf.freeze()).await?;
+        let packet = build_marker_packet(crate::constants::MarkerType::Reset as u8, large_sdu)?;
+        inner.send(&packet).await?;
 
         // Step 3: Wait for OOB reset response
         // The server sends back a MARKER packet or reset acknowledgment
@@ -1533,11 +1532,10 @@ impl Connection {
         execute_msg.set_bind_metadata(bind_metadata);
 
         let mut inner = self.inner.lock().await;
-        let large_sdu = inner.large_sdu;
         let seq_num = inner.next_sequence_number();
         execute_msg.set_sequence_number(seq_num);
-        let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
-        inner.send(&request).await?;
+        let msg_payload = execute_msg.build_message_payload(&inner.capabilities)?;
+        inner.send_data_payload(&msg_payload).await?;
 
         // Receive response
         let response = inner.receive().await?;
@@ -1552,7 +1550,8 @@ impl Connection {
             let error_response = inner.handle_marker_reset().await?;
             let payload = &error_response[PACKET_HEADER_SIZE..];
             // Parse error response to extract the actual Oracle error
-            let _: QueryResult = self.parse_error_response(payload)?;
+            let _: QueryResult =
+                self.parse_error_response(payload, inner.capabilities.ttc_field_version)?;
             return Err(Error::Protocol("PL/SQL execution failed".to_string()));
         }
 
@@ -1609,11 +1608,10 @@ impl Connection {
 
         let mut inner = self.inner.lock().await;
         let ttc_field_version = inner.capabilities.ttc_field_version;
-        let large_sdu = inner.large_sdu;
         let seq_num = inner.next_sequence_number();
         execute_msg.set_sequence_number(seq_num);
-        let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
-        inner.send(&request).await?;
+        let msg_payload = execute_msg.build_message_payload(&inner.capabilities)?;
+        inner.send_data_payload(&msg_payload).await?;
 
         // Receive response
         let mut response = inner.receive().await?;
@@ -1839,11 +1837,14 @@ impl Connection {
     ) -> Result<QueryResult> {
         self.ensure_ready().await?;
 
-        // Build fetch message
-        let fetch_msg = FetchMessage::new(cursor_id, fetch_size);
+        // Build fetch message (large_sdu + sequence_number + 23ai token_num, PATCHES.md #5)
+        let mut fetch_msg = FetchMessage::new(cursor_id, fetch_size);
 
         let mut inner = self.inner.lock().await;
-        let request = fetch_msg.build_request(&inner.capabilities)?;
+        let large_sdu = inner.large_sdu;
+        let seq_num = inner.next_sequence_number();
+        fetch_msg.set_sequence_number(seq_num);
+        let request = fetch_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
         inner.send(&request).await?;
 
         // Receive and parse response
@@ -1937,12 +1938,11 @@ impl Connection {
         let mut execute_msg = ExecuteMessage::new(&stmt, options);
 
         let mut inner = self.inner.lock().await;
-        let large_sdu = inner.large_sdu;
         let seq_num = inner.next_sequence_number();
         execute_msg.set_sequence_number(seq_num);
 
-        let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
-        inner.send(&request).await?;
+        let msg_payload = execute_msg.build_message_payload(&inner.capabilities)?;
+        inner.send_data_payload(&msg_payload).await?;
 
         // Receive and parse response
         let response = inner.receive().await?;
@@ -1953,9 +1953,8 @@ impl Connection {
         // Check for MARKER packet (indicates error)
         let packet_type = response[4];
         if packet_type == PacketType::Marker as u8 {
-            let error_response = inner.handle_marker_reset().await?;
-            let payload = &error_response[PACKET_HEADER_SIZE..];
-            return self.parse_error_response(payload);
+            let result = self.marker_error(&mut inner).await;
+            return self.handle_result(result);
         }
 
         // Parse query response - use cursor's columns since they're already defined
@@ -2009,7 +2008,10 @@ impl Connection {
     /// Error of a call the server broke off with a MARKER packet.
     async fn marker_error(&self, inner: &mut ConnectionInner) -> Result<QueryResult> {
         let error_response = inner.handle_marker_reset().await?;
-        self.parse_error_response(&error_response[PACKET_HEADER_SIZE..])
+        self.parse_error_response(
+            &error_response[PACKET_HEADER_SIZE..],
+            inner.capabilities.ttc_field_version,
+        )
     }
 
     /// Read and parse a query (execute) response whose first DATA packet is
@@ -2308,11 +2310,10 @@ impl Connection {
         let mut execute_msg = ExecuteMessage::new(&statement, options);
 
         let mut inner = self.inner.lock().await;
-        let large_sdu = inner.large_sdu;
         let seq_num = inner.next_sequence_number();
         execute_msg.set_sequence_number(seq_num);
-        let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
-        inner.send(&request).await?;
+        let msg_payload = execute_msg.build_message_payload(&inner.capabilities)?;
+        inner.send_data_payload(&msg_payload).await?;
 
         // Receive and parse response
         let response = inner.receive().await?;
@@ -2328,7 +2329,8 @@ impl Connection {
             let error_response = inner.handle_marker_reset().await?;
             let payload = &error_response[PACKET_HEADER_SIZE..];
             // Parse error response to extract the actual Oracle error
-            let _: QueryResult = self.parse_error_response(payload)?;
+            let _: QueryResult =
+                self.parse_error_response(payload, inner.capabilities.ttc_field_version)?;
             // If we get here without error, something unexpected happened
             return Err(Error::Protocol("Unexpected successful response after MARKER".to_string()));
         }
@@ -2401,11 +2403,10 @@ impl Connection {
         let mut execute_msg = ExecuteMessage::new(&stmt, options);
 
         let mut inner = self.inner.lock().await;
-        let large_sdu = inner.large_sdu;
         let seq_num = inner.next_sequence_number();
         execute_msg.set_sequence_number(seq_num);
-        let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
-        inner.send(&request).await?;
+        let msg_payload = execute_msg.build_message_payload(&inner.capabilities)?;
+        inner.send_data_payload(&msg_payload).await?;
 
         // Receive and parse response
         let response = inner.receive().await?;
@@ -2418,7 +2419,8 @@ impl Connection {
         if packet_type == PacketType::Marker as u8 {
             let error_response = inner.handle_marker_reset().await?;
             let payload = &error_response[PACKET_HEADER_SIZE..];
-            let _: QueryResult = self.parse_error_response(payload)?;
+            let _: QueryResult =
+                self.parse_error_response(payload, inner.capabilities.ttc_field_version)?;
             return Err(Error::Protocol("Scroll operation failed".to_string()));
         }
 
@@ -2577,11 +2579,10 @@ impl Connection {
         }
 
         let mut inner = self.inner.lock().await;
-        let large_sdu = inner.large_sdu;
         let seq_num = inner.next_sequence_number();
         execute_msg.set_sequence_number(seq_num);
-        let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
-        inner.send(&request).await?;
+        let msg_payload = execute_msg.build_message_payload(&inner.capabilities)?;
+        inner.send_data_payload(&msg_payload).await?;
 
         // Receive and parse response
         let response = inner.receive().await?;
@@ -2595,7 +2596,7 @@ impl Connection {
             // Handle marker reset protocol and get the error packet
             let error_response = inner.handle_marker_reset().await?;
             let payload = &error_response[PACKET_HEADER_SIZE..];
-            return self.parse_error_response(payload);
+            return self.parse_error_response(payload, inner.capabilities.ttc_field_version);
         }
 
         // Parse the response to extract columns and rows (may span several
@@ -2621,8 +2622,8 @@ impl Connection {
             let seq_num = inner.next_sequence_number();
             define_msg.set_sequence_number(seq_num);
 
-            let define_request = define_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
-            inner.send(&define_request).await?;
+            let define_payload = define_msg.build_message_payload(&inner.capabilities)?;
+            inner.send_data_payload(&define_payload).await?;
 
             // Receive the re-execute response
             let define_response = inner.receive().await?;
@@ -2635,7 +2636,7 @@ impl Connection {
             if packet_type == PacketType::Marker as u8 {
                 let error_response = inner.handle_marker_reset().await?;
                 let payload = &error_response[PACKET_HEADER_SIZE..];
-                return self.parse_error_response(payload);
+                return self.parse_error_response(payload, inner.capabilities.ttc_field_version);
             }
 
             // Parse the response with LOB data, using the columns we already know
@@ -2659,12 +2660,11 @@ impl Connection {
 
         let mut inner = self.inner.lock().await;
         let ttc_field_version = inner.capabilities.ttc_field_version;
-        let large_sdu = inner.large_sdu;
         let seq_num = inner.next_sequence_number();
         execute_msg.set_sequence_number(seq_num);
-        let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
+        let msg_payload = execute_msg.build_message_payload(&inner.capabilities)?;
 
-        inner.send(&request).await?;
+        inner.send_data_payload(&msg_payload).await?;
 
         // Receive response
         let mut response = inner.receive().await?;
@@ -3702,8 +3702,8 @@ impl Connection {
         Ok((error_code, error_msg, cursor_id))
     }
 
-    /// Parse error response packet (received after marker reset)
-    fn parse_error_response(&self, payload: &[u8]) -> Result<QueryResult> {
+    /// Parse error response packet (received after marker reset, PATCHES.md #5)
+    fn parse_error_response(&self, payload: &[u8], ttc_field_version: u8) -> Result<QueryResult> {
         if payload.len() < 3 {
             return Err(Error::Protocol("Error response too short".to_string()));
         }
@@ -3713,99 +3713,46 @@ impl Connection {
         // Skip data flags
         buf.skip(2)?;
 
-        // Read message type
-        let msg_type = buf.read_u8()?;
+        while buf.remaining() > 0 {
+            let msg_type = buf.read_u8()?;
 
-        // Check for error message type (4)
-        if msg_type == MessageType::Error as u8 {
-            // Parse error info per Python's _process_error_info
-            let _call_status = buf.read_ub4()?;  // end of call status
-            buf.skip_ub2()?;  // end to end seq#
-            buf.skip_ub4()?;  // current row number
-            buf.skip_ub2()?;  // error number (short form)
-            buf.skip_ub2()?;  // array elem error
-            buf.skip_ub2()?;  // array elem error
-            let _cursor_id = buf.read_ub2()?;  // cursor id
-            let _error_pos = buf.read_sb2()?;  // error position
-            buf.skip_ub1()?;  // sql type (19c and earlier)
-            buf.skip_ub1()?;  // fatal?
-            buf.skip_ub1()?;  // flags
-            buf.skip_ub1()?;  // user cursor options
-            buf.skip_ub1()?;  // UPI parameter
-            buf.skip_ub1()?;  // flags
+            match msg_type {
+                // Warning (15)
+                x if x == MessageType::Warning as u8 => {
+                    skip_warning_info(&mut buf)?;
+                }
 
-            // Rowid (rba, partition_id, skip 1, block_num, slot_num)
-            buf.skip_ub4()?; // rba
-            buf.skip_ub2()?; // partition_id
-            buf.skip_ub1()?; // skip
-            buf.skip_ub4()?; // block_num
-            buf.skip_ub2()?; // slot_num
+                // Server-side piggyback (23)
+                x if x == MessageType::ServerSidePiggyback as u8 => {
+                    skip_server_side_piggyback(&mut buf)?;
+                }
 
-            buf.skip_ub4()?;  // OS error
-            buf.skip_ub1()?;  // statement number
-            buf.skip_ub1()?;  // call number
-            buf.skip_ub2()?;  // padding
-            buf.skip_ub4()?;  // success iters
+                // Parameter (8) - return parameters that may precede Error
+                x if x == MessageType::Parameter as u8 => {
+                    self.parse_return_parameters(&mut buf)?;
+                }
 
-            // oerrdd (logical rowid)
-            let oerrdd_len = buf.read_ub4()?;
-            if oerrdd_len > 0 {
-                buf.skip_raw_bytes_chunked()?;
-            }
+                // Error (4)
+                x if x == MessageType::Error as u8 => {
+                    let (error_num, error_msg, _, _) =
+                        self.parse_error_info_with_rowcount(&mut buf, ttc_field_version)?;
 
-            // batch error codes array
-            let num_batch_errors = buf.read_ub2()?;
-            if num_batch_errors > 0 {
-                // Skip batch error data - we don't process it for now
-                buf.skip_ub1()?;  // first byte
-                for _ in 0..num_batch_errors {
-                    buf.skip_ub2()?;  // error code
+                    return Err(Error::OracleError {
+                        code: error_num,
+                        message: error_msg.unwrap_or_else(|| format!("ORA-{:05}", error_num)),
+                    });
+                }
+
+                other => {
+                    return Err(Error::Protocol(format!(
+                        "Expected error message type 4, got {}",
+                        other
+                    )));
                 }
             }
-
-            // batch error row offset array
-            let num_offsets = buf.read_ub4()?;
-            if num_offsets > 0 {
-                buf.skip_ub1()?;  // first byte
-                for _ in 0..num_offsets {
-                    buf.skip_ub4()?;  // offset
-                }
-            }
-
-            // batch error messages array
-            let num_batch_msgs = buf.read_ub2()?;
-            if num_batch_msgs > 0 {
-                // Skip batch error messages
-                buf.skip_ub1()?;  // packed size
-                for _ in 0..num_batch_msgs {
-                    buf.skip_ub2()?;  // chunk length
-                    buf.read_string_with_length()?;  // message
-                    buf.skip(2)?;  // end marker
-                }
-            }
-
-            // Extended error number (UB4)
-            let error_num = buf.read_ub4()?;
-            let _row_count = buf.read_ub8()?;  // row number (extended)
-
-            // Read error message
-            let error_msg = if error_num != 0 {
-                buf.read_string_with_length()?.map(|s| s.trim().to_string())
-            } else {
-                None
-            };
-
-            return Err(Error::OracleError {
-                code: error_num,
-                message: error_msg.unwrap_or_else(|| format!("ORA-{:05}", error_num)),
-            });
         }
 
-        // If not an error message type, return generic error
-        Err(Error::Protocol(format!(
-            "Expected error message type 4, got {}",
-            msg_type
-        )))
+        Err(Error::Protocol("Error response contained no error message".to_string()))
     }
 
     /// Parse DML response to extract rows affected
@@ -5227,22 +5174,7 @@ impl Connection {
     /// Send a marker packet to the server
     /// marker_type: 1=BREAK, 2=RESET, 3=INTERRUPT
     async fn send_marker(&self, inner: &mut ConnectionInner, marker_type: u8) -> Result<()> {
-        let mut packet_buf = WriteBuffer::new();
-
-        // Build MARKER packet header
-        let packet_len = PACKET_HEADER_SIZE + 3; // Header + 3 bytes payload
-        packet_buf.write_u16_be(packet_len as u16)?;
-        packet_buf.write_u16_be(0)?; // Checksum
-        packet_buf.write_u8(PacketType::Marker as u8)?;
-        packet_buf.write_u8(0)?; // Flags
-        packet_buf.write_u16_be(0)?; // Header checksum
-
-        // Marker payload: [1, 0, marker_type] per Python's _send_marker
-        packet_buf.write_u8(1)?;
-        packet_buf.write_u8(0)?;
-        packet_buf.write_u8(marker_type)?;
-
-        inner.send(&packet_buf.freeze()).await
+        inner.send_marker(marker_type).await
     }
 
     async fn send_simple_function_inner(
@@ -5270,12 +5202,16 @@ impl Connection {
             buf.write_ub8(0)?;
         }
 
-        // Build DATA packet
+        // Build DATA packet (4-byte length for large SDU, PATCHES.md #5)
         let data_payload = buf.freeze();
         let mut packet_buf = WriteBuffer::new();
-        let packet_len = PACKET_HEADER_SIZE + data_payload.len();
-        packet_buf.write_u16_be(packet_len as u16)?;
-        packet_buf.write_u16_be(0)?; // Checksum
+        let packet_len = (PACKET_HEADER_SIZE + data_payload.len()) as u32;
+        if inner.large_sdu {
+            packet_buf.write_u32_be(packet_len)?;
+        } else {
+            packet_buf.write_u16_be(packet_len as u16)?;
+            packet_buf.write_u16_be(0)?; // Checksum
+        }
         packet_buf.write_u8(PacketType::Data as u8)?;
         packet_buf.write_u8(0)?; // Flags
         packet_buf.write_u16_be(0)?; // Header checksum
@@ -6255,5 +6191,79 @@ mod ttc_message_tests {
             0,
             &[MessageType::EndOfResponse as u8]
         )));
+    }
+
+    #[test]
+    fn marker_packet_uses_large_sdu_header_when_enabled() {
+        let small = build_marker_packet(2, false).unwrap();
+        assert_eq!(
+            small.as_ref(),
+            &[0x00, 0x0b, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02]
+        );
+        let large = build_marker_packet(2, true).unwrap();
+        assert_eq!(
+            large.as_ref(),
+            &[0x00, 0x00, 0x00, 0x0b, 0x0c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02]
+        );
+    }
+
+    /// Error (completion) message as a 20c+ server sends it (two extra UB4 fields
+    /// before the error text).
+    fn error_info_20c(error_code: u32, cursor_id: u16, row_count: u32) -> Vec<u8> {
+        let mut out = vec![MessageType::Error as u8];
+        out.extend(ub4(0)); // end of call status
+        out.extend(ub2(0)); // end-to-end seq#
+        out.extend(ub4(0)); // current row number
+        out.extend(ub2(0)); // error number
+        out.extend(ub2(0)); // array elem error
+        out.extend(ub2(0)); // array elem error
+        out.extend(ub2(cursor_id));
+        out.extend(ub2(0)); // error position
+        out.extend([0u8; 6]); // sql type, fatal, flags, cursor options, UPI, flags
+        out.extend(ub4(0)); // rowid: rba
+        out.extend(ub2(0)); // rowid: partition id
+        out.push(0); // rowid: skipped byte
+        out.extend(ub4(0)); // rowid: block number
+        out.extend(ub2(0)); // rowid: slot number
+        out.extend(ub4(0)); // OS error
+        out.extend([0u8; 2]); // statement number, call number
+        out.extend(ub2(0)); // padding
+        out.extend(ub4(0)); // success iters
+        out.extend(ub4(0)); // oerrdd
+        out.extend(ub2(0)); // batch error codes
+        out.extend(ub4(0)); // batch error offsets
+        out.extend(ub2(0)); // batch error messages
+        out.extend(ub4(error_code));
+        out.extend(ub4(row_count));
+        out.extend(ub4(0)); // sql_type (20c+)
+        out.extend(ub4(0)); // server_checksum (20c+)
+        if error_code != 0 {
+            let msg = format!("ORA-{error_code:05}: message");
+            out.push(msg.len() as u8);
+            out.extend(msg.as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn parse_error_response_handles_warning_and_20c_fields() {
+        let conn = offline_connection();
+
+        let payload_19c = response(&[error_info(942, 0, 0)]);
+        let err_19c = conn.parse_error_response(&payload_19c, 12).unwrap_err();
+        assert!(matches!(err_19c, Error::OracleError { code: 942, .. }));
+
+        let mut warning = vec![MessageType::Warning as u8];
+        warning.extend(ub2(28002));
+        warning.extend(ub2(0));
+        warning.extend(ub2(0));
+        let payload_20c = response(&[warning, error_info_20c(1476, 0, 0)]);
+        let err_20c = conn
+            .parse_error_response(&payload_20c, crate::constants::ccap_value::FIELD_VERSION_20_1)
+            .unwrap_err();
+        assert!(matches!(
+            err_20c,
+            Error::OracleError { code: 1476, ref message } if message.contains("ORA-01476")
+        ));
     }
 }
