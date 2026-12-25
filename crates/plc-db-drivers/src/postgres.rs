@@ -15,14 +15,16 @@ use plc_db_core::{
     TableSummary, TriggerDef, TruncatedKind,
 };
 use plc_db_sql::{
-    build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
+    build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset,
+    is_repeatable_read, sql_keywords, SqlDialect,
 };
 use postgres_types::{FromSql, Kind, ToSql, Type as PgType};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio_postgres::error::ErrorPosition;
+use tokio_postgres::error::{ErrorPosition, SqlState};
 use tokio_postgres::{CancelToken, Client, NoTls, Row, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tokio_util::sync::CancellationToken;
@@ -39,6 +41,40 @@ pub struct PostgresSession {
     tls_config: Option<rustls::ClientConfig>,
     read_only: bool,
     structure_cache: StructureCache,
+    /// The user opened a transaction block (`BEGIN`) and has not ended it.
+    in_transaction: AtomicBool,
+    /// Makes cursor names unique (see `declare_capped_cursor`).
+    cursor_seq: AtomicU64,
+}
+
+/// What a successful or failed `sql` does to the transaction block:
+/// `Some(true)` opens (or keeps) one, `Some(false)` ends it, `None` no change.
+fn transaction_effect(sql: &str) -> Option<bool> {
+    let words = sql_keywords(sql)?;
+    let word = |i: usize| words.get(i).map(String::as_str);
+    match word(0)? {
+        "BEGIN" => Some(true),
+        "START" if word(1) == Some("TRANSACTION") => Some(true),
+        "PREPARE" if word(1) == Some("TRANSACTION") => Some(false),
+        // `COMMIT PREPARED` / `ROLLBACK TO` leave the current block alone.
+        "COMMIT" | "ROLLBACK" if words.iter().any(|w| w == "PREPARED" || w == "TO") => None,
+        "COMMIT" | "END" | "ROLLBACK" | "ABORT" => {
+            let chain = words.iter().any(|w| w == "CHAIN") && !words.iter().any(|w| w == "NO");
+            Some(chain)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `sql` can be the query of a `DECLARE ... CURSOR`.
+fn can_use_cursor(sql: &str) -> bool {
+    is_repeatable_read(sql)
+        && sql_keywords(sql).is_some_and(|words| {
+            matches!(
+                words.first().map(String::as_str),
+                Some("SELECT" | "WITH" | "VALUES" | "TABLE")
+            )
+        })
 }
 
 #[async_trait]
@@ -119,6 +155,8 @@ impl DbDriver for PostgresDriver {
             tls_config,
             read_only: config.read_only,
             structure_cache: StructureCache::default(),
+            in_transaction: AtomicBool::new(false),
+            cursor_seq: AtomicU64::new(0),
         }))
     }
 
@@ -807,6 +845,34 @@ impl PostgresSession {
             .map_err(pg_error_to_db_error)
     }
 
+    /// Opens a cursor over `sql` in the user's transaction and returns its name
+    /// with a statement fetching `rows` rows.
+    ///
+    /// Inside a transaction block a SELECT must not be cancelled at the row limit:
+    /// the cancel is an error, and any error dooms the transaction, so the user's
+    /// earlier changes would be rolled back by their COMMIT. A cursor reads only
+    /// the rows needed. `Ok(None)`: the server says there is no transaction block.
+    async fn declare_capped_cursor(
+        &self,
+        sql: &str,
+        rows: usize,
+    ) -> Result<Option<(String, tokio_postgres::Statement)>, tokio_postgres::Error> {
+        let seq = self.cursor_seq.fetch_add(1, Ordering::Relaxed);
+        let name = format!("plc_db_cap_{seq}");
+        let query = sql.trim().trim_end_matches(';');
+        let declare = format!("DECLARE {name} NO SCROLL CURSOR FOR {query}");
+        if let Err(err) = self.client.batch_execute(&declare).await {
+            if err.code() == Some(&SqlState::NO_ACTIVE_SQL_TRANSACTION) {
+                self.in_transaction.store(false, Ordering::Relaxed);
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let fetch = format!("FETCH FORWARD {rows} FROM {name}");
+        let stmt = self.client.prepare(&fetch).await?;
+        Ok(Some((name, stmt)))
+    }
+
     async fn send_cancel(&self) {
         cancel_with(&self.cancel_token, self.tls_config.clone()).await;
     }
@@ -1283,6 +1349,11 @@ impl DbSession for PostgresSession {
         limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
         let start = Instant::now();
+        let tx_effect = transaction_effect(sql);
+        if tx_effect == Some(false) {
+            // The block is over even when the COMMIT itself fails.
+            self.in_transaction.store(false, Ordering::Relaxed);
+        }
         let watcher = self.spawn_cancel_listener(cancel.clone());
         let stmt_res = self.client.prepare(sql).await;
 
@@ -1332,13 +1403,25 @@ impl DbSession for PostgresSession {
                     let mut rows: Vec<Vec<DbValue>> =
                         Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));
                     let mut has_more = false;
-                    let mut hit_limit = false;
+                    // Interrupting at the limit is an error to the server: it would
+                    // undo a write, or doom the user's open transaction.
+                    let in_transaction = self.in_transaction.load(Ordering::Relaxed);
+                    let cursor = match max_rows {
+                        Some(limit) if in_transaction && can_use_cursor(sql) => self
+                            .declare_capped_cursor(sql, limit + 1)
+                            .await
+                            .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?,
+                        _ => None,
+                    };
+                    let run_stmt = cursor.as_ref().map_or(&stmt, |(_, fetch)| fetch);
+                    let may_cancel =
+                        !self.in_transaction.load(Ordering::Relaxed) && is_repeatable_read(sql);
 
                     {
                         let empty_params: [&(dyn tokio_postgres::types::ToSql + Sync); 0] = [];
                         let stream = self
                             .client
-                            .query_raw(&stmt, empty_params)
+                            .query_raw(run_stmt, empty_params)
                             .await
                             .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?;
                         pin_mut!(stream);
@@ -1351,8 +1434,11 @@ impl DbSession for PostgresSession {
                             if let Some(limit) = max_rows {
                                 if rows.len() >= limit {
                                     has_more = true;
-                                    hit_limit = true;
-                                    break;
+                                    if may_cancel {
+                                        break;
+                                    }
+                                    // Let the statement finish; drop its rows.
+                                    continue;
                                 }
                             }
                             let decoded: Vec<DbValue> = (0..columns.len())
@@ -1363,7 +1449,12 @@ impl DbSession for PostgresSession {
                     }
 
                     // Stream is dropped above before potentially cancelling remaining server output
-                    if hit_limit {
+                    if let Some((name, _)) = &cursor {
+                        self.client
+                            .batch_execute(&format!("CLOSE {name}"))
+                            .await
+                            .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?;
+                    } else if has_more && may_cancel {
                         // Signal server to stop producing unread tuples so connection drains fast
                         self.send_cancel().await;
                     }
@@ -1389,6 +1480,9 @@ impl DbSession for PostgresSession {
         };
 
         watcher.abort();
+        if tx_effect == Some(true) && result.is_ok() {
+            self.in_transaction.store(true, Ordering::Relaxed);
+        }
         result.map(|r| vec![r])
     }
 
@@ -1908,6 +2002,41 @@ mod decode_tests {
             decode_pg_array(&PgType::TEXT, &raw).unwrap(),
             r#"{"a b",plain,"q\""}"#
         );
+    }
+
+    #[test]
+    fn tracks_transaction_blocks_from_statements() {
+        for sql in [
+            "BEGIN",
+            "-- x\nbegin isolation level serializable",
+            "START TRANSACTION",
+            "COMMIT AND CHAIN",
+        ] {
+            assert_eq!(transaction_effect(sql), Some(true), "{sql}");
+        }
+        for sql in [
+            "COMMIT",
+            "END;",
+            "ROLLBACK WORK",
+            "ABORT",
+            "COMMIT AND NO CHAIN",
+            "PREPARE TRANSACTION 'x'",
+        ] {
+            assert_eq!(transaction_effect(sql), Some(false), "{sql}");
+        }
+        for sql in [
+            "SELECT 'BEGIN'",
+            "ROLLBACK TO SAVEPOINT a",
+            "COMMIT PREPARED 'x'",
+            "SAVEPOINT a",
+            "PREPARE p AS SELECT 1",
+            "",
+        ] {
+            assert_eq!(transaction_effect(sql), None, "{sql}");
+        }
+        assert!(can_use_cursor("SELECT * FROM t"));
+        assert!(!can_use_cursor("SHOW ALL"));
+        assert!(!can_use_cursor("UPDATE t SET a = 1 RETURNING *"));
     }
 
     #[test]

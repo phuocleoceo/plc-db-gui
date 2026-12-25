@@ -356,6 +356,14 @@ struct SessionTracker {
     session_setup: Vec<String>,
 }
 
+impl SessionTracker {
+    /// Enough cursors were opened to warrant a fresh connection, and no
+    /// transaction is pending that the reconnect would discard.
+    fn needs_recycle(&self) -> bool {
+        !self.pending && self.opened_cursors >= CURSOR_RECYCLE_THRESHOLD
+    }
+}
+
 pub struct OracleSession {
     /// Held (read) for the duration of every operation; a recycle takes the write
     /// lock, so it waits for in-flight work and never swaps a busy connection.
@@ -805,7 +813,7 @@ impl OracleSession {
                 .tx
                 .lock()
                 .map_err(|e| DbError::Internal(e.to_string()))?;
-            if t.pending || t.opened_cursors < CURSOR_RECYCLE_THRESHOLD {
+            if !t.needs_recycle() {
                 return Ok(());
             }
         }
@@ -828,24 +836,40 @@ impl OracleSession {
             let _ = fresh.execute(stmt, &[]).await;
         }
         let old = {
+            // Waits for in-flight statements, which may have changed the state this
+            // reconnect was decided on (opening `fresh` takes a full login): check
+            // again now that nothing else can run.
             let mut guard = self.conn.write().await;
-            if broken && !guard.is_closed() {
-                // A concurrent call already reconnected.
+            let still_needed = if broken {
+                guard.is_closed()
+            } else {
+                self.tx.lock().is_ok_and(|t| t.needs_recycle())
+            };
+            if !still_needed {
+                // A concurrent call already reconnected, or a transaction started
+                // meanwhile and swapping the connection would discard it.
                 drop(guard);
                 let _ = fresh.close().await;
                 return Ok(());
+            }
+            let late_setup = self.tx.lock().map_or_else(
+                |_| Vec::new(),
+                |t| t.session_setup.iter().skip(setup.len()).cloned().collect(),
+            );
+            for stmt in &late_setup {
+                let _ = fresh.execute(stmt, &[]).await;
+            }
+            if let Ok(mut t) = self.tx.lock() {
+                t.opened_cursors = 0;
+                if broken {
+                    t.pending = false;
+                    t.pending_statements = 0;
+                }
             }
             std::mem::replace(&mut *guard, Arc::new(fresh))
         };
         // Logging off frees every cursor the old session still held.
         let _ = old.close().await;
-        if let Ok(mut t) = self.tx.lock() {
-            t.opened_cursors = 0;
-            if broken {
-                t.pending = false;
-                t.pending_statements = 0;
-            }
-        }
         Ok(())
     }
 

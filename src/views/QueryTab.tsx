@@ -68,6 +68,9 @@ const HISTORY_PAGE = 200;
 const DEFAULT_ROW_LIMIT = 500;
 const ROW_LIMIT_OPTIONS = [200, 500, 1000, 2000, 5000, 10000] as const;
 
+/** A result set plus whether "Load more" may re-run its statement. */
+type ResultSetView = QueryResult & { canLoadMore: boolean };
+
 interface MessageLog {
   items: LogMessage[];
   /** Messages dropped from the front of `items` because of `MAX_LOG_MESSAGES`. */
@@ -170,7 +173,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
 
   const [runningExecId, setRunningExecId] = useState<string | null>(null);
   const [rowLimit, setRowLimit] = useState<number>(DEFAULT_ROW_LIMIT);
-  const [resultSets, setResultSets] = useState<QueryResult[]>([]);
+  const [resultSets, setResultSets] = useState<ResultSetView[]>([]);
   const [loadingMoreIdx, setLoadingMoreIdx] = useState<number | null>(null);
   const [messageLog, setMessageLog] = useState<MessageLog>(EMPTY_LOG);
   const pendingMessagesRef = useRef<LogMessage[]>([]);
@@ -300,7 +303,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
               activeResultIdsRef.current.push(evt.data.result.resultId);
             }
             setResultSets((prev) => {
-              const next = [...prev, evt.data.result];
+              const next = [...prev, { ...evt.data.result, canLoadMore: evt.data.can_load_more }];
               if (next.length === 1) setActiveOutputTab("result-0");
               return next;
             });
@@ -918,7 +921,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                         if (!rs) return null;
                         return (
                           <div className="flex shrink-0 items-center gap-1.5">
-                            {rs.hasMore && rs.resultId && (
+                            {rs.hasMore && rs.canLoadMore && (
                               <Button
                                 variant="outline"
                                 size="xs"
@@ -930,6 +933,14 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                                 )}
                                 Load +{rowLimit.toLocaleString()} more
                               </Button>
+                            )}
+                            {rs.hasMore && !rs.canLoadMore && (
+                              <span
+                                className="text-[11px] text-muted"
+                                title="Loading more would run this statement again, and it may modify data. Raise the row limit before running it instead."
+                              >
+                                First {(rs.totalRows ?? rs.rows.length).toLocaleString()} rows only
+                              </span>
                             )}
                             <Button
                               variant={inspectorOpen ? "primary" : "ghost"}

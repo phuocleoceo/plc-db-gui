@@ -22,12 +22,18 @@ import {
   type RowLocator,
 } from "../../lib/bindings";
 import { cn } from "../../lib/cn";
-import { formatBytes, formatDbValue, parseEditedCellValue } from "../../lib/format";
 import {
-  compactJson,
+  formatBytes,
+  formatDbValue,
+  parseBoolText,
+  parseEditedCellValue,
+} from "../../lib/format";
+import {
   formatJson,
   isJsonContainerText,
   parseJson,
+  parseJsonLossless,
+  tryCompactJson,
   tryFormatJson,
   type JsonValue,
 } from "../../lib/json";
@@ -142,13 +148,21 @@ export function CellInspector({
 
   const [textDraft, setTextDraft] = useState("");
   const [jsonDraft, setJsonDraft] = useState("");
+  /**
+   * Bumped together with the drafts when another cell is loaded. The JSON editors
+   * are keyed by it, so their undo history / open inline edit never outlives a cell.
+   */
+  const [draftEpoch, setDraftEpoch] = useState(0);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   /** Remembers whether original text was multi-line pretty JSON, or user explicitly formatted/compacted. */
   const preferPrettyRef = useRef(false);
-  /** Baseline formatted JSON when entering JSON mode, so merely switching tabs never mutates textDraft. */
-  const jsonBaselineRef = useRef("");
+  /**
+   * Formatted JSON when entering JSON mode: while the draft still equals it, the
+   * original text is kept as is. `null` once the user asked for a layout.
+   */
+  const jsonBaselineRef = useRef<string | null>("");
   /** Tracks the last inspected cell identity so saving the same cell preserves viewMode. */
   const lastCellKeyRef = useRef<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -179,6 +193,7 @@ export function CellInspector({
       jsonBaselineRef.current = formatted;
       setSaveError(null);
       if (!preserveMode) {
+        setDraftEpoch((n) => n + 1);
         setViewMode(detectInitialMode(value, raw, Boolean(prettyFromServer)));
       } else if (value.type === "null") {
         setViewMode("text");
@@ -249,6 +264,8 @@ export function CellInspector({
   }, [target, cellKey, sessionId, schema, table, initDraftsForValue]);
 
   const activeValue = fullPayload?.value ?? target?.value ?? null;
+  /** Only the start of a large value is known: it must not be parsed or dumped as the real one. */
+  const isPreview = activeValue?.type === "truncated";
   const canEditValue =
     Boolean(editable && onSaveValue && activeValue) &&
     !loadingFull &&
@@ -258,8 +275,8 @@ export function CellInspector({
   const jsonParse = useMemo(() => {
     if (viewMode !== "json") return null;
     if (!jsonDraft.trim()) return { ok: false as const, error: "Empty value" };
-    return parseJson(jsonDraft);
-  }, [viewMode, jsonDraft]);
+    return jsonSubMode === "tree" ? parseJsonLossless(jsonDraft) : parseJson(jsonDraft);
+  }, [viewMode, jsonSubMode, jsonDraft]);
 
   const hexDump = useMemo(() => {
     if (viewMode !== "hex" || !activeValue) return "";
@@ -275,11 +292,9 @@ export function CellInspector({
     return formatHexDump(bytes);
   }, [viewMode, activeValue, fullPayload, textDraft]);
 
-  const serializeJsonDraftForStorage = useCallback((sourceJsonText: string): string | null => {
-    const parsed = parseJson(sourceJsonText);
-    if (!parsed.ok) return null;
-    return preferPrettyRef.current ? formatJson(parsed.value) : compactJson(parsed.value);
-  }, []);
+  /** Lays JSON text out like the stored value; anything that is not JSON stays as typed. */
+  const layoutForStorage = (json: string) =>
+    preferPrettyRef.current ? tryFormatJson(json) : tryCompactJson(json);
 
   const switchViewMode = (next: InspectorViewMode) => {
     if (next === viewMode) return;
@@ -287,7 +302,7 @@ export function CellInspector({
     if (viewMode === "json") {
       // Sync edits made in JSON view back to textDraft only if user actually edited jsonDraft.
       if (jsonDraft !== jsonBaselineRef.current) {
-        setTextDraft(serializeJsonDraftForStorage(jsonDraft) ?? jsonDraft);
+        setTextDraft(layoutForStorage(jsonDraft));
       }
     }
     if (next === "json") {
@@ -306,7 +321,8 @@ export function CellInspector({
     }
     setSaveError(null);
     preferPrettyRef.current = pretty;
-    setJsonDraft(pretty ? formatJson(parsed.value) : compactJson(parsed.value));
+    jsonBaselineRef.current = null;
+    setJsonDraft(pretty ? tryFormatJson(jsonDraft) : tryCompactJson(jsonDraft));
   };
 
   const handleTreeChange = useCallback((nextVal: JsonValue) => {
@@ -318,23 +334,11 @@ export function CellInspector({
     if (!canEditValue || !onSaveValue || !activeValue) return;
     setSaveError(null);
 
-    let rawToSave = textDraft;
-    if (viewMode === "json") {
-      const parsed = parseJson(jsonDraft);
-      if (!parsed.ok) {
-        if (activeValue.type === "json") {
-          setSaveError(
-            `Invalid JSON${parsed.line ? ` (line ${parsed.line}, col ${parsed.col})` : ""}: ${parsed.error}`,
-          );
-          return;
-        }
-        // For text columns, allow saving raw text even if invalid JSON.
-        rawToSave = jsonDraft;
-      } else {
-        rawToSave = preferPrettyRef.current ? formatJson(parsed.value) : compactJson(parsed.value);
-      }
-    } else if (activeValue.type === "json") {
-      const parsed = parseJson(textDraft);
+    const jsonEdited = viewMode === "json" && jsonDraft !== jsonBaselineRef.current;
+    const rawToSave = jsonEdited ? layoutForStorage(jsonDraft) : textDraft;
+
+    if (activeValue.type === "json") {
+      const parsed = parseJson(jsonEdited ? jsonDraft : textDraft);
       if (!parsed.ok) {
         setSaveError(
           `Invalid JSON${parsed.line ? ` (line ${parsed.line}, col ${parsed.col})` : ""}: ${parsed.error}`,
@@ -342,15 +346,21 @@ export function CellInspector({
         return;
       }
     }
+    if (activeValue.type === "bool") {
+      const value = parseBoolText(rawToSave);
+      if (value === null) setSaveError("Enter true or false for a boolean column.");
+      else onSaveValue({ type: "bool", value });
+      return;
+    }
 
     onSaveValue(parseEditedCellValue(rawToSave, activeValue, true));
   };
 
-  const handleSaveFromModal = (val: JsonValue) => {
+  const handleSaveFromModal = (_value: JsonValue, text: string) => {
     if (!canEditValue || !onSaveValue || !activeValue) return;
-    const pretty = formatJson(val);
+    const pretty = tryFormatJson(text);
     setJsonDraft(pretty);
-    const rawToSave = preferPrettyRef.current ? pretty : compactJson(val);
+    const rawToSave = layoutForStorage(text);
     setTextDraft(rawToSave);
     jsonBaselineRef.current = pretty;
     onSaveValue(parseEditedCellValue(rawToSave, activeValue, true));
@@ -448,12 +458,15 @@ export function CellInspector({
               type="button"
               role="tab"
               aria-selected={viewMode === mode}
+              disabled={isPreview && mode !== "text"}
+              title={isPreview && mode !== "text" ? "Needs the full cell value" : undefined}
               onClick={() => switchViewMode(mode)}
               className={cn(
                 "rounded px-2 py-0.5 text-[11px] font-medium uppercase transition-colors",
                 viewMode === mode
                   ? "bg-primary text-primary-foreground"
                   : "text-muted hover:bg-surface-muted hover:text-foreground",
+                "disabled:pointer-events-none disabled:opacity-50",
               )}
             >
               {mode}
@@ -603,12 +616,16 @@ export function CellInspector({
       )}
 
       {/* Alerts */}
-      {fullError && activeValue.type === "truncated" && (
+      {isPreview && !loadingFull && (
         <div
           role="alert"
           className="border-b border-warning/40 bg-warning/10 px-2.5 py-1.5 text-[11px] text-foreground"
         >
-          Showing a preview only: {fullError}
+          Showing a preview only:{" "}
+          {fullError ??
+            (table
+              ? "this row has no key to read the full value by."
+              : "large values are cut in query results. Open the table itself to read the full cell.")}
         </div>
       )}
 
@@ -654,7 +671,7 @@ export function CellInspector({
             jsonParse?.ok ? (
               <div className="h-full overflow-auto bg-input p-2">
                 <JsonTreeView
-                  key={treeKey}
+                  key={`${draftEpoch}:${treeKey}`}
                   value={jsonParse.value}
                   editable={canEditValue}
                   onChange={handleTreeChange}
@@ -681,7 +698,7 @@ export function CellInspector({
               }
             >
               <JsonCodeEditor
-                key={cellKey ?? "empty"}
+                key={draftEpoch}
                 value={jsonDraft}
                 onChange={(val) => {
                   setSaveError(null);

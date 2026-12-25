@@ -558,8 +558,27 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
     setInspectorOpen(true);
   }, []);
   const handleGridUndo = useEventCallback(() => {
+    // The pending value of the inspected cell, `undefined` when it has none.
+    const pendingValue = (cell: InspectedCellTarget): DbValue | undefined => {
+      const bucket = useChangesetStore.getState().byTab[tab.id];
+      if (cell.rowRef) return bucket?.updatesByRow[cell.rowRef.rowKey]?.changes[cell.columnName];
+      return bucket?.inserts.find((row) => row.clientRowId === cell.clientRowId)?.values[
+        cell.columnName
+      ];
+    };
+    const before = inspected && pendingValue(inspected);
     if (undoLast(tab.id)) {
       setStatusMessage("Undid last grid edit");
+      if (!inspected) return;
+      const after = pendingValue(inspected);
+      const rowGone =
+        !!inspected.clientRowId &&
+        !useChangesetStore
+          .getState()
+          .byTab[tab.id]?.inserts.some((row) => row.clientRowId === inspected.clientRowId);
+      // Never keep showing (and offering to apply) the value that was just undone.
+      if (rowGone) setInspected(null);
+      else if (after !== before) setInspected(after ? { ...inspected, value: after } : null);
     }
   });
   const handleGridSave = useEventCallback(() => {

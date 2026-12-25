@@ -97,6 +97,94 @@ pub fn is_read_only_sql_statement(sql: &str) -> bool {
     ) && !contains_write_keyword_in_cte(&upper)
 }
 
+/// Whether `sql` only reads data, so it may be executed a second time ("Load
+/// more" re-runs it with a higher limit) or be interrupted at the row limit
+/// without losing a write.
+///
+/// Stricter than [`is_read_only_sql_statement`]: it looks at every keyword
+/// outside strings, quoted identifiers and comments, and so also rejects
+/// `SELECT ... INTO`, `EXPLAIN ANALYZE DELETE ...` and data-modifying CTEs. When
+/// in doubt it answers `false`. Side effects of called functions are not visible.
+pub fn is_repeatable_read(sql: &str) -> bool {
+    let Some(words) = sql_keywords(sql) else {
+        return false;
+    };
+    let Some(first) = words.first() else {
+        return false;
+    };
+    if !matches!(
+        first.as_str(),
+        "SELECT" | "WITH" | "VALUES" | "TABLE" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC"
+    ) {
+        return false;
+    }
+    !words.iter().enumerate().any(|(i, w)| match w.as_str() {
+        // `FOR UPDATE` / `FOR NO KEY UPDATE` only lock rows.
+        "UPDATE" => i == 0 || !matches!(words[i - 1].as_str(), "FOR" | "KEY"),
+        "INTO" | "INSERT" | "DELETE" | "MERGE" | "EXEC" | "EXECUTE" | "CALL" | "CREATE"
+        | "ALTER" | "DROP" | "TRUNCATE" => true,
+        _ => false,
+    })
+}
+
+/// Upper-cased bare words of `sql`, skipping comments, string literals
+/// (including PostgreSQL `$tag$...$tag$`) and quoted identifiers.
+///
+/// `None` when the end of a literal cannot be told without knowing the dialect
+/// (backslash before a quote, Oracle `q'[...]'`) or a literal is unterminated.
+pub fn sql_keywords(sql: &str) -> Option<Vec<String>> {
+    let mut words: Vec<String> = Vec::new();
+    let mut rest = sql;
+    while let Some(ch) = rest.chars().next() {
+        if rest.starts_with("--") {
+            rest = rest.find('\n').map_or("", |i| &rest[i + 1..]);
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            rest = &body[body.find("*/")? + 2..];
+        } else if matches!(ch, '\'' | '"' | '`') {
+            let body = &rest[1..];
+            // A doubled quote simply reads as two adjacent literals.
+            let end = body.find(ch)?;
+            if body[..end].ends_with('\\') {
+                return None;
+            }
+            rest = &body[end + 1..];
+        } else if ch == '[' {
+            // `[identifier]` (T-SQL), or an array literal / subscript to look into.
+            let body = &rest[1..];
+            rest = match body.find([']', '\'', '"', '[']) {
+                Some(i) if body[i..].starts_with(']') => &body[i + 1..],
+                _ => body,
+            };
+        } else if let Some(tag_len) = dollar_tag_len(rest) {
+            let (tag, body) = rest.split_at(tag_len);
+            rest = &body[body.find(tag)? + tag_len..];
+        } else if ch.is_alphanumeric() || ch == '_' {
+            let end = rest
+                .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#')))
+                .unwrap_or(rest.len());
+            let word = rest[..end].to_uppercase();
+            rest = &rest[end..];
+            if matches!(word.as_str(), "Q" | "NQ") && rest.starts_with('\'') {
+                return None;
+            }
+            words.push(word);
+        } else {
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    Some(words)
+}
+
+/// Length of the `$tag$` / `$$` opener at the start of `s`, if there is one.
+fn dollar_tag_len(s: &str) -> Option<usize> {
+    let body = s.strip_prefix('$')?;
+    let end = body.find('$')?;
+    let tag = &body[..end];
+    let valid = !tag.starts_with(|c: char| c.is_ascii_digit())
+        && tag.chars().all(|c| c.is_alphanumeric() || c == '_');
+    valid.then_some(end + 2)
+}
+
 fn contains_write_keyword_in_cte(upper: &str) -> bool {
     if !upper.starts_with("WITH") {
         return false;
@@ -253,5 +341,43 @@ mod tests {
         assert!(!is_read_only_sql_statement(
             "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d"
         ));
+    }
+
+    #[test]
+    fn repeatable_read_rejects_anything_that_may_write() {
+        for sql in [
+            "SELECT * FROM t",
+            "-- INSERT\n(SELECT 1) UNION (SELECT 2)",
+            "WITH a AS (SELECT 1) SELECT * FROM a",
+            "SELECT 'DROP TABLE t', \"update\", [delete], `insert` FROM t",
+            "SELECT 'it''s an UPDATE' /* DELETE */ FROM t -- INTO",
+            "SELECT $q$ DELETE $q$, updated_at, deleted FROM t",
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t FOR NO KEY UPDATE",
+            "SHOW TABLES",
+        ] {
+            assert!(is_repeatable_read(sql), "{sql}");
+        }
+        for sql in [
+            "",
+            "INSERT INTO t SELECT * FROM s RETURNING id",
+            "UPDATE t SET a = 1 RETURNING *",
+            "DELETE FROM t OUTPUT deleted.*",
+            "SELECT * INTO backup FROM t",
+            "WITH d AS (\n  DELETE\n  FROM t RETURNING *) SELECT * FROM d",
+            "WITH d AS (SELECT 1) UPDATE t SET a = 1 RETURNING *",
+            "EXPLAIN ANALYZE DELETE FROM t",
+            "SELECT 1; DROP TABLE t",
+            "EXEC sp_who2",
+            "CALL refresh_all()",
+            "PRAGMA journal_mode = WAL",
+            "SELECT ARRAY['a]', 'b'] INTO t2 FROM t",
+            // Where these literals end depends on the dialect: assume the worst.
+            r"SELECT 'a\'' INTO t2 FROM t",
+            "SELECT q'[it's]' INTO t2 FROM t",
+            "SELECT 'unterminated",
+        ] {
+            assert!(!is_repeatable_read(sql), "{sql}");
+        }
     }
 }

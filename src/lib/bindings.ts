@@ -430,7 +430,13 @@ export type QueryExecutionEvent =
     }
   | {
       event: "resultSetReady";
-      data: { statement_index: number; result_set_index: number; result: QueryResult };
+      data: {
+        statement_index: number;
+        result_set_index: number;
+        result: QueryResult;
+        /** `fetchMoreResultRows` works: false for statements that may write (it re-runs them). */
+        can_load_more: boolean;
+      };
     }
   | {
       event: "message";

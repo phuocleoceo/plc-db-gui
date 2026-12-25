@@ -12,7 +12,8 @@ use plc_db_core::{
     TableDataRequest, TableKind, TableStructure, TableSummary, LARGE_CELL_PREVIEW_BYTES,
 };
 use plc_db_sql::{
-    build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset, SqlDialect,
+    build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset,
+    is_repeatable_read, sql_keywords, SqlDialect,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -46,63 +47,74 @@ pub struct MssqlSession {
     /// The batch history may have created connection-scoped state a reconnect would
     /// silently lose (#temp tables, implicit transactions).
     sticky_state: AtomicBool,
+    /// `SET ROWCOUNT n` was sent and not confirmed reset (cancelled SELECT on a
+    /// connection that must be kept): undone before the next statement runs.
+    rowcount_dirty: AtomicBool,
 }
 
-/// True for read-only SELECT / WITH queries (after leading whitespace and
-/// comments) where `SET ROWCOUNT` can safely cap output server-side.
-/// Excludes mutating statements (`SELECT ... INTO`, `WITH ... INSERT/UPDATE/
-/// DELETE/MERGE`, `EXEC`, DDL) and batches that mention `ROWCOUNT` themselves.
-fn is_plain_read_select(sql: &str) -> bool {
-    let mut rest = sql.trim_start();
-    loop {
-        if let Some(r) = rest.strip_prefix("/*") {
-            match r.find("*/") {
-                Some(end) => rest = r[end + 2..].trim_start(),
-                None => return false,
-            }
-        } else if rest.starts_with("--") {
-            match rest.find('\n') {
-                Some(end) => rest = rest[end + 1..].trim_start(),
-                None => return false,
-            }
-        } else {
-            break;
-        }
-    }
-    let starts_select = if rest.starts_with('(') {
-        true
-    } else {
-        let word: String = rest
-            .chars()
-            .take_while(char::is_ascii_alphabetic)
-            .collect::<String>()
-            .to_ascii_uppercase();
-        matches!(word.as_str(), "SELECT" | "WITH")
-    };
-    if !starts_select {
+/// True for read-only SELECT / WITH queries where `SET ROWCOUNT` can safely cap
+/// the output server-side.
+///
+/// ROWCOUNT is a session setting that also limits statements inside the functions
+/// a query calls, and the source rows of `FOR JSON` / `FOR XML`, which would
+/// silently change the result. Queries that visibly do either are not capped, and
+/// neither are batches that mention `ROWCOUNT` themselves. (A function hidden
+/// inside a view cannot be seen from here.)
+fn can_cap_with_rowcount(sql: &str) -> bool {
+    if !is_repeatable_read(sql) || calls_user_function(sql) {
         return false;
     }
-    // Reject statements that mutate data or manage ROWCOUNT themselves.
-    !rest
-        .to_ascii_uppercase()
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|w| {
-            matches!(
-                w,
-                "INTO"
-                    | "INSERT"
-                    | "UPDATE"
-                    | "DELETE"
-                    | "MERGE"
-                    | "EXEC"
-                    | "EXECUTE"
-                    | "CREATE"
-                    | "ALTER"
-                    | "DROP"
-                    | "TRUNCATE"
-                    | "ROWCOUNT"
-            )
-        })
+    let Some(words) = sql_keywords(sql) else {
+        return false;
+    };
+    matches!(words.first().map(String::as_str), Some("SELECT" | "WITH"))
+        && !words.iter().any(|w| w == "ROWCOUNT")
+        && !words
+            .windows(2)
+            .any(|w| w[0] == "FOR" && matches!(w[1].as_str(), "JSON" | "XML"))
+}
+
+/// Whether `sql` seems to call a user-defined function: `schema.fn(...)`, or
+/// `FROM / JOIN / APPLY fn(...)`. May report a call that is only text inside a
+/// literal, which merely turns the server-side cap off.
+fn calls_user_function(sql: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$' | '"');
+    sql.match_indices('(').any(|(open, _)| {
+        let before = sql[..open].trim_end();
+        // `[a name]` may hold spaces; a bare name ends at the first other character.
+        let bracket = before.ends_with(']').then(|| before.rfind('[')).flatten();
+        let head = bracket.map_or_else(|| before.trim_end_matches(is_ident), |i| &before[..i]);
+        if head.len() == before.len() {
+            return false;
+        }
+        let head = head.trim_end();
+        if head.ends_with('.') {
+            return true;
+        }
+        let word = head.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        matches!(
+            head[word.len()..].to_ascii_uppercase().as_str(),
+            "FROM" | "JOIN" | "APPLY"
+        )
+    })
+}
+
+/// Undoes a `SET ROWCOUNT` left behind by a cancelled statement. The first call
+/// after a cancel also reads the rest of the old response, so callers that can
+/// be cancelled run this inside their cancellable future.
+async fn clear_rowcount(
+    client: &mut TdsClient,
+    dirty: &AtomicBool,
+) -> Result<(), tiberius::error::Error> {
+    if dirty.load(Ordering::Relaxed) {
+        client
+            .simple_query("SET ROWCOUNT 0")
+            .await?
+            .into_results()
+            .await?;
+        dirty.store(false, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 impl MssqlSession {
@@ -125,25 +137,34 @@ impl MssqlSession {
         if may_change_structure(sql) {
             self.structure_cache.clear();
         }
-        let mut guard = self.lock_client().await?;
+        let mut guard = self.lock_client_raw().await?;
         let discardable = self.can_discard_connection();
+        // Dropping the connection at the row limit aborts the statement: fine for
+        // a read, but EXEC / `... OUTPUT` must run to the end, so those drain.
+        let stop_early = discardable && is_repeatable_read(sql);
         let client = live(&mut guard)?;
         let max_rows = limits.max_rows.map(|m| m as usize);
         let grid = !limits.full_values;
         // Set when rows were left unread on the wire (early stop at `max_rows`).
         let mut left_pending = false;
 
-        let mut rowcount_set = false;
-        if let Some(limit) = max_rows.filter(|&m| cap_selects && m < i32::MAX as usize) {
-            if is_plain_read_select(sql) {
-                let cap_sql = format!("SET ROWCOUNT {}", limit + 1);
-                if let Ok(stream) = client.simple_query(cap_sql).await {
+        let rowcount_cap = max_rows
+            .filter(|&m| cap_selects && m < i32::MAX as usize && can_cap_with_rowcount(sql))
+            .map(|m| m + 1);
+        let rowcount_dirty = &self.rowcount_dirty;
+
+        let fut = async {
+            clear_rowcount(client, rowcount_dirty)
+                .await
+                .map_err(map_tds_err)?;
+            let mut rowcount_set = false;
+            if let Some(cap) = rowcount_cap {
+                // Marked first: a cancel can hit between sending and the reply.
+                rowcount_dirty.store(true, Ordering::Relaxed);
+                if let Ok(stream) = client.simple_query(format!("SET ROWCOUNT {cap}")).await {
                     rowcount_set = stream.into_results().await.is_ok();
                 }
             }
-        }
-
-        let fut = async {
             // U-01: Stream QueryItems from tiberius and stop at max_rows + 1
             let mut stream = client.simple_query(sql).await.map_err(map_tds_err)?;
             let mut out: Vec<QueryResult> = Vec::new();
@@ -188,14 +209,15 @@ impl MssqlSession {
                                     while stream.try_next().await.map_err(map_tds_err)?.is_some() {}
                                     break;
                                 }
-                                if discardable {
+                                if stop_early {
                                     // The connection is dropped below instead of
                                     // draining the remaining rows.
                                     left_pending = true;
                                     break;
                                 }
-                                // Open transaction / #temp state: keep the
-                                // connection, so the rest must be read off the wire.
+                                // Open transaction / #temp state, or a statement
+                                // that must finish: keep the connection, so the
+                                // rest must be read off the wire.
                                 while stream.try_next().await.map_err(map_tds_err)?.is_some() {}
                                 break;
                             }
@@ -249,9 +271,11 @@ impl MssqlSession {
         };
         match res {
             None => {
-                // Dropping the TCP connection stops the server side and avoids
-                // leaving SET ROWCOUNT active on a cancelled session.
-                if discardable || rowcount_set {
+                // Dropping the TCP connection is the only way to stop the server
+                // side, but it would roll back an open transaction / lose #temp
+                // tables: those sessions keep it, and `rowcount_dirty` makes the
+                // next statement undo SET ROWCOUNT first.
+                if discardable {
                     *guard = None;
                 }
                 Err(DbError::Cancelled)
@@ -260,16 +284,13 @@ impl MssqlSession {
                 if left_pending {
                     *guard = None;
                 } else if let Some(client) = guard.as_mut() {
-                    if rowcount_set {
-                        let reset_ok = match client.simple_query("SET ROWCOUNT 0").await {
-                            Ok(stream) => stream.into_results().await.is_ok(),
-                            Err(_) => false,
-                        };
-                        if !reset_ok {
-                            // Never reuse a connection that may still have ROWCOUNT set.
+                    if clear_rowcount(client, rowcount_dirty).await.is_err() {
+                        // Still marked dirty, so a kept connection retries the
+                        // reset before running anything else.
+                        if discardable {
                             *guard = None;
-                            return res;
                         }
+                        return res;
                     }
                     self.track_session_state(client, sql, res.is_ok()).await;
                 }
@@ -293,8 +314,18 @@ impl MssqlSession {
         Ok(structure)
     }
 
-    /// Locks the session connection, reconnecting first if it was dropped.
+    /// Locks the session connection with no `SET ROWCOUNT` left active on it.
     async fn lock_client(&self) -> DbResult<MutexGuard<'_, Option<TdsClient>>> {
+        let mut guard = self.lock_client_raw().await?;
+        clear_rowcount(live(&mut guard)?, &self.rowcount_dirty)
+            .await
+            .map_err(map_tds_err)?;
+        Ok(guard)
+    }
+
+    /// Locks the session connection, reconnecting first if it was dropped. The
+    /// caller must run [`clear_rowcount`] before its own statement.
+    async fn lock_client_raw(&self) -> DbResult<MutexGuard<'_, Option<TdsClient>>> {
         let mut guard = self.client.lock().await;
         if guard.is_none() {
             let mut cfg = self.tds_config.clone();
@@ -304,6 +335,7 @@ impl MssqlSession {
             *guard = Some(open_client(cfg).await?);
             self.in_transaction.store(false, Ordering::Relaxed);
             self.sticky_state.store(false, Ordering::Relaxed);
+            self.rowcount_dirty.store(false, Ordering::Relaxed);
         }
         Ok(guard)
     }
@@ -462,6 +494,7 @@ impl DbDriver for MssqlDriver {
             current_db: std::sync::Mutex::new(config.database.clone()),
             in_transaction: AtomicBool::new(false),
             sticky_state: AtomicBool::new(false),
+            rowcount_dirty: AtomicBool::new(false),
         }))
     }
 
@@ -1144,10 +1177,13 @@ impl DbSession for MssqlSession {
 
         let count_sql = build_count_sql(schema, table, where_clause, SqlDialect::Mssql);
         let timeout_clamped = timeout_ms.clamp(200, 30_000);
-        let mut guard = self.lock_client().await?;
+        let mut guard = self.lock_client_raw().await?;
         let discardable = self.can_discard_connection();
         let client = live(&mut guard)?;
         let query_fut = async {
+            clear_rowcount(client, &self.rowcount_dirty)
+                .await
+                .map_err(map_tds_err)?;
             let stream = client
                 .simple_query(&format!("SET LOCK_TIMEOUT {timeout_clamped}; {count_sql}"))
                 .await
@@ -1213,11 +1249,12 @@ impl DbSession for MssqlSession {
 
     async fn explain(&self, sql: &str, cancel: CancellationToken) -> DbResult<ExplainResult> {
         let start = Instant::now();
-        let mut guard = self.lock_client().await?;
+        let mut guard = self.lock_client_raw().await?;
         let client = live(&mut guard)?;
         // SET SHOWPLAN_TEXT must be the only statement of its batch (`GO` is a
         // client-side separator, not T-SQL), so ON / query / OFF are 3 batches.
         let fut = async {
+            clear_rowcount(client, &self.rowcount_dirty).await?;
             client
                 .simple_query("SET SHOWPLAN_TEXT ON")
                 .await?
@@ -1280,23 +1317,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plain_read_select_detects_safe_queries_for_rowcount() {
-        assert!(is_plain_read_select("SELECT * FROM dbo.orders"));
-        assert!(is_plain_read_select(
+    fn rowcount_cap_only_for_queries_it_cannot_change() {
+        assert!(can_cap_with_rowcount("SELECT * FROM dbo.orders"));
+        assert!(can_cap_with_rowcount(
             "  /* note */\n-- line\nselect a, updated_at from t"
         ));
-        assert!(is_plain_read_select(
+        assert!(can_cap_with_rowcount(
             "WITH cte AS (SELECT 1 AS n) SELECT * FROM cte"
         ));
-        assert!(is_plain_read_select("(SELECT 1)"));
+        assert!(can_cap_with_rowcount("(SELECT 1)"));
 
-        assert!(!is_plain_read_select("SELECT * INTO #tmp FROM dbo.orders"));
-        assert!(!is_plain_read_select(
+        assert!(!can_cap_with_rowcount("SELECT * INTO #tmp FROM dbo.orders"));
+        assert!(!can_cap_with_rowcount(
             "WITH cte AS (SELECT * FROM t) DELETE FROM cte"
         ));
-        assert!(!is_plain_read_select("UPDATE t SET a = 1"));
-        assert!(!is_plain_read_select("EXEC sp_who2"));
-        assert!(!is_plain_read_select("SET ROWCOUNT 10; SELECT * FROM t"));
-        assert!(!is_plain_read_select("/* unterminated SELECT 1"));
+        assert!(!can_cap_with_rowcount("UPDATE t SET a = 1"));
+        assert!(!can_cap_with_rowcount("EXEC sp_who2"));
+        assert!(!can_cap_with_rowcount("SET ROWCOUNT 10; SELECT * FROM t"));
+        assert!(!can_cap_with_rowcount("/* unterminated SELECT 1"));
+
+        assert!(can_cap_with_rowcount(
+            "SELECT COUNT(*), CONVERT(date, a) FROM dbo.t WITH (NOLOCK) WHERE b IN (1, 2)"
+        ));
+        assert!(!can_cap_with_rowcount("SELECT * FROM dbo.fn_report(2024)"));
+        assert!(!can_cap_with_rowcount(
+            "SELECT * FROM [dbo].[fn report] (2024)"
+        ));
+        assert!(!can_cap_with_rowcount("SELECT * FROM fn_report(2024)"));
+        assert!(!can_cap_with_rowcount(
+            "SELECT * FROM t CROSS APPLY fn_split(t.a)"
+        ));
+        assert!(!can_cap_with_rowcount("SELECT dbo.total(id) FROM t"));
+        assert!(!can_cap_with_rowcount("SELECT * FROM t FOR JSON PATH"));
     }
 }
