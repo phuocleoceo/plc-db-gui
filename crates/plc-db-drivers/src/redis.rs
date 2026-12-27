@@ -1,3 +1,4 @@
+use crate::tls::{ensure_crypto_provider, path_option};
 use async_trait::async_trait;
 use plc_db_core::{
     ColumnMeta, ConnectionConfig, ConnectionTestResult, DatabaseEngine, DatabaseInfo, DbDriver,
@@ -5,8 +6,12 @@ use plc_db_core::{
     RedisKeyInfo, RedisKeyTreeNode, RedisKeyType, RedisValuePayload, SchemaCache, SchemaInfo,
     SslMode, TableDataRequest, TableKind, TableStructure, TableSummary,
 };
+use plc_db_sql::is_read_only_redis_command;
 use redis::aio::ConnectionManager;
-use redis::{AsyncCommands, Value as RedisVal};
+use redis::{
+    AsyncCommands, ClientTlsConfig, ConnectionAddr, ConnectionInfo, RedisConnectionInfo,
+    TlsCertificates, Value as RedisVal,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -76,23 +81,63 @@ impl DbDriver for RedisDriver {
     }
 
     async fn connect(&self, config: &ConnectionConfig) -> DbResult<Arc<dyn DbSession>> {
-        let scheme = if matches!(config.ssl.mode, SslMode::Disable) {
-            "redis"
-        } else {
-            "rediss"
-        };
-        let host = config.effective_host();
+        let host = config.effective_host().to_string();
         let port = config.effective_port();
         let db_index = config.redis_db.unwrap_or(0);
-        let auth_part = match (&config.username, &config.password) {
-            (Some(u), Some(p)) if !u.is_empty() => format!("{u}:{p}@"),
-            (_, Some(p)) if !p.is_empty() => format!(":{p}@"),
-            _ => String::new(),
+        let tls = !matches!(config.ssl.mode, SslMode::Disable);
+        // Built field by field: in a URI, a password holding `@`, `/` or `#` would
+        // be cut short or end up in the host name.
+        let filled = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
+        let password = filled(&config.password);
+        let info = ConnectionInfo {
+            addr: if tls {
+                ConnectionAddr::TcpTls {
+                    host,
+                    port,
+                    insecure: config.ssl.accept_invalid_certs,
+                    tls_params: None,
+                }
+            } else {
+                ConnectionAddr::Tcp(host, port)
+            },
+            redis: RedisConnectionInfo {
+                db: db_index,
+                username: filled(&config.username).filter(|_| password.is_some()),
+                password,
+                ..Default::default()
+            },
         };
-        let uri = format!("{scheme}://{auth_part}{host}:{port}/{db_index}");
-
-        let client = redis::Client::open(uri)
-            .map_err(|e| DbError::ConnectionFailed(format!("Invalid Redis URI: {e}")))?;
+        let client = if tls {
+            ensure_crypto_provider()?;
+            let read = |path: &str| {
+                std::fs::read(path).map_err(|e| {
+                    DbError::ConnectionFailed(format!("Cannot read certificate file {path}: {e}"))
+                })
+            };
+            let root_cert = path_option(&config.ssl.ca_cert_path)
+                .map(read)
+                .transpose()?;
+            let client_tls = match (
+                path_option(&config.ssl.client_cert_path),
+                path_option(&config.ssl.client_key_path),
+            ) {
+                (Some(cert), Some(key)) => Some(ClientTlsConfig {
+                    client_cert: read(cert)?,
+                    client_key: read(key)?,
+                }),
+                _ => None,
+            };
+            redis::Client::build_with_tls(
+                info,
+                TlsCertificates {
+                    client_tls,
+                    root_cert,
+                },
+            )
+        } else {
+            redis::Client::open(info)
+        }
+        .map_err(|e| DbError::ConnectionFailed(format!("Invalid Redis settings: {e}")))?;
         let conn = ConnectionManager::new(client)
             .await
             .map_err(|e| DbError::ConnectionFailed(format!("Redis connect failed: {e}")))?;
@@ -192,24 +237,81 @@ fn parse_redis_command_line(input: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut in_quote: Option<char> = None;
+    // `SET k ""` has three arguments: quotes make one even when it is empty.
+    let mut quoted = false;
 
     for ch in input.trim().chars() {
         match in_quote {
             Some(q) if ch == q => in_quote = None,
             Some(_) => current.push(ch),
-            None if ch == '"' || ch == '\'' => in_quote = Some(ch),
+            None if ch == '"' || ch == '\'' => {
+                in_quote = Some(ch);
+                quoted = true;
+            }
             None if ch.is_whitespace() => {
-                if !current.is_empty() {
+                if quoted || !current.is_empty() {
                     args.push(std::mem::take(&mut current));
+                    quoted = false;
                 }
             }
             None => current.push(ch),
         }
     }
-    if !current.is_empty() {
+    if quoted || !current.is_empty() {
         args.push(current);
     }
     args
+}
+
+impl RedisSession {
+    async fn run_command(
+        &self,
+        tokens: &[String],
+        cancel: CancellationToken,
+    ) -> DbResult<Vec<QueryResult>> {
+        let start = Instant::now();
+        if tokens.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut cmd = redis::cmd(&tokens[0]);
+        for arg in &tokens[1..] {
+            cmd.arg(arg);
+        }
+        let mut conn = self.conn.clone();
+        let val: RedisVal = tokio::select! {
+            _ = cancel.cancelled() => return Err(DbError::Cancelled),
+            res = cmd.query_async(&mut conn) => res.map_err(|e| DbError::QueryFailed {
+                message: e.to_string(),
+                line: None,
+                col: None,
+                detail: None,
+            })?,
+        };
+
+        let formatted = format_redis_value(&val);
+        Ok(vec![QueryResult {
+            columns: vec![ColumnMeta {
+                name: "response".into(),
+                data_type: "string".into(),
+                nullable: false,
+                is_primary_key: false,
+                fk_ref_table: None,
+                fk_ref_column: None,
+            }],
+            rows: vec![vec![DbValue::Text(formatted)]],
+            rows_affected: None,
+            total_rows: Some(1),
+            total_rows_estimated: false,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            has_more: false,
+            message: None,
+            result_id: None,
+            row_identity_mode: None,
+            row_identity_columns: vec![],
+            row_locators: None,
+            metadata_warning: None,
+        }])
+    }
 }
 
 #[async_trait]
@@ -317,49 +419,11 @@ impl DbSession for RedisSession {
         cancel: CancellationToken,
         _limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
-        let start = Instant::now();
+        if self.read_only && !is_read_only_redis_command(command_line) {
+            return Err(DbError::ReadOnly);
+        }
         let tokens = parse_redis_command_line(command_line);
-        if tokens.is_empty() {
-            return Ok(vec![]);
-        }
-        let mut cmd = redis::cmd(&tokens[0]);
-        for arg in &tokens[1..] {
-            cmd.arg(arg);
-        }
-        let mut conn = self.conn.clone();
-        let val: RedisVal = tokio::select! {
-            _ = cancel.cancelled() => return Err(DbError::Cancelled),
-            res = cmd.query_async(&mut conn) => res.map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })?,
-        };
-
-        let formatted = format_redis_value(&val);
-        Ok(vec![QueryResult {
-            columns: vec![ColumnMeta {
-                name: "response".into(),
-                data_type: "string".into(),
-                nullable: false,
-                is_primary_key: false,
-                fk_ref_table: None,
-                fk_ref_column: None,
-            }],
-            rows: vec![vec![DbValue::Text(formatted)]],
-            rows_affected: None,
-            total_rows: Some(1),
-            total_rows_estimated: false,
-            elapsed_ms: start.elapsed().as_millis() as u64,
-            has_more: false,
-            message: None,
-            result_id: None,
-            row_identity_mode: None,
-            row_identity_columns: vec![],
-            row_locators: None,
-            metadata_warning: None,
-        }])
+        self.run_command(&tokens, cancel).await
     }
 
     async fn execute_transaction(
@@ -384,13 +448,13 @@ impl DbSession for RedisSession {
         _order_by_clause: Option<&str>,
         cancel: CancellationToken,
     ) -> DbResult<QueryResult> {
-        self.execute_statement(
-            &format!("GET \"{}\"", request.table),
-            cancel,
-            FetchLimits::default(),
-        )
-        .await
-        .map(|mut v| v.pop().unwrap())
+        // As arguments, not as a command line: a key may contain quotes or spaces.
+        let mut results = self
+            .run_command(&["GET".into(), request.table.clone()], cancel)
+            .await?;
+        results
+            .pop()
+            .ok_or_else(|| DbError::Internal("Redis returned no reply".into()))
     }
 
     async fn explain(&self, _sql: &str, _cancel: CancellationToken) -> DbResult<ExplainResult> {

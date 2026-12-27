@@ -1,6 +1,6 @@
 use crate::dialect::SqlDialect;
 use crate::splitter::split_sql_statements;
-use plc_db_core::{DangerCheckResult, DangerWarning};
+use plc_db_core::{DangerCheckResult, DangerWarning, DatabaseEngine};
 
 /// Inspects a SQL script for destructive or high-risk statements so the UI
 /// can display a confirmation guard (especially on `Prod` environments).
@@ -74,41 +74,271 @@ pub fn check_dangerous_sql(script: &str, dialect: SqlDialect) -> DangerCheckResu
     }
 }
 
-/// Returns `true` if a SQL statement is strictly read-only after stripping leading
-/// comments (`--` and `/* ... */`) and whitespace.
-pub fn is_read_only_sql_statement(sql: &str) -> bool {
-    let stripped = strip_leading_comments(sql);
-    let upper = stripped.to_uppercase();
-    let first_word = upper
-        .split(|c: char| c.is_whitespace() || c == '(')
-        .next()
-        .unwrap_or("");
-    matches!(
-        first_word,
-        "SELECT"
-            | "WITH"
-            | "SHOW"
-            | "EXPLAIN"
-            | "PRAGMA"
-            | "DESCRIBE"
-            | "DESC"
-            | "VALUES"
-            | "TABLE"
-    ) && !contains_write_keyword_in_cte(&upper)
+/// Whether `sql` may run on a read-only connection.
+///
+/// Looks at every keyword outside strings, quoted identifiers and comments (see
+/// [`is_repeatable_read`]), so `EXPLAIN ANALYZE DELETE`, `SELECT ... INTO` and
+/// data-modifying CTEs are rejected however they are laid out. When in doubt the
+/// answer is `false`. Side effects of called functions are not visible here:
+/// drivers also ask the server for a read-only session where it has one.
+pub fn is_read_only_sql_statement(sql: &str, dialect: SqlDialect) -> bool {
+    let Some(words) = scan_keywords(sql, dialect == SqlDialect::MySql) else {
+        return false;
+    };
+    // `PRAGMA table_info(t)` reads, `PRAGMA name = value` changes a setting.
+    let reads_pragma = dialect == SqlDialect::Sqlite
+        && words.first().is_some_and(|w| w == "PRAGMA")
+        && !sql.contains('=');
+    reads_pragma || keywords_only_read(&words)
+}
+
+/// Whether a statement for `engine` may run on a read-only connection.
+pub fn is_read_only_statement(engine: DatabaseEngine, text: &str) -> bool {
+    match engine {
+        DatabaseEngine::Redis => is_read_only_redis_command(text),
+        DatabaseEngine::MongoDb => is_read_only_mongo_command(text),
+        _ => is_read_only_sql_statement(text, SqlDialect::from(engine)),
+    }
+}
+
+/// Redis commands that never change data or the server. A list of what is allowed:
+/// commands added by later versions or modules stay blocked until they are known.
+const REDIS_READ_COMMANDS: &[&str] = &[
+    "BITCOUNT",
+    "BITFIELD_RO",
+    "BITPOS",
+    "COMMAND",
+    "DBSIZE",
+    "DUMP",
+    "ECHO",
+    "EVALSHA_RO",
+    "EVAL_RO",
+    "EXISTS",
+    "EXPIRETIME",
+    "FCALL_RO",
+    "GEODIST",
+    "GEOHASH",
+    "GEOPOS",
+    "GEORADIUSBYMEMBER_RO",
+    "GEORADIUS_RO",
+    "GEOSEARCH",
+    "GET",
+    "GETBIT",
+    "GETRANGE",
+    "HEXISTS",
+    "HGET",
+    "HGETALL",
+    "HKEYS",
+    "HLEN",
+    "HMGET",
+    "HRANDFIELD",
+    "HSCAN",
+    "HSTRLEN",
+    "HTTL",
+    "HVALS",
+    "INFO",
+    "KEYS",
+    "LASTSAVE",
+    "LCS",
+    "LINDEX",
+    "LLEN",
+    "LOLWUT",
+    "LPOS",
+    "LRANGE",
+    "MGET",
+    "PEXPIRETIME",
+    "PFCOUNT",
+    "PING",
+    "PTTL",
+    "RANDOMKEY",
+    "ROLE",
+    "SCAN",
+    "SCARD",
+    "SDIFF",
+    "SELECT",
+    "SINTER",
+    "SINTERCARD",
+    "SISMEMBER",
+    "SMEMBERS",
+    "SMISMEMBER",
+    "SORT_RO",
+    "SRANDMEMBER",
+    "SSCAN",
+    "STRLEN",
+    "SUBSTR",
+    "SUNION",
+    "TIME",
+    "TTL",
+    "TYPE",
+    "XINFO",
+    "XLEN",
+    "XPENDING",
+    "XRANGE",
+    "XREAD",
+    "XREVRANGE",
+    "ZCARD",
+    "ZCOUNT",
+    "ZDIFF",
+    "ZINTER",
+    "ZINTERCARD",
+    "ZLEXCOUNT",
+    "ZMSCORE",
+    "ZRANDMEMBER",
+    "ZRANGE",
+    "ZRANGEBYLEX",
+    "ZRANGEBYSCORE",
+    "ZRANK",
+    "ZREVRANGE",
+    "ZREVRANGEBYLEX",
+    "ZREVRANGEBYSCORE",
+    "ZREVRANK",
+    "ZSCAN",
+    "ZSCORE",
+    "ZUNION",
+];
+
+/// Commands where only some subcommands read.
+const REDIS_READ_SUBCOMMANDS: &[(&str, &[&str])] = &[
+    ("CLIENT", &["GETNAME", "ID", "INFO", "LIST"]),
+    (
+        "CLUSTER",
+        &["INFO", "KEYSLOT", "MYID", "NODES", "SHARDS", "SLOTS"],
+    ),
+    ("CONFIG", &["GET"]),
+    ("FUNCTION", &["LIST", "STATS"]),
+    ("LATENCY", &["DOCTOR", "HISTORY", "LATEST"]),
+    ("MEMORY", &["DOCTOR", "STATS", "USAGE"]),
+    ("MODULE", &["LIST"]),
+    ("OBJECT", &["ENCODING", "FREQ", "IDLETIME", "REFCOUNT"]),
+    (
+        "PUBSUB",
+        &[
+            "CHANNELS",
+            "NUMPAT",
+            "NUMSUB",
+            "SHARDCHANNELS",
+            "SHARDNUMSUB",
+        ],
+    ),
+    ("SCRIPT", &["EXISTS"]),
+    ("SLOWLOG", &["GET", "LEN"]),
+];
+
+pub fn is_read_only_redis_command(line: &str) -> bool {
+    let mut words = line.split_whitespace().map(str::to_ascii_uppercase);
+    let Some(command) = words.next() else {
+        return true;
+    };
+    if REDIS_READ_COMMANDS.contains(&command.as_str()) {
+        return true;
+    }
+    let sub = words.next().unwrap_or_default();
+    REDIS_READ_SUBCOMMANDS
+        .iter()
+        .any(|(name, subs)| *name == command && subs.contains(&sub.as_str()))
+}
+
+/// MongoDB database commands that only read (`aggregate` is checked separately).
+const MONGO_READ_COMMANDS: &[&str] = &[
+    "buildInfo",
+    "buildinfo",
+    "collStats",
+    "connectionStatus",
+    "count",
+    "currentOp",
+    "dataSize",
+    "dbHash",
+    "dbStats",
+    "dbstats",
+    "distinct",
+    "explain",
+    "find",
+    "getLog",
+    "getMore",
+    "getParameter",
+    "hello",
+    "hostInfo",
+    "isMaster",
+    "ismaster",
+    "listCollections",
+    "listCommands",
+    "listDatabases",
+    "listIndexes",
+    "ping",
+    "replSetGetStatus",
+    "rolesInfo",
+    "serverStatus",
+    "top",
+    "usersInfo",
+];
+
+pub fn is_read_only_mongo_command(json: &str) -> bool {
+    // The first field names the command, so the order of fields matters.
+    #[derive(serde::Deserialize)]
+    #[serde(transparent)]
+    struct Command(#[serde(deserialize_with = "ordered_fields")] Vec<(String, serde_json::Value)>);
+
+    fn ordered_fields<'de, D: serde::Deserializer<'de>>(
+        de: D,
+    ) -> Result<Vec<(String, serde_json::Value)>, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = Vec<(String, serde_json::Value)>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a command document")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    out.push(entry);
+                }
+                Ok(out)
+            }
+        }
+        de.deserialize_map(Fields)
+    }
+
+    let Ok(Command(fields)) = serde_json::from_str::<Command>(json.trim()) else {
+        return false;
+    };
+    let Some((name, _)) = fields.first() else {
+        return false;
+    };
+    if name == "aggregate" {
+        // `$out` / `$merge` write the result to a collection. They can only be a
+        // stage of the pipeline itself.
+        return fields
+            .iter()
+            .filter(|(k, _)| k == "pipeline")
+            .all(|(_, v)| {
+                v.as_array().is_some_and(|stages| {
+                    stages.iter().all(|stage| {
+                        stage
+                            .as_object()
+                            .is_some_and(|s| !s.contains_key("$out") && !s.contains_key("$merge"))
+                    })
+                })
+            });
+    }
+    MONGO_READ_COMMANDS.contains(&name.as_str())
 }
 
 /// Whether `sql` only reads data, so it may be executed a second time ("Load
 /// more" re-runs it with a higher limit) or be interrupted at the row limit
 /// without losing a write.
 ///
-/// Stricter than [`is_read_only_sql_statement`]: it looks at every keyword
-/// outside strings, quoted identifiers and comments, and so also rejects
+/// It looks at every keyword outside strings, quoted identifiers and comments, and
+/// so also rejects
 /// `SELECT ... INTO`, `EXPLAIN ANALYZE DELETE ...` and data-modifying CTEs. When
 /// in doubt it answers `false`. Side effects of called functions are not visible.
 pub fn is_repeatable_read(sql: &str) -> bool {
-    let Some(words) = sql_keywords(sql) else {
-        return false;
-    };
+    sql_keywords(sql).is_some_and(|words| keywords_only_read(&words))
+}
+
+fn keywords_only_read(words: &[String]) -> bool {
     let Some(first) = words.first() else {
         return false;
     };
@@ -133,11 +363,26 @@ pub fn is_repeatable_read(sql: &str) -> bool {
 /// `None` when the end of a literal cannot be told without knowing the dialect
 /// (backslash before a quote, Oracle `q'[...]'`) or a literal is unterminated.
 pub fn sql_keywords(sql: &str) -> Option<Vec<String>> {
+    scan_keywords(sql, false)
+}
+
+/// [`sql_keywords`]; with `mysql`, comments follow MySQL's rules: `#` starts one,
+/// `--` only does before whitespace, and the body of `/*! ... */` is executed.
+fn scan_keywords(sql: &str, mysql: bool) -> Option<Vec<String>> {
     let mut words: Vec<String> = Vec::new();
     let mut rest = sql;
     while let Some(ch) = rest.chars().next() {
-        if rest.starts_with("--") {
+        if let Some(body) = rest.strip_prefix("--") {
+            let is_comment = !mysql || !body.starts_with(|c: char| !c.is_whitespace());
+            rest = if is_comment {
+                body.find('\n').map_or("", |i| &body[i + 1..])
+            } else {
+                &rest[1..]
+            };
+        } else if mysql && ch == '#' {
             rest = rest.find('\n').map_or("", |i| &rest[i + 1..]);
+        } else if mysql && (rest.starts_with("/*!") || rest.starts_with("/*M!")) {
+            rest = &rest[2..];
         } else if let Some(body) = rest.strip_prefix("/*") {
             rest = &body[body.find("*/")? + 2..];
         } else if matches!(ch, '\'' | '"' | '`') {
@@ -183,27 +428,6 @@ fn dollar_tag_len(s: &str) -> Option<usize> {
     let valid = !tag.starts_with(|c: char| c.is_ascii_digit())
         && tag.chars().all(|c| c.is_alphanumeric() || c == '_');
     valid.then_some(end + 2)
-}
-
-fn contains_write_keyword_in_cte(upper: &str) -> bool {
-    if !upper.starts_with("WITH") {
-        return false;
-    }
-    // Block data-modifying CTEs like `WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x`
-    for kw in [
-        " INSERT ",
-        " UPDATE ",
-        " DELETE ",
-        " MERGE ",
-        " DROP ",
-        " TRUNCATE ",
-        " ALTER ",
-    ] {
-        if upper.contains(kw) || upper.contains(&format!("({}", kw.trim_start())) {
-            return true;
-        }
-    }
-    false
 }
 
 fn strip_leading_comments(mut s: &str) -> &str {
@@ -328,19 +552,83 @@ mod tests {
     }
 
     #[test]
-    fn read_only_check_strips_comments_and_blocks_modifying_ctes() {
-        assert!(is_read_only_sql_statement(
-            "-- comment\nSELECT * FROM users"
-        ));
-        assert!(is_read_only_sql_statement(
-            "/* block */ WITH a AS (SELECT 1) SELECT * FROM a"
-        ));
-        assert!(!is_read_only_sql_statement(
-            "-- comment\nDELETE FROM users WHERE id = 1"
-        ));
-        assert!(!is_read_only_sql_statement(
-            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d"
-        ));
+    fn read_only_check_allows_reads_and_blocks_every_known_bypass() {
+        let ok = |sql: &str, d| assert!(is_read_only_sql_statement(sql, d), "{sql}");
+        let blocked = |sql: &str, d| assert!(!is_read_only_sql_statement(sql, d), "{sql}");
+
+        ok("-- comment\nSELECT * FROM users", SqlDialect::Postgres);
+        ok(
+            "/* block */ WITH a AS (SELECT 1) SELECT * FROM a",
+            SqlDialect::Postgres,
+        );
+        ok("SELECT 1 -- note\n", SqlDialect::MySql);
+        ok("PRAGMA table_info(users)", SqlDialect::Sqlite);
+
+        for sql in [
+            "-- comment\nDELETE FROM users WHERE id = 1",
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+            "WITH d AS (\nDELETE FROM users RETURNING *\n) SELECT * FROM d",
+            "EXPLAIN ANALYZE DELETE FROM users",
+            "SELECT * INTO copy FROM users",
+            "PRAGMA user_version = 5",
+        ] {
+            blocked(sql, SqlDialect::Postgres);
+            blocked(sql, SqlDialect::Sqlite);
+        }
+        blocked("SELECT 1 /*! INTO OUTFILE '/tmp/x' */", SqlDialect::MySql);
+        ok(
+            "SELECT 'a--b', 5--1 # it's a note\n FROM t",
+            SqlDialect::MySql,
+        );
+        blocked("SELECT 5---1 INTO OUTFILE '/tmp/x'", SqlDialect::MySql);
+        blocked("SELECT 5--1 INTO OUTFILE '/tmp/x'", SqlDialect::MySql);
+    }
+
+    #[test]
+    fn redis_read_only_list_blocks_writes_and_admin_commands() {
+        for cmd in [
+            "GET a",
+            "hgetall h",
+            "config get maxmemory",
+            "SCAN 0 MATCH *",
+        ] {
+            assert!(is_read_only_redis_command(cmd), "{cmd}");
+        }
+        for cmd in [
+            "DEL a",
+            "set a 1",
+            "FLUSHALL",
+            "CONFIG SET x 1",
+            "EVAL \"return 1\" 0",
+            "\"DEL\" a",
+            "GETDEL a",
+            "GETEX a EX 1",
+            "CLIENT KILL ID 1",
+            "SORT a STORE b",
+        ] {
+            assert!(!is_read_only_redis_command(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn mongo_read_only_list_goes_by_the_first_field() {
+        for cmd in [
+            r#"{"find":"users","filter":{"delete":1}}"#,
+            r#"{"aggregate":"users","pipeline":[{"$match":{}}],"cursor":{}}"#,
+            r#"{"ping":1}"#,
+        ] {
+            assert!(is_read_only_mongo_command(cmd), "{cmd}");
+        }
+        for cmd in [
+            r#"{"delete":"users","deletes":[]}"#,
+            r#"{"dropDatabase":1,"find":"users"}"#,
+            r#"{"aggregate":"users","pipeline":[{"$match":{}},{"$out":"copy"}],"cursor":{}}"#,
+            r#"{"aggregate":"users","pipeline":[{"$merge":{"into":"copy"}}],"cursor":{}}"#,
+            "not json",
+            "{}",
+        ] {
+            assert!(!is_read_only_mongo_command(cmd), "{cmd}");
+        }
     }
 
     #[test]

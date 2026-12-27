@@ -1,5 +1,6 @@
+use super::guard::ensure_writable;
 use crate::state::AppState;
-use plc_db_core::{ChangesetCommitResult, ChangesetPreview, DbError, ErrorPayload, TableChangeSet};
+use plc_db_core::{ChangesetCommitResult, ChangesetPreview, ErrorPayload, TableChangeSet};
 use plc_db_sql::{build_changeset_plan, build_changeset_preview, SqlDialect};
 use std::time::Instant;
 use tauri::State;
@@ -31,13 +32,7 @@ pub async fn commit_changeset(
         .get_session(&session_id)
         .await
         .map_err(ErrorPayload::from)?;
-    if state
-        .is_session_read_only(&session_id)
-        .await
-        .map_err(ErrorPayload::from)?
-    {
-        return Err(DbError::ReadOnly.into());
-    }
+    ensure_writable(&state, &session_id).await?;
     let dialect = SqlDialect::from(session.engine());
     // Every UPDATE / DELETE carries its expected row count (default 1): the
     // driver rolls the whole batch back on any mismatch (U2-03).

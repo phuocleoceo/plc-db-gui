@@ -50,6 +50,7 @@ pub struct ImportRequest {
     pub batch_size: usize,
     #[serde(default)]
     pub truncate_before_import: bool,
+    /// All or nothing: a failed or cancelled import leaves the table as it was.
     #[serde(default = "default_true")]
     pub use_transaction: bool,
 }
@@ -393,7 +394,11 @@ fn read_import_file(
     Ok(())
 }
 
-/// Streams records from disk into the target database table in transactional batches.
+/// Streams records from disk into the target table.
+///
+/// With `use_transaction` the whole file (and emptying the table before it) is one
+/// transaction where the engine allows it. A session in manual-commit mode keeps
+/// the imported rows pending, like any other change made in it.
 pub async fn import_streaming<F>(
     session: Arc<dyn DbSession>,
     request: &ImportRequest,
@@ -406,162 +411,174 @@ where
     if session.is_read_only() {
         return Err(DbError::ReadOnly);
     }
-
     let start = Instant::now();
-    let mut last_emit = Instant::now();
     let total_bytes = std::fs::metadata(&request.file_path)?.len();
+    let mut progress = ImportProgress {
+        rows: 0,
+        bytes: 0,
+        last_emit: start,
+    };
+    let event = |progress: &ImportProgress, status| IoProgressEvent {
+        job_id: request.job_id.clone(),
+        rows_processed: progress.rows,
+        bytes_processed: progress.bytes,
+        total_bytes: Some(total_bytes),
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        status,
+        message: None,
+        error: None,
+    };
+
+    let atomic = request.use_transaction && session.begin_transaction().await?;
+    let manual = session.transaction_state().manual;
+    let mut result = import_rows(&session, request, atomic, &cancel, &mut progress, |p| {
+        let mut evt = event(p, IoJobStatus::Running);
+        evt.message = Some(format!("Imported {} rows...", p.rows));
+        on_progress(evt);
+    })
+    .await;
+    if atomic && !manual && result.is_ok() {
+        result = session.commit().await;
+    }
+
+    let mut kept = String::new();
+    if result.is_err() {
+        if atomic {
+            // Best effort: closing the connection rolls back as well.
+            let _ = session.rollback().await;
+            progress.rows = 0;
+            kept.push_str("; no rows were saved");
+        } else if progress.rows > 0 {
+            kept = format!("; {} rows were already saved", progress.rows);
+        }
+    }
+    let (evt, outcome) = match result {
+        Ok(()) => {
+            progress.bytes = total_bytes;
+            let mut evt = event(&progress, IoJobStatus::Completed);
+            let pending = if manual { " (not committed yet)" } else { "" };
+            evt.message = Some(format!(
+                "Imported {} rows into {}{pending}",
+                progress.rows, request.target_table
+            ));
+            (evt, Ok(()))
+        }
+        Err(DbError::Cancelled) => {
+            let mut evt = event(&progress, IoJobStatus::Cancelled);
+            evt.message = Some(format!("Import cancelled{kept}"));
+            (evt, Ok(()))
+        }
+        Err(err) => {
+            let mut evt = event(&progress, IoJobStatus::Failed);
+            evt.message = Some(format!("Import failed{kept}"));
+            evt.error = Some(err.to_string());
+            (evt, Err(err))
+        }
+    };
+    on_progress(evt.clone());
+    outcome.map(|()| evt)
+}
+
+struct ImportProgress {
+    rows: u64,
+    bytes: u64,
+    last_emit: Instant,
+}
+
+async fn import_rows(
+    session: &Arc<dyn DbSession>,
+    request: &ImportRequest,
+    atomic: bool,
+    cancel: &CancellationToken,
+    progress: &mut ImportProgress,
+    mut on_batch: impl FnMut(&ImportProgress) + Send,
+) -> DbResult<()> {
     let dialect = SqlDialect::from(session.engine());
+    let schema = request.schema.as_deref();
+    let table = &request.target_table;
     let active_mappings: Vec<&ImportColumnMapping> =
         request.mappings.iter().filter(|m| !m.skip).collect();
-
     if active_mappings.is_empty() {
         return Err(DbError::InvalidConfig(
             "At least one mapped column is required for import".into(),
         ));
     }
-
     let target_cols: Vec<String> = active_mappings
         .iter()
         .map(|m| m.target_column.clone())
         .collect();
 
     if request.truncate_before_import {
-        let trunc = plc_db_sql::build_truncate_sql(
-            request.schema.as_deref(),
-            &request.target_table,
-            dialect,
-        );
+        let empty_table = if atomic {
+            plc_db_sql::build_transactional_truncate_sql(schema, table, dialect)
+        } else {
+            plc_db_sql::build_truncate_sql(schema, table, dialect)
+        };
         session
-            .execute_transaction(&[trunc], cancel.clone())
+            .execute_transaction(&[empty_table], cancel.clone())
             .await?;
     }
 
-    let batch_size = request.batch_size.clamp(10, 5000);
-    let mut rows_processed = 0u64;
-    let mut bytes_processed = 0u64;
-
     // A blocking reader thread parses the file and hands over `batch_size`
     // rows at a time through a small channel, so memory stays at a couple of
-    // batches whatever the file size (the whole file used to be materialised
-    // — 5-10x its size for JSON — and parsed on an async worker).
-    let source_columns: Vec<String> = active_mappings
-        .iter()
-        .map(|m| m.source_column.clone())
-        .collect();
+    // batches whatever the file size. It stops at its next send once `rx` is gone.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<DbResult<ImportBatch>>(2);
     let reader_cfg = ReaderConfig {
         path: request.file_path.clone(),
         format: request.format,
-        source_columns,
-        batch_size,
+        source_columns: active_mappings
+            .iter()
+            .map(|m| m.source_column.clone())
+            .collect(),
+        batch_size: request.batch_size.clamp(10, 5000),
     };
     let reader = tokio::task::spawn_blocking(move || {
-        let err_tx = tx.clone();
         if let Err(e) = read_import_file(&reader_cfg, &tx) {
-            let _ = err_tx.blocking_send(Err(e));
+            let _ = tx.blocking_send(Err(e));
         }
     });
 
-    // U-44: Prefer native bulk import (`COPY FROM STDIN` on Postgres, batched multi-row INSERT on MySQL/MSSQL/SQLite)
+    // U-44: Prefer native bulk import (`COPY FROM STDIN` on Postgres, batched multi-row INSERT on MySQL/MSSQL)
     while let Some(batch) = rx.recv().await {
         let batch = batch?;
-        let chunk = batch.rows.as_slice();
         if cancel.is_cancelled() {
-            drop(rx); // stops the reader at its next send
-            let evt = IoProgressEvent {
-                job_id: request.job_id.clone(),
-                rows_processed,
-                bytes_processed,
-                total_bytes: Some(total_bytes),
-                elapsed_ms: start.elapsed().as_millis() as u64,
-                status: IoJobStatus::Cancelled,
-                message: Some("Import cancelled".into()),
-                error: None,
-            };
-            on_progress(evt.clone());
-            return Ok(evt);
+            return Err(DbError::Cancelled);
         }
-
-        match session
+        let imported = session
             .bulk_import_rows(
-                request.schema.as_deref(),
-                &request.target_table,
+                schema,
+                table,
                 &target_cols,
-                chunk,
+                &batch.rows,
                 request.use_transaction,
                 cancel.clone(),
             )
-            .await
-        {
-            Ok(_) => {}
+            .await;
+        match imported {
             Err(DbError::Unsupported { .. }) => {
-                let statements: Vec<String> = chunk
+                let statements: Vec<String> = batch
+                    .rows
                     .iter()
-                    .map(|row_vals| {
-                        build_insert_sql(
-                            request.schema.as_deref(),
-                            &request.target_table,
-                            &target_cols,
-                            row_vals,
-                            dialect,
-                        )
-                    })
+                    .map(|row| build_insert_sql(schema, table, &target_cols, row, dialect))
                     .collect();
                 session
                     .execute_transaction(&statements, cancel.clone())
                     .await?;
             }
-            Err(err) => {
-                on_progress(IoProgressEvent {
-                    job_id: request.job_id.clone(),
-                    rows_processed,
-                    bytes_processed,
-                    total_bytes: Some(total_bytes),
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                    status: IoJobStatus::Failed,
-                    message: None,
-                    error: Some(err.to_string()),
-                });
-                return Err(err);
+            other => {
+                other?;
             }
         }
-
-        rows_processed += chunk.len() as u64;
-        bytes_processed = bytes_processed.max(batch.bytes_read.min(total_bytes));
-
-        if last_emit.elapsed() >= Duration::from_millis(100) {
-            on_progress(IoProgressEvent {
-                job_id: request.job_id.clone(),
-                rows_processed,
-                bytes_processed,
-                total_bytes: Some(total_bytes),
-                elapsed_ms: start.elapsed().as_millis() as u64,
-                status: IoJobStatus::Running,
-                message: Some(format!("Imported {rows_processed} rows...")),
-                error: None,
-            });
-            last_emit = Instant::now();
+        progress.rows += batch.rows.len() as u64;
+        progress.bytes = progress.bytes.max(batch.bytes_read);
+        if progress.last_emit.elapsed() >= Duration::from_millis(100) {
+            on_batch(progress);
+            progress.last_emit = Instant::now();
         }
     }
     reader
         .await
-        .map_err(|e| DbError::Io(format!("Import reader failed: {e}")))?;
-
-    let final_evt = IoProgressEvent {
-        job_id: request.job_id.clone(),
-        rows_processed,
-        bytes_processed: total_bytes,
-        total_bytes: Some(total_bytes),
-        elapsed_ms: start.elapsed().as_millis() as u64,
-        status: IoJobStatus::Completed,
-        message: Some(format!(
-            "Imported {rows_processed} rows into {}",
-            request.target_table
-        )),
-        error: None,
-    };
-    on_progress(final_evt.clone());
-    Ok(final_evt)
+        .map_err(|e| DbError::Io(format!("Import reader failed: {e}")))
 }
 
 #[cfg(test)]

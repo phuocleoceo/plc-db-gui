@@ -1,12 +1,13 @@
-use crate::state::{ActiveSessionEntry, AppState};
+use crate::state::{blocking, ActiveSessionEntry, AppState};
 use chrono::Utc;
 use plc_db_core::{
     parse_connection_uri, ConnectionConfig, ConnectionFolder, ConnectionTestResult, DatabaseEngine,
-    EnvironmentTag, ErrorPayload, ParsedConnectionUri,
+    EnvironmentTag, ErrorPayload, ParsedConnectionUri, SshHostKeyInfo,
 };
 use plc_db_storage::{HybridVault, SecretVault};
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::sync::Arc;
 use tauri::State;
 use uuid::Uuid;
 
@@ -30,7 +31,10 @@ pub struct ActiveSessionInfo {
 pub async fn list_connections(
     state: State<'_, AppState>,
 ) -> Result<Vec<ConnectionConfig>, ErrorPayload> {
-    state.store.list_connections().map_err(Into::into)
+    let store = Arc::clone(&state.store);
+    blocking(move || store.list_connections())
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -46,36 +50,25 @@ pub async fn save_connection(
     }
     config.updated_at = now;
 
-    // Persist secrets in OS Keychain / AES-GCM fallback vault
-    if let Some(pwd) = config.password.as_deref() {
-        if !pwd.is_empty() {
-            state
-                .vault
-                .set_secret(&HybridVault::db_password_key(&config.id), pwd)
-                .map_err(ErrorPayload::from)?;
+    let (store, vault) = (Arc::clone(&state.store), Arc::clone(&state.vault));
+    let sanitized = blocking(move || {
+        // Persist secrets in OS Keychain / AES-GCM fallback vault
+        let save = |key: String, secret: &Option<String>| match secret.as_deref() {
+            Some(secret) if !secret.is_empty() => vault.set_secret(&key, secret).map(|()| true),
+            _ => Ok(false),
+        };
+        if save(HybridVault::db_password_key(&config.id), &config.password)? {
             config.has_password = true;
         }
-    }
-    if let Some(ssh) = &config.ssh_tunnel {
-        if let Some(pwd) = ssh.password.as_deref().filter(|s| !s.is_empty()) {
-            state
-                .vault
-                .set_secret(&HybridVault::ssh_password_key(&config.id), pwd)
-                .map_err(ErrorPayload::from)?;
+        if let Some(ssh) = &config.ssh_tunnel {
+            save(HybridVault::ssh_password_key(&config.id), &ssh.password)?;
+            save(HybridVault::ssh_passphrase_key(&config.id), &ssh.passphrase)?;
         }
-        if let Some(pass) = ssh.passphrase.as_deref().filter(|s| !s.is_empty()) {
-            state
-                .vault
-                .set_secret(&HybridVault::ssh_passphrase_key(&config.id), pass)
-                .map_err(ErrorPayload::from)?;
-        }
-    }
-
-    let sanitized = config.sanitized();
-    state
-        .store
-        .upsert_connection(&sanitized)
-        .map_err(ErrorPayload::from)?;
+        let sanitized = config.sanitized();
+        store.upsert_connection(&sanitized)?;
+        Ok(sanitized)
+    })
+    .await?;
     // U-28: Apply environment / color / read-only edits live to open sessions
     state.sync_connection_metadata(&sanitized).await;
     Ok(sanitized)
@@ -87,19 +80,19 @@ pub async fn delete_connection(
     state: State<'_, AppState>,
     connection_id: String,
 ) -> Result<(), ErrorPayload> {
-    let _ = state
-        .vault
-        .delete_secret(&HybridVault::db_password_key(&connection_id));
-    let _ = state
-        .vault
-        .delete_secret(&HybridVault::ssh_password_key(&connection_id));
-    let _ = state
-        .vault
-        .delete_secret(&HybridVault::ssh_passphrase_key(&connection_id));
-    state
-        .store
-        .delete_connection(&connection_id)
-        .map_err(Into::into)
+    let (store, vault) = (Arc::clone(&state.store), Arc::clone(&state.vault));
+    blocking(move || {
+        for key in [
+            HybridVault::db_password_key(&connection_id),
+            HybridVault::ssh_password_key(&connection_id),
+            HybridVault::ssh_passphrase_key(&connection_id),
+        ] {
+            let _ = vault.delete_secret(&key);
+        }
+        store.delete_connection(&connection_id)
+    })
+    .await
+    .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -107,7 +100,10 @@ pub async fn delete_connection(
 pub async fn list_folders(
     state: State<'_, AppState>,
 ) -> Result<Vec<ConnectionFolder>, ErrorPayload> {
-    state.store.list_folders().map_err(Into::into)
+    let store = Arc::clone(&state.store);
+    blocking(move || store.list_folders())
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -119,11 +115,10 @@ pub async fn save_folder(
     if folder.id.trim().is_empty() {
         folder.id = Uuid::new_v4().to_string();
     }
-    state
-        .store
-        .upsert_folder(&folder)
-        .map_err(ErrorPayload::from)?;
-    Ok(folder)
+    let store = Arc::clone(&state.store);
+    blocking(move || store.upsert_folder(&folder).map(|()| folder))
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -132,7 +127,10 @@ pub async fn delete_folder(
     state: State<'_, AppState>,
     folder_id: String,
 ) -> Result<(), ErrorPayload> {
-    state.store.delete_folder(&folder_id).map_err(Into::into)
+    let store = Arc::clone(&state.store);
+    blocking(move || store.delete_folder(&folder_id))
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -141,13 +139,27 @@ pub async fn parse_uri(uri: String) -> Result<ParsedConnectionUri, ErrorPayload>
     parse_connection_uri(&uri).map_err(Into::into)
 }
 
+/// Remembers the key of an SSH host after the user compared its fingerprint.
+#[tauri::command]
+#[specta::specta]
+pub async fn trust_ssh_host_key(
+    state: State<'_, AppState>,
+    info: SshHostKeyInfo,
+) -> Result<(), ErrorPayload> {
+    let tunnels = Arc::clone(&state.ssh_tunnels);
+    blocking(move || tunnels.trust_host_key(&info))
+        .await
+        .map_err(Into::into)
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn test_connection(
     state: State<'_, AppState>,
     config: ConnectionConfig,
 ) -> Result<ConnectionTestResult, ErrorPayload> {
-    let mut resolved = state.hydrate_secrets(config);
+    let mut resolved = state.hydrate_secrets(config).await?;
+    let driver = state.drivers.get(resolved.engine)?;
     let temp_tunnel_id = format!("test-{}", Uuid::new_v4());
     let mut opened_tunnel = false;
 
@@ -164,10 +176,6 @@ pub async fn test_connection(
         opened_tunnel = true;
     }
 
-    let driver = state
-        .drivers
-        .get(resolved.engine)
-        .map_err(ErrorPayload::from)?;
     let res = driver.test_connection(&resolved).await;
 
     if opened_tunnel {
@@ -183,33 +191,25 @@ pub async fn connect_session(
     state: State<'_, AppState>,
     connection_id: String,
 ) -> Result<ActiveSessionInfo, ErrorPayload> {
-    let stored = state
-        .store
-        .get_connection(&connection_id)
-        .map_err(ErrorPayload::from)?
-        .ok_or_else(|| ErrorPayload {
-            code: "NOT_FOUND".into(),
-            message: format!("Connection {connection_id} not found"),
-            line: None,
-            col: None,
-            detail: None,
-            affected_rows: None,
+    let store = Arc::clone(&state.store);
+    let id = connection_id.clone();
+    let stored = blocking(move || store.get_connection(&id))
+        .await?
+        .ok_or_else(|| {
+            ErrorPayload::new("NOT_FOUND", format!("Connection {connection_id} not found"))
         })?;
 
-    let mut resolved = state.hydrate_secrets(stored.clone());
+    let mut resolved = state.hydrate_secrets(stored.clone()).await?;
     if stored.has_password && resolved.password.as_deref().is_none_or(str::is_empty) {
-        return Err(ErrorPayload {
-            code: "VAULT_ERROR".into(),
-            message: format!(
+        return Err(ErrorPayload::new(
+            "VAULT_ERROR",
+            format!(
                 "Saved password for '{}' could not be loaded from keychain/vault. Please edit the connection and re-enter the password.",
                 stored.name
             ),
-            line: None,
-            col: None,
-            detail: None,
-            affected_rows: None,
-        });
+        ));
     }
+    let driver = state.drivers.get(resolved.engine)?;
     let session_id = Uuid::new_v4().to_string();
     let mut ssh_tunnel_active = false;
 
@@ -226,10 +226,6 @@ pub async fn connect_session(
         ssh_tunnel_active = true;
     }
 
-    let driver = state
-        .drivers
-        .get(resolved.engine)
-        .map_err(ErrorPayload::from)?;
     let session = match driver.connect(&resolved).await {
         Ok(s) => s,
         Err(err) => {
@@ -281,6 +277,8 @@ pub async fn disconnect_session(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), ErrorPayload> {
+    // Before anything else: a rollback below waits for the running statement.
+    state.cancel_session_executions(&session_id).await;
     let removed = state.sessions.write().await.remove(&session_id);
     // Uncommitted Oracle work is discarded explicitly (the UI asks first) rather
     // than relying on server-side behaviour when the socket closes.

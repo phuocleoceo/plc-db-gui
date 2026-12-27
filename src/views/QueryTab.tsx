@@ -12,6 +12,7 @@ import {
   Search,
   Sparkles,
   Square,
+  Trash2,
   Wand2,
 } from "lucide-react";
 import { type ComponentProps, memo, useCallback, useEffect, useRef, useState } from "react";
@@ -51,6 +52,7 @@ import {
   useWorkspaceStore,
   type WorkspaceTab,
 } from "../stores/useWorkspaceStore";
+import { errorText } from "../lib/format";
 
 interface LogMessage {
   kind: "info" | "error" | "success";
@@ -406,7 +408,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
               void runDirect(mode, effectiveSql, cursorUtf8Offset, true),
           });
         } else {
-          const msg = payload?.message ?? String(err);
+          const msg = payload?.message ?? errorText(err);
           setActiveOutputTab("messages");
           pushMessage({ kind: "error", text: msg });
           pushToast({
@@ -594,7 +596,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
       );
       setStatusMessage(`Loaded ${page.totalLoaded.toLocaleString()} rows in Result ${idx + 1}`);
     } catch (err) {
-      pushToast({ kind: "error", title: "Failed to load more rows", detail: String(err) });
+      pushToast({ kind: "error", title: "Failed to load more rows", detail: errorText(err) });
     } finally {
       setLoadingMoreIdx(null);
     }
@@ -621,8 +623,8 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
       setStatusMessage(`EXPLAIN completed in ${res.elapsedMs}ms`);
     } catch (err) {
       setActiveOutputTab("messages");
-      pushMessage({ kind: "error", text: String(err) });
-      pushToast({ kind: "error", title: "EXPLAIN failed", detail: String(err) });
+      pushMessage({ kind: "error", text: errorText(err) });
+      pushToast({ kind: "error", title: "EXPLAIN failed", detail: errorText(err) });
     } finally {
       setRunningExecId(null);
     }
@@ -663,6 +665,54 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
 
   const messages = messageLog.items;
   const totalMessages = messageLog.items.length + messageLog.dropped;
+
+  const handleClearHistory = () =>
+    requestDangerConfirm({
+      title: "Clear query history",
+      description: "This removes the history of all connections. It cannot be undone.",
+      warnings: [
+        {
+          kind: "CLEAR_HISTORY",
+          line: 0,
+          reason: "Every saved history entry will be deleted.",
+          statementPreview: "All connections",
+          targetObject: null,
+        },
+      ],
+      confirmLabel: "Clear History",
+      onConfirm: () => {
+        void api
+          .clearQueryHistory()
+          .then(() => setHistoryItems([]))
+          .catch((err) =>
+            pushToast({ kind: "error", title: "Could not clear history", detail: errorText(err) }),
+          );
+      },
+    });
+
+  const handleDeleteScript = (script: SavedScript) =>
+    requestDangerConfirm({
+      title: `Delete script "${script.name}"`,
+      description: "The saved script is deleted. It cannot be undone.",
+      warnings: [
+        {
+          kind: "DELETE_SCRIPT",
+          line: 0,
+          reason: "This saved script will be deleted.",
+          statementPreview: script.sql.slice(0, 200),
+          targetObject: null,
+        },
+      ],
+      confirmLabel: "Delete Script",
+      onConfirm: () => {
+        void api
+          .deleteSavedScript(script.id)
+          .then(() => setSavedScripts((prev) => prev.filter((s) => s.id !== script.id)))
+          .catch((err) =>
+            pushToast({ kind: "error", title: "Could not delete script", detail: errorText(err) }),
+          );
+      },
+    });
 
   const toggleDrawer = async (kind: "history" | "scripts") => {
     if (sideDrawer === kind) {
@@ -1002,6 +1052,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                             <PanelGroup direction="horizontal" className="min-w-0 flex-1">
                               <Panel id="query-result-grid" order={1} minSize={40}>
                                 <DataGrid
+                                  engine={engine}
                                   columns={rs.columns}
                                   rows={rs.rows}
                                   resultId={rs.resultId}
@@ -1058,13 +1109,24 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                         : `Saved Scripts (${savedScripts.length})`}
                     </span>
                     {sideDrawer === "history" && (
-                      <button
-                        type="button"
-                        onClick={() => setHistoryScopeAll((v) => !v)}
-                        className="rounded border border-border px-1.5 py-0.5 text-[10px] font-normal text-muted hover:bg-surface-muted hover:text-foreground"
-                      >
-                        {historyScopeAll ? "All connections" : "This connection"}
-                      </button>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setHistoryScopeAll((v) => !v)}
+                          className="rounded border border-border px-1.5 py-0.5 text-[10px] font-normal text-muted hover:bg-surface-muted hover:text-foreground"
+                        >
+                          {historyScopeAll ? "All connections" : "This connection"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleClearHistory}
+                          title="Clear history of all connections"
+                          aria-label="Clear history of all connections"
+                          className="rounded border border-border p-0.5 text-muted hover:bg-surface-muted hover:text-danger"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
                     )}
                   </div>
 
@@ -1117,20 +1179,30 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                           </button>
                         ))
                       : savedScripts.map((s) => (
-                          <button
-                            key={s.id}
-                            type="button"
-                            onClick={() => {
-                              updateTabSql(tab.id, s.sql);
-                              setScriptName(s.name);
-                            }}
-                            className="block w-full cursor-pointer rounded border border-border bg-background p-2 text-left hover:border-primary focus-visible:ring-2 focus-visible:ring-primary/50"
-                          >
-                            <div className="font-medium text-foreground">{s.name}</div>
-                            <pre className="mt-1 line-clamp-2 font-mono text-[11px] text-muted">
-                              {s.sql}
-                            </pre>
-                          </button>
+                          <div key={s.id} className="relative">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                updateTabSql(tab.id, s.sql);
+                                setScriptName(s.name);
+                              }}
+                              className="block w-full cursor-pointer rounded border border-border bg-background p-2 pr-7 text-left hover:border-primary focus-visible:ring-2 focus-visible:ring-primary/50"
+                            >
+                              <div className="font-medium text-foreground">{s.name}</div>
+                              <pre className="mt-1 line-clamp-2 font-mono text-[11px] text-muted">
+                                {s.sql}
+                              </pre>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteScript(s)}
+                              title="Delete script"
+                              aria-label={`Delete script ${s.name}`}
+                              className="absolute right-1.5 top-1.5 rounded p-0.5 text-muted hover:text-danger"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
                         ))}
                     {sideDrawer === "history" && historyItems.length > historyLimit && (
                       <button

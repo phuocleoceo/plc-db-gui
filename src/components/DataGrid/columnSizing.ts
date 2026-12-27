@@ -66,26 +66,3 @@ export function buildColumnPrefixLayout(widths: number[]): ColumnPrefixLayout {
   }
   return { widths, offsets, totalWidth: acc };
 }
-
-/** Binary search for the column index containing horizontal scroll offset `x`. */
-export function findColumnAtOffset(layout: ColumnPrefixLayout, x: number): number {
-  const { offsets, widths } = layout;
-  const n = offsets.length;
-  if (n === 0) return 0;
-  if (x <= 0) return 0;
-  let lo = 0;
-  let hi = n - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const start = offsets[mid];
-    const end = start + widths[mid];
-    if (x < start) {
-      hi = mid - 1;
-    } else if (x >= end) {
-      lo = mid + 1;
-    } else {
-      return mid;
-    }
-  }
-  return Math.min(lo, n - 1);
-}

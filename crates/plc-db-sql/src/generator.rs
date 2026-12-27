@@ -1300,6 +1300,21 @@ pub fn build_truncate_sql(schema: Option<&str>, table: &str, dialect: SqlDialect
     }
 }
 
+/// Statement that empties a table as part of a transaction. MySQL and Oracle commit
+/// implicitly on TRUNCATE, so it could not be undone when a later step fails.
+pub fn build_transactional_truncate_sql(
+    schema: Option<&str>,
+    table: &str,
+    dialect: SqlDialect,
+) -> String {
+    match dialect {
+        SqlDialect::MySql | SqlDialect::Oracle => {
+            format!("DELETE FROM {}", dialect.quote_table(schema, table))
+        }
+        _ => build_truncate_sql(schema, table, dialect),
+    }
+}
+
 pub fn build_drop_table_sql(schema: Option<&str>, table: &str, dialect: SqlDialect) -> String {
     let target = dialect.quote_table(schema, table);
     format!("DROP TABLE {target}")

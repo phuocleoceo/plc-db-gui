@@ -11,6 +11,7 @@ plc-db-core.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+csv.workspace = true
 plc-db-drivers.workspace = true
 plc-db-io.workspace = true
 plc-db-sql.workspace = true

@@ -24,8 +24,69 @@ use plc_db_core::{
 };
 use plc_db_sql::SqlDialect;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+/// Runs `on_cancel` (tell the server to stop) once a statement's token fires.
+///
+/// Dropping the guard stops the task, so a statement that returns early with an
+/// error never leaves one waiting forever for a cancel that will not come.
+pub(crate) struct CancelWatcher {
+    cancel: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl CancelWatcher {
+    pub(crate) fn spawn<F>(cancel: &CancellationToken, on_cancel: F) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let token = cancel.clone();
+        Self {
+            cancel: cancel.clone(),
+            task: tokio::spawn(async move {
+                token.cancelled().await;
+                on_cancel.await;
+            }),
+        }
+    }
+
+    /// Call when the statement is over, before the connection runs another one: a
+    /// cancel request that is already on its way is waited for, so it cannot hit
+    /// the next statement.
+    pub(crate) async fn finish(mut self) {
+        if self.cancel.is_cancelled() {
+            let _ = tokio::time::timeout(CANCEL_REQUEST_TIMEOUT, &mut self.task).await;
+        }
+    }
+}
+
+impl Drop for CancelWatcher {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Longest wait for a cancel request that is being delivered.
+const CANCEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Percent-encodes a user name or password for the authority part of a URI.
+#[cfg(feature = "mongodb")]
+pub(crate) fn encode_uri_userinfo(raw: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
 
 /// How long a cached table structure is trusted for grid annotations (PK / FK / nullability).
 const STRUCTURE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -313,6 +374,49 @@ pub(crate) fn group_cached_tables(
             }
         })
         .collect()
+}
+
+/// Largest generated INSERT statement: below the smallest `max_allowed_packet`
+/// default still in use (1 MiB on old MySQL / MariaDB servers).
+const MAX_INSERT_BYTES: usize = 900 * 1024;
+
+/// Builds `<prefix>(…), (…)` statements of at most `max_rows` rows and about
+/// [`MAX_INSERT_BYTES`]. A single larger row still gets its own statement.
+pub(crate) fn build_insert_batches(
+    prefix: &str,
+    rows: &[Vec<DbValue>],
+    max_rows: usize,
+    dialect: SqlDialect,
+) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut sql = String::new();
+    let mut in_batch = 0usize;
+    for row in rows {
+        let vals: Vec<String> = row.iter().map(|v| dialect.format_literal(v)).collect();
+        let tuple = format!("({})", vals.join(", "));
+        if in_batch > 0 && (in_batch >= max_rows || sql.len() + tuple.len() + 2 > MAX_INSERT_BYTES)
+        {
+            statements.push(std::mem::take(&mut sql));
+            in_batch = 0;
+        }
+        sql.push_str(if in_batch == 0 { prefix } else { ", " });
+        sql.push_str(&tuple);
+        in_batch += 1;
+    }
+    if in_batch > 0 {
+        statements.push(sql);
+    }
+    statements
+}
+
+/// An all-or-nothing job cannot start inside a transaction the user has open.
+pub(crate) fn open_transaction_error() -> DbError {
+    DbError::QueryFailed {
+        message: "This connection has an open transaction. Commit it or roll it back first.".into(),
+        line: None,
+        col: None,
+        detail: None,
+    }
 }
 
 pub(crate) fn empty_query_result() -> QueryResult {

@@ -35,9 +35,9 @@ import {
   type QueryResult,
   type RowIdentityMode,
 } from "../lib/bindings";
-import { formatDbValue, formatRowCount } from "../lib/format";
+import { formatDbValue, formatRowCount, errorText } from "../lib/format";
 import { useEventCallback } from "../lib/useEventCallback";
-import { useChangesetStore, type RowRef } from "../stores/useChangesetStore";
+import { useChangesetStore, type CellEdit, type RowRef } from "../stores/useChangesetStore";
 import { useConnectionStore } from "../stores/useConnectionStore";
 import { useTransactionStore } from "../stores/useTransactionStore";
 import { useUiStore } from "../stores/useUiStore";
@@ -58,12 +58,6 @@ function keysetColumnsOf(res: QueryResult | null): string[] {
   return mode === "primaryKey" || mode === "uniqueKey" ? (res.rowIdentityColumns ?? []) : [];
 }
 
-function errorMessage(err: unknown): string {
-  return typeof err === "object" && err && "message" in err
-    ? String((err as { message: unknown }).message)
-    : String(err);
-}
-
 export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDark?: boolean }) {
   const session = useConnectionStore((s) => s.activeSessions[tab.sessionId]);
   const connection = useConnectionStore((s) =>
@@ -82,6 +76,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
   const initTabChangeset = useChangesetStore((s) => s.initTab);
   const bucket = useChangesetStore((s) => s.byTab[tab.id]);
   const recordCellEdit = useChangesetStore((s) => s.recordCellEdit);
+  const recordCellEdits = useChangesetStore((s) => s.recordCellEdits);
   const toggleDeleteRow = useChangesetStore((s) => s.toggleDeleteRow);
   const revertRow = useChangesetStore((s) => s.revertRow);
   const setExpectedRows = useChangesetStore((s) => s.setExpectedRows);
@@ -118,12 +113,16 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
   /** Background exact count for a filtered view timed out: total stays unknown, paging uses `hasMore`. */
   const [countTimedOut, setCountTimedOut] = useState<boolean>(false);
   const lastCountKeyRef = useRef<string>("");
+  /** Execution id of the page being loaded: replies of an older request are ignored. */
+  const pageExecRef = useRef<string | null>(null);
   /** Sequence guard so a stale count (old filter / unmounted tab) never overwrites the current one. */
   const countSeqRef = useRef(0);
 
   useEffect(
     () => () => {
       countSeqRef.current += 1;
+      if (pageExecRef.current) void api.cancelExecution(pageExecRef.current).catch(() => false);
+      pageExecRef.current = null;
     },
     [],
   );
@@ -134,6 +133,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
 
   const tableName = tab.table ?? "";
   const readOnly = session?.readOnly ?? connection?.readOnly ?? false;
+  const engine = session?.engine ?? connection?.engine ?? "postgres";
   const environment = session?.environment ?? connection?.environment ?? "dev";
   const accentColor = session?.color ?? connection?.color ?? null;
   const connName = session?.connectionName ?? connection?.name ?? "Connection";
@@ -197,7 +197,10 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
       if (!tableName) return;
       setLoading(true);
       setError(null);
-      const execId = `table-${tab.id}-${Date.now()}`;
+      const execId = `table-${tab.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      // A newer page, sort or filter replaces the request still running.
+      if (pageExecRef.current) void api.cancelExecution(pageExecRef.current).catch(() => false);
+      pageExecRef.current = execId;
       const countKey = `${tab.sessionId}:${tab.schema ?? ""}:${tableName}:${filterKey}`;
       const needsCount = forceRecount || lastCountKeyRef.current !== countKey;
 
@@ -219,6 +222,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
           countMode: "none",
           keysetCursor: cursor,
         });
+        if (pageExecRef.current !== execId) return;
         setResult(res);
         setErrorRowKey(null);
         setInspected(null);
@@ -291,12 +295,15 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
           `${tableName}: ${res.rows.length} rows (${res.elapsedMs}ms${cursor ? " · keyset" : ""})`,
         );
       } catch (err) {
-        const msg =
-          typeof err === "object" && err && "message" in err ? String(err.message) : String(err);
+        if (pageExecRef.current !== execId) return;
+        const msg = errorText(err);
         setError(msg);
         pushToast({ kind: "error", title: `Failed to load ${tableName}`, detail: msg });
       } finally {
-        setLoading(false);
+        if (pageExecRef.current === execId) {
+          pageExecRef.current = null;
+          setLoading(false);
+        }
       }
     },
     [
@@ -379,7 +386,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
       }
     } catch (err) {
       if (seq === countSeqRef.current) {
-        pushToast({ kind: "error", title: "Exact count failed", detail: String(err) });
+        pushToast({ kind: "error", title: "Exact count failed", detail: errorText(err) });
       }
     } finally {
       if (seq === countSeqRef.current) setCountingExact(false);
@@ -407,7 +414,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
       const preview = await api.previewChangeset(tab.sessionId, cs);
       setPreviewModal(preview);
     } catch (err) {
-      setError(errorMessage(err));
+      setError(errorText(err));
     }
   };
 
@@ -496,7 +503,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
       if (payload.code === "AFFECTED_ROWS_MISMATCH" && handleAffectedRowsMismatch(payload)) {
         return;
       }
-      const msg = errorMessage(err);
+      const msg = errorText(err);
       setError(msg);
       pushToast({ kind: "error", title: `Failed to save changes to ${tableName}`, detail: msg });
     } finally {
@@ -539,6 +546,24 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
       );
     },
     [updateInsertedRowCell, tab.id],
+  );
+  const handleGridEditCells = useCallback(
+    (edits: CellEdit[]) => {
+      recordCellEdits(tab.id, edits);
+      setInspected((prev) => {
+        const edit =
+          prev &&
+          edits.find(
+            (e) =>
+              e.column === prev.columnName &&
+              (e.row
+                ? e.row.rowKey === prev.rowRef?.rowKey
+                : e.clientRowId === prev.clientRowId),
+          );
+        return edit ? { ...prev, value: edit.value } : prev;
+      });
+    },
+    [recordCellEdits, tab.id],
   );
   const handleGridToggleDeleteRow = useCallback(
     (row: RowRef) => toggleDeleteRow(tab.id, row),
@@ -807,6 +832,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
           <Panel id="table-grid" order={1} minSize={40}>
             <DataGrid
               tableName={tableName}
+              engine={engine}
               columns={result?.columns ?? EMPTY_COLUMNS}
               rows={result?.rows ?? EMPTY_ROWS}
               sorts={sorts}
@@ -819,6 +845,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
               onToggleSort={handleToggleSort}
               onEditCell={handleGridEditCell}
               onEditInsertedCell={handleGridEditInsertedCell}
+              onEditCells={handleGridEditCells}
               onToggleDeleteRow={handleGridToggleDeleteRow}
               onRevertRow={handleGridRevertRow}
               onRemoveInsertedRow={handleGridRemoveInsertedRow}

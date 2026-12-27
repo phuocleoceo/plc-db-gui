@@ -5,6 +5,7 @@ use plc_db_core::{
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,6 +15,23 @@ use std::sync::Mutex;
 const HISTORY_PER_CONNECTION: u32 = 1_000;
 /// Prune history once per this many inserts instead of after every statement.
 const HISTORY_PRUNE_EVERY: u32 = 50;
+
+/// Longest statement kept in the history (a multi-megabyte INSERT is not something
+/// to re-run from there, and every listing would ship it to the UI).
+const HISTORY_SQL_CHARS: usize = 100_000;
+
+/// Shortens very long SQL. The end marker is deliberately not valid SQL: running a
+/// cut-off statement could do something else (a DELETE that lost its conditions).
+fn history_sql(sql: &str) -> Cow<'_, str> {
+    match sql.char_indices().nth(HISTORY_SQL_CHARS) {
+        None => Cow::Borrowed(sql),
+        Some((end, _)) => Cow::Owned(format!(
+            "{}\n… [truncated, {} characters in total]",
+            &sql[..end],
+            sql.chars().count()
+        )),
+    }
+}
 
 /// Auto-saved unsaved SQL tab draft persisted across app restarts.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -313,7 +331,7 @@ impl LocalStore {
                 entry.connection_id,
                 entry.connection_name,
                 entry.database,
-                entry.sql,
+                history_sql(&entry.sql),
                 entry.executed_at,
                 entry.duration_ms as i64,
                 entry.rows_affected.map(|v| v as i64),
@@ -582,6 +600,15 @@ mod tests {
             |r| r.get(0),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn very_long_history_sql_is_cut_and_marked() {
+        assert_eq!(history_sql("SELECT 1"), "SELECT 1");
+        let long = "é".repeat(HISTORY_SQL_CHARS + 1);
+        let cut = history_sql(&long);
+        assert!(cut.ends_with("… [truncated, 100001 characters in total]"));
+        assert!(cut.chars().count() < HISTORY_SQL_CHARS + 60);
     }
 
     #[test]

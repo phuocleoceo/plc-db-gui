@@ -4,6 +4,8 @@
 //! Run in CI or locally with Docker:
 //! `cargo test -p plc-db-tests -- --ignored --test-threads=1`
 
+mod common;
+
 use plc_db_core::{
     DatabaseEngine, DbDriver, DbError, DbResult, DbSession, DbValue, FetchLimits,
     MongoQueryRequest, QueryResult, RedisValuePayload, RowDelete, RowIdentityMode, RowUpdate,
@@ -90,6 +92,8 @@ async fn postgres_driver_integration_and_cancel() {
         .execute_statement("SELECT pg_sleep(10)", slow_cancel, FetchLimits::default())
         .await;
     assert!(cancelled_res.is_err());
+
+    common::check_sql_driver(&PostgresDriver, &cfg).await;
 }
 
 #[tokio::test]
@@ -128,6 +132,8 @@ async fn mysql_driver_integration() {
         .await
         .expect("mysql select");
     assert_eq!(res[0].rows.len(), 1);
+
+    common::check_sql_driver(&MySqlDriver, &cfg).await;
 }
 
 #[tokio::test]
@@ -158,6 +164,8 @@ async fn mssql_driver_integration() {
         .await
         .expect("mssql select");
     assert_eq!(res[0].rows.len(), 1);
+
+    common::check_sql_driver(&MssqlDriver, &cfg).await;
 }
 
 #[tokio::test]

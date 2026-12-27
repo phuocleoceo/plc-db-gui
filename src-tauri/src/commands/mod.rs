@@ -1,5 +1,6 @@
 pub mod connections;
 pub mod data_edit;
+pub mod guard;
 pub mod history;
 pub mod io;
 pub mod metadata;

@@ -31,6 +31,7 @@ import {
 import { Badge, Button } from "../ui/primitives";
 import { JsonCodeEditor, type JsonCodeEditorHandle } from "./JsonCodeEditor";
 import { JsonTreeView } from "./JsonTreeView";
+import { errorText } from "../../lib/format";
 
 export type JsonEditorMode = "tree" | "text";
 
@@ -176,7 +177,7 @@ export function JsonEditorDialog({
       const savedText = mode === "tree" ? formatJson(value) : text;
       await onSave(JSON.parse(savedText) as JsonValue, savedText);
     } catch (err) {
-      setError(typeof err === "object" && err && "message" in err ? String(err.message) : String(err));
+      setError(errorText(err));
     } finally {
       setSaving(false);
     }

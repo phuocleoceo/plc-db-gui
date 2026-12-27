@@ -25,10 +25,79 @@ pub struct SqlStatementSpan {
 ///   PACKAGE|TRIGGER|TYPE …`) whose inner `;` do not end the statement; like SQL*Plus,
 ///   a line holding only `/` ends a block (or any Oracle statement)
 pub fn split_sql_statements(script: &str, dialect: SqlDialect) -> Vec<SqlStatementSpan> {
+    scan_statements(script, dialect, ";", true).spans
+}
+
+/// Splits a script that arrives in pieces, for files too large to hold in memory.
+///
+/// Statements are only returned once their delimiter has been seen, so one that
+/// is split across chunks (a huge INSERT, a `$body$ ... $body$` function, a
+/// multi-line string holding `;`) is never cut in half. Feed it whole lines.
+pub struct SqlStreamSplitter {
+    dialect: SqlDialect,
+    delimiter: String,
+    pending: String,
+    /// Do not scan again before `pending` reaches this size. It doubles while a
+    /// statement stays incomplete, which keeps the total work linear.
+    next_scan: usize,
+}
+
+/// Smallest amount of pending text worth scanning.
+const STREAM_SCAN_BYTES: usize = 64 * 1024;
+
+impl SqlStreamSplitter {
+    pub fn new(dialect: SqlDialect) -> Self {
+        Self {
+            dialect,
+            delimiter: ";".into(),
+            pending: String::new(),
+            next_scan: STREAM_SCAN_BYTES,
+        }
+    }
+
+    /// Adds one or more whole lines and returns the statements they completed.
+    pub fn push(&mut self, lines: &str) -> Vec<String> {
+        self.pending.push_str(lines);
+        if self.pending.len() < self.next_scan {
+            return Vec::new();
+        }
+        let scan = scan_statements(&self.pending, self.dialect, &self.delimiter, false);
+        self.pending.drain(..scan.rest_start);
+        self.delimiter = scan.delimiter;
+        self.next_scan = (self.pending.len() * 2).max(STREAM_SCAN_BYTES);
+        scan.spans.into_iter().map(|s| s.sql).collect()
+    }
+
+    /// The statements left at the end of the script.
+    pub fn finish(self) -> Vec<String> {
+        scan_statements(&self.pending, self.dialect, &self.delimiter, true)
+            .spans
+            .into_iter()
+            .map(|s| s.sql)
+            .collect()
+    }
+}
+
+struct StatementScan {
+    spans: Vec<SqlStatementSpan>,
+    /// Where the text after the last delimiter starts.
+    rest_start: usize,
+    /// Delimiter in force at `rest_start` (MySQL `DELIMITER`).
+    delimiter: String,
+}
+
+/// `at_end`: the script ends here, so a last statement without delimiter counts.
+fn scan_statements(
+    script: &str,
+    dialect: SqlDialect,
+    delimiter: &str,
+    at_end: bool,
+) -> StatementScan {
     let bytes = script.as_bytes();
     let len = bytes.len();
     let mut results = Vec::new();
-    let mut delimiter = ";".to_string();
+    let mut delimiter = delimiter.to_string();
+    let mut rest_start = 0usize;
 
     let mut i = 0usize;
     let mut stmt_start = 0usize;
@@ -62,6 +131,7 @@ pub fn split_sql_statements(script: &str, dialect: SqlDialect) -> Vec<SqlStateme
                 line += 1;
                 col = 1;
                 stmt_start = i;
+                rest_start = i;
                 stmt_start_line = line;
                 stmt_start_col = col;
                 has_non_ws = false;
@@ -88,6 +158,7 @@ pub fn split_sql_statements(script: &str, dialect: SqlDialect) -> Vec<SqlStateme
                     col = 1;
                 }
                 stmt_start = i;
+                rest_start = i;
                 stmt_start_line = line;
                 stmt_start_col = col;
                 continue;
@@ -119,6 +190,7 @@ pub fn split_sql_statements(script: &str, dialect: SqlDialect) -> Vec<SqlStateme
             }
             i += delimiter.len();
             stmt_start = i;
+            rest_start = i;
             stmt_start_line = line;
             stmt_start_col = col;
             has_non_ws = false;
@@ -297,7 +369,7 @@ pub fn split_sql_statements(script: &str, dialect: SqlDialect) -> Vec<SqlStateme
                 i += tag_len;
                 col += tag_len as u32;
                 while i < len {
-                    if script[i..].starts_with(tag) {
+                    if bytes[i..].starts_with(tag.as_bytes()) {
                         i += tag_len;
                         col += tag_len as u32;
                         break;
@@ -325,7 +397,7 @@ pub fn split_sql_statements(script: &str, dialect: SqlDialect) -> Vec<SqlStateme
     }
 
     // Trailing statement without final delimiter
-    if stmt_start < len {
+    if at_end && stmt_start < len {
         let trimmed = script[stmt_start..len].trim();
         if !trimmed.is_empty() && !is_comment_only(trimmed) {
             results.push(SqlStatementSpan {
@@ -338,7 +410,11 @@ pub fn split_sql_statements(script: &str, dialect: SqlDialect) -> Vec<SqlStateme
         }
     }
 
-    results
+    StatementScan {
+        spans: results,
+        rest_start,
+        delimiter,
+    }
 }
 
 /// Whether an Oracle statement is a PL/SQL block / stored-code definition, whose
@@ -466,6 +542,66 @@ mod tests {
         assert_eq!(spans.len(), 2);
         assert!(spans[0].sql.contains("CREATE PROCEDURE"));
         assert_eq!(spans[1].sql, "SELECT 2");
+    }
+
+    /// Feeds `script` line by line, scanning after every line.
+    fn stream(script: &str, dialect: SqlDialect) -> Vec<String> {
+        let mut splitter = SqlStreamSplitter::new(dialect);
+        let mut out = Vec::new();
+        for line in script.split_inclusive('\n') {
+            splitter.next_scan = 0;
+            out.extend(splitter.push(line));
+        }
+        out.extend(splitter.finish());
+        out
+    }
+
+    #[test]
+    fn streaming_gives_the_same_statements_as_splitting_the_whole_script() {
+        let cases = [
+            (
+                SqlDialect::Postgres,
+                "SELECT 1;\nCREATE FUNCTION f() RETURNS text AS $body$\nBEGIN\n  \
+                 PERFORM 'điểm $$';\nEND;\n$body$ LANGUAGE plpgsql;\n\
+                 INSERT INTO t VALUES ('line one;\nline two;\n');\nSELECT 2",
+            ),
+            (
+                SqlDialect::MySql,
+                "DELIMITER //\nCREATE PROCEDURE p() BEGIN\nSELECT 1;\nEND //\n\
+                 DELIMITER ;\nSELECT 'it\\'s;\n';\nSELECT 3;\n",
+            ),
+            (
+                SqlDialect::Oracle,
+                "BEGIN\n  NULL;\nEND;\n/\nSELECT 1 FROM dual;\n",
+            ),
+        ];
+        for (dialect, script) in cases {
+            let whole: Vec<String> = split_sql_statements(script, dialect)
+                .into_iter()
+                .map(|s| s.sql)
+                .collect();
+            assert!(whole.len() >= 2, "{whole:?}");
+            assert_eq!(stream(script, dialect), whole);
+        }
+    }
+
+    #[test]
+    fn streaming_keeps_a_statement_larger_than_the_scan_window_whole() {
+        let mut script = String::from("INSERT INTO t VALUES\n");
+        for i in 0..20_000 {
+            script.push_str(&format!("({i}, 'some text;'),\n"));
+        }
+        script.push_str("(20000, 'end');\nSELECT 1;\n");
+        assert!(script.len() > 4 * STREAM_SCAN_BYTES);
+        let mut splitter = SqlStreamSplitter::new(SqlDialect::Postgres);
+        let mut out = Vec::new();
+        for line in script.split_inclusive('\n') {
+            out.extend(splitter.push(line));
+        }
+        out.extend(splitter.finish());
+        assert_eq!(out.len(), 2);
+        assert!(out[0].ends_with("(20000, 'end')"));
+        assert_eq!(out[1], "SELECT 1");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use plc_db_core::{
-    ConnectionConfig, DatabaseEngine, DbError, DbResult, DbSession, ResultStore, SchemaCache,
+    ConnectionConfig, DatabaseEngine, DbError, DbResult, DbSession, QueryHistoryEntry, ResultStore,
+    SchemaCache,
 };
 use plc_db_drivers::DriverRegistry;
 use plc_db_ssh::SshTunnelManager;
@@ -40,6 +41,24 @@ pub struct ActiveSessionEntry {
     pub ssh_tunnel_active: bool,
 }
 
+/// A running, cancellable operation.
+pub struct Execution {
+    session_id: String,
+    cancel: CancellationToken,
+}
+
+/// Runs disk / keychain work off the async workers: a keychain prompt can wait for
+/// the user, and the local store syncs to disk.
+pub async fn blocking<T, W>(work: W) -> DbResult<T>
+where
+    T: Send + 'static,
+    W: FnOnce() -> DbResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?
+}
+
 /// Shared Tauri managed state holding active sessions, SSH tunnels,
 /// cancellation tokens, Rust-side ResultStore, local store, and secret vault.
 pub struct AppState {
@@ -49,7 +68,7 @@ pub struct AppState {
     pub ssh_tunnels: Arc<SshTunnelManager>,
     pub result_store: Arc<ResultStore>,
     pub sessions: RwLock<HashMap<String, ActiveSessionEntry>>,
-    pub executions: RwLock<HashMap<String, CancellationToken>>,
+    pub executions: RwLock<HashMap<String, Execution>>,
 }
 
 impl AppState {
@@ -57,7 +76,7 @@ impl AppState {
         let store = Arc::new(LocalStore::open_default()?);
         let vault = Arc::new(HybridVault::new(store.fallback_vault_path()));
         let drivers = Arc::new(DriverRegistry::new());
-        let ssh_tunnels = Arc::new(SshTunnelManager::new());
+        let ssh_tunnels = Arc::new(SshTunnelManager::new(store.data_dir().join("known_hosts")));
         let result_store = Arc::new(ResultStore::default());
 
         Ok(Self {
@@ -72,37 +91,60 @@ impl AppState {
     }
 
     /// Hydrates stored secrets (DB password, SSH password/passphrase) from OS Keychain / vault.
-    pub fn hydrate_secrets(&self, mut config: ConnectionConfig) -> ConnectionConfig {
+    pub async fn hydrate_secrets(&self, config: ConnectionConfig) -> DbResult<ConnectionConfig> {
         if config.id.trim().is_empty() {
-            return config;
+            return Ok(config);
         }
-        if config.password.as_deref().is_none_or(str::is_empty) {
-            if let Ok(Some(pwd)) = self
-                .vault
-                .get_secret(&HybridVault::db_password_key(&config.id))
-            {
-                config.password = Some(pwd);
+        let vault = Arc::clone(&self.vault);
+        blocking(move || Ok(hydrate_from(&vault, config))).await
+    }
+
+    /// Saves a history entry in the background: nothing waits for it.
+    pub fn record_history(&self, entry: QueryHistoryEntry) {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = store.record_history(&entry) {
+                tracing::warn!("Could not save query history: {err}");
+            }
+        });
+    }
+
+    /// Session for a long job that owns its transaction (an import): a connection
+    /// of its own, so the job neither blocks the user's queries nor mixes with
+    /// their open transaction.
+    ///
+    /// In-memory databases exist only on their one connection, and a session in
+    /// manual-commit mode keeps imported rows pending there: those use the user
+    /// session, as does everything when the server refuses another connection.
+    pub async fn open_job_session(&self, session_id: &str) -> DbResult<Arc<dyn DbSession>> {
+        let (config, user_session) = {
+            let guard = self.sessions.read().await;
+            let entry = guard
+                .get(session_id)
+                .ok_or_else(|| DbError::SessionNotFound(session_id.to_string()))?;
+            (
+                entry.resolved_config.clone(),
+                Arc::clone(&entry.user_session),
+            )
+        };
+        let in_memory = matches!(
+            config.engine,
+            DatabaseEngine::Sqlite | DatabaseEngine::DuckDb
+        ) && config
+            .file_path
+            .as_deref()
+            .or(config.database.as_deref())
+            .is_none_or(|p| p.trim().is_empty() || p.contains(":memory:"));
+        if in_memory || !config.engine.is_sql() || user_session.transaction_state().manual {
+            return Ok(user_session);
+        }
+        match self.drivers.get(config.engine)?.connect(&config).await {
+            Ok(session) => Ok(session),
+            Err(err) => {
+                tracing::warn!("No separate connection for the job: {err}");
+                Ok(user_session)
             }
         }
-        if let Some(ssh) = config.ssh_tunnel.as_mut() {
-            if ssh.password.as_deref().is_none_or(str::is_empty) {
-                if let Ok(Some(pwd)) = self
-                    .vault
-                    .get_secret(&HybridVault::ssh_password_key(&config.id))
-                {
-                    ssh.password = Some(pwd);
-                }
-            }
-            if ssh.passphrase.as_deref().is_none_or(str::is_empty) {
-                if let Ok(Some(pass)) = self
-                    .vault
-                    .get_secret(&HybridVault::ssh_passphrase_key(&config.id))
-                {
-                    ssh.passphrase = Some(pass);
-                }
-            }
-        }
-        config
     }
 
     /// Returns the primary `user_session` for query execution and data grid paging.
@@ -138,11 +180,15 @@ impl AppState {
         }
 
         // Engines whose session already multiplexes concurrent calls share it:
-        // SQLite / DuckDB (file handle on `spawn_blocking`) and MongoDB (the
-        // client is a connection pool, so a second client only adds sockets).
+        // SQLite / DuckDB (file handle on `spawn_blocking`), and MongoDB / MySQL (a
+        // connection pool, so a second client only adds sockets). Redis keeps two:
+        // a blocking command (BLPOP) would hold up everything sent after it.
         if matches!(
             resolved_cfg.engine,
-            DatabaseEngine::Sqlite | DatabaseEngine::DuckDb | DatabaseEngine::MongoDb
+            DatabaseEngine::Sqlite
+                | DatabaseEngine::DuckDb
+                | DatabaseEngine::MongoDb
+                | DatabaseEngine::MySql
         ) {
             return Ok(user_session);
         }
@@ -230,13 +276,31 @@ impl AppState {
         }
     }
 
-    pub async fn register_execution(&self, execution_id: &str) -> CancellationToken {
-        let token = CancellationToken::new();
-        self.executions
-            .write()
-            .await
-            .insert(execution_id.to_string(), token.clone());
-        token
+    pub async fn register_execution(
+        &self,
+        session_id: &str,
+        execution_id: &str,
+    ) -> CancellationToken {
+        let cancel = CancellationToken::new();
+        self.executions.write().await.insert(
+            execution_id.to_string(),
+            Execution {
+                session_id: session_id.to_string(),
+                cancel: cancel.clone(),
+            },
+        );
+        cancel
+    }
+
+    /// Stops everything still running for a session that is being closed.
+    pub async fn cancel_session_executions(&self, session_id: &str) {
+        self.executions.write().await.retain(|_, execution| {
+            let keep = execution.session_id != session_id;
+            if !keep {
+                execution.cancel.cancel();
+            }
+            keep
+        });
     }
 
     pub async fn unregister_execution(&self, execution_id: &str) {
@@ -244,11 +308,34 @@ impl AppState {
     }
 
     pub async fn cancel_execution(&self, execution_id: &str) -> bool {
-        if let Some(token) = self.executions.write().await.remove(execution_id) {
-            token.cancel();
+        if let Some(execution) = self.executions.write().await.remove(execution_id) {
+            execution.cancel.cancel();
             true
         } else {
             false
         }
     }
+}
+
+fn hydrate_from(vault: &HybridVault, mut config: ConnectionConfig) -> ConnectionConfig {
+    let fill = |slot: &mut Option<String>, key: String| {
+        if slot.as_deref().is_none_or(str::is_empty) {
+            if let Ok(Some(secret)) = vault.get_secret(&key) {
+                *slot = Some(secret);
+            }
+        }
+    };
+    fill(
+        &mut config.password,
+        HybridVault::db_password_key(&config.id),
+    );
+    // A tunnel that is switched off needs no keychain lookups.
+    if let Some(ssh) = config.ssh_tunnel.as_mut().filter(|s| s.enabled) {
+        fill(&mut ssh.password, HybridVault::ssh_password_key(&config.id));
+        fill(
+            &mut ssh.passphrase,
+            HybridVault::ssh_passphrase_key(&config.id),
+        );
+    }
+    config
 }

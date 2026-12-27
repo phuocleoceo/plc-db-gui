@@ -7,7 +7,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use tracing::warn;
 
 const SERVICE_NAME: &str = "dev.plcdbgui.credentials";
@@ -56,115 +58,176 @@ impl SecretVault for KeyringVault {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct EncryptedVaultFile {
-    salt_b64: String,
+    /// Only in files written before the random key file existed: their key was
+    /// derived from this salt and a guessable seed (user name + path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    salt_b64: Option<String>,
     nonce_b64: String,
     ciphertext_b64: String,
 }
 
-/// AES-256-GCM + Argon2id encrypted file fallback for minimal Linux desktops
-/// that do not run gnome-keyring or KWallet.
+/// AES-256-GCM encrypted file fallback for minimal Linux desktops that do not run
+/// gnome-keyring or KWallet. The key is random and kept in its own file, readable
+/// only by the user: this protects copies of the vault file (backups, synced
+/// folders), not against someone who can read all of the user's files.
 pub struct EncryptedFileVault {
     path: PathBuf,
-    master_secret: String,
+    key_path: PathBuf,
+    legacy_secret: String,
+    /// Serialises read-modify-write cycles.
+    write_lock: Mutex<()>,
+}
+
+fn decode_b64(raw: &str, what: &str) -> DbResult<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|e| DbError::Vault(format!("Invalid vault {what}: {e}")))
+}
+
+/// Writes a private file (0600) in one step: a crash leaves the old content.
+fn write_private(path: &Path, contents: &[u8], replace: bool) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(contents)?;
+    tmp.as_file().sync_all()?;
+    let saved = if replace {
+        tmp.persist(path)
+    } else {
+        tmp.persist_noclobber(path)
+    };
+    saved.map(|_| ()).map_err(|e| e.error)
 }
 
 impl EncryptedFileVault {
-    pub fn new(path: PathBuf, master_secret: String) -> Self {
+    /// `legacy_secret`: seed of vault files written by earlier versions.
+    pub fn new(path: PathBuf, legacy_secret: String) -> Self {
         Self {
+            key_path: path.with_file_name("credentials.key"),
             path,
-            master_secret,
+            legacy_secret,
+            write_lock: Mutex::new(()),
         }
     }
 
-    fn derive_key(&self, salt: &[u8]) -> DbResult<[u8; 32]> {
+    fn load_key(&self) -> DbResult<Option<[u8; 32]>> {
+        let raw = match fs::read_to_string(&self.key_path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(DbError::Vault(format!("Failed to read vault key: {e}"))),
+        };
+        decode_b64(&raw, "key")?
+            .try_into()
+            .map(Some)
+            .map_err(|_| DbError::Vault("Invalid vault key length".into()))
+    }
+
+    fn load_or_create_key(&self) -> DbResult<[u8; 32]> {
+        if let Some(key) = self.load_key()? {
+            return Ok(key);
+        }
+        let mut key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut key);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+        match write_private(&self.key_path, encoded.as_bytes(), false) {
+            Ok(()) => Ok(key),
+            // Another instance was faster: use its key.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => self
+                .load_key()?
+                .ok_or_else(|| DbError::Vault("The vault key disappeared".into())),
+            Err(e) => Err(DbError::Vault(format!("Failed to create vault key: {e}"))),
+        }
+    }
+
+    fn legacy_key(&self, salt: &[u8]) -> DbResult<[u8; 32]> {
         let mut key = [0u8; 32];
         Argon2::default()
-            .hash_password_into(self.master_secret.as_bytes(), salt, &mut key)
+            .hash_password_into(self.legacy_secret.as_bytes(), salt, &mut key)
             .map_err(|e| DbError::Vault(format!("Argon2 key derivation failed: {e}")))?;
         Ok(key)
     }
 
     fn read_map(&self) -> DbResult<HashMap<String, String>> {
-        if !self.path.exists() {
-            return Ok(HashMap::new());
-        }
-        let raw = fs::read_to_string(&self.path)
-            .map_err(|e| DbError::Vault(format!("Failed to read vault file: {e}")))?;
+        let raw = match fs::read_to_string(&self.path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(e) => return Err(DbError::Vault(format!("Failed to read vault file: {e}"))),
+        };
         let env: EncryptedVaultFile = serde_json::from_str(&raw)?;
-        let salt = base64::engine::general_purpose::STANDARD
-            .decode(&env.salt_b64)
-            .map_err(|e| DbError::Vault(format!("Invalid vault salt: {e}")))?;
-        let nonce_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&env.nonce_b64)
-            .map_err(|e| DbError::Vault(format!("Invalid vault nonce: {e}")))?;
-        let ciphertext = base64::engine::general_purpose::STANDARD
-            .decode(&env.ciphertext_b64)
-            .map_err(|e| DbError::Vault(format!("Invalid vault ciphertext: {e}")))?;
-
-        let key = self.derive_key(&salt)?;
-        let cipher = Aes256Gcm::new_from_slice(&key)
-            .map_err(|e| DbError::Vault(format!("Cipher init failed: {e}")))?;
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let plaintext = cipher
-            .decrypt(nonce, ciphertext.as_ref())
+        let key = match &env.salt_b64 {
+            Some(salt) => self.legacy_key(&decode_b64(salt, "salt")?)?,
+            None => self.load_key()?.ok_or_else(|| {
+                DbError::Vault(format!(
+                    "The vault key {} is missing, so saved passwords cannot be read",
+                    self.key_path.display()
+                ))
+            })?,
+        };
+        let nonce = decode_b64(&env.nonce_b64, "nonce")?;
+        if nonce.len() != 12 {
+            return Err(DbError::Vault("Invalid vault nonce length".into()));
+        }
+        let ciphertext = decode_b64(&env.ciphertext_b64, "ciphertext")?;
+        let plaintext = Aes256Gcm::new_from_slice(&key)
+            .map_err(|e| DbError::Vault(format!("Cipher init failed: {e}")))?
+            .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
             .map_err(|_| DbError::Vault("Vault decryption failed".into()))?;
         let map: HashMap<String, String> = serde_json::from_slice(&plaintext)?;
+        if env.salt_b64.is_some() {
+            // Move files of earlier versions to the random key.
+            if let Err(err) = self.write_map(&map) {
+                warn!("Could not upgrade the vault file: {err}");
+            }
+        }
         Ok(map)
     }
 
     fn write_map(&self, map: &HashMap<String, String>) -> DbResult<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut salt = [0u8; 16];
-        let mut nonce_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut salt);
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
-
-        let key = self.derive_key(&salt)?;
-        let cipher = Aes256Gcm::new_from_slice(&key)
-            .map_err(|e| DbError::Vault(format!("Cipher init failed: {e}")))?;
+        let key = self.load_or_create_key()?;
+        let mut nonce = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce);
         let plaintext = serde_json::to_vec(map)?;
-        let ciphertext = cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_ref())
+        let ciphertext = Aes256Gcm::new_from_slice(&key)
+            .map_err(|e| DbError::Vault(format!("Cipher init failed: {e}")))?
+            .encrypt(Nonce::from_slice(&nonce), plaintext.as_ref())
             .map_err(|_| DbError::Vault("Vault encryption failed".into()))?;
-
         let env = EncryptedVaultFile {
-            salt_b64: base64::engine::general_purpose::STANDARD.encode(salt),
-            nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
+            salt_b64: None,
+            nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce),
             ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(ciphertext),
         };
         let encoded = serde_json::to_string_pretty(&env)?;
-        fs::write(&self.path, encoded)?;
-        set_restrictive_permissions(&self.path);
-        Ok(())
+        write_private(&self.path, encoded.as_bytes(), true)
+            .map_err(|e| DbError::Vault(format!("Failed to write vault file: {e}")))
+    }
+
+    fn lock(&self) -> DbResult<MutexGuard<'_, ()>> {
+        self.write_lock
+            .lock()
+            .map_err(|e| DbError::Vault(e.to_string()))
     }
 }
 
-#[cfg(unix)]
-fn set_restrictive_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn set_restrictive_permissions(_path: &Path) {}
-
 impl SecretVault for EncryptedFileVault {
     fn set_secret(&self, key: &str, secret: &str) -> DbResult<()> {
+        let _guard = self.lock()?;
         let mut map = self.read_map()?;
         map.insert(key.to_string(), secret.to_string());
         self.write_map(&map)
     }
 
     fn get_secret(&self, key: &str) -> DbResult<Option<String>> {
+        let _guard = self.lock()?;
         let map = self.read_map()?;
         Ok(map.get(key).cloned())
     }
 
     fn delete_secret(&self, key: &str) -> DbResult<()> {
+        let _guard = self.lock()?;
         let mut map = self.read_map()?;
-        map.remove(key);
+        if map.remove(key).is_none() {
+            return Ok(());
+        }
         self.write_map(&map)
     }
 }
@@ -178,6 +241,7 @@ pub struct HybridVault {
 
 impl HybridVault {
     pub fn new(fallback_path: PathBuf) -> Self {
+        // Only to read vault files of earlier versions, which derived their key from it.
         let machine_seed = format!(
             "plc-db-gui::{}::{}",
             std::env::var("USER")
@@ -256,27 +320,63 @@ impl SecretVault for HybridVault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const KEY: &str = "conn:1:db_password";
 
     #[test]
     fn encrypted_file_vault_round_trips_secret() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("plc-db-vault-test-{nonce}"));
-        let vault_path = dir.join("credentials.vault.json");
-        let vault = EncryptedFileVault::new(vault_path, "test-seed".into());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.vault.json");
+        let vault = EncryptedFileVault::new(path.clone(), "test-seed".into());
 
-        vault.set_secret("conn:1:db_password", "s3cr3t!@#").unwrap();
+        // Nothing to delete: no file is created for it.
+        vault.delete_secret(KEY).unwrap();
+        assert!(!path.exists());
+
+        vault.set_secret(KEY, "s3cr3t!@#").unwrap();
+        // Readable by a later run, whatever the seed: the key is in the key file.
+        let reopened = EncryptedFileVault::new(path.clone(), "other-seed".into());
         assert_eq!(
-            vault.get_secret("conn:1:db_password").unwrap().as_deref(),
+            reopened.get_secret(KEY).unwrap().as_deref(),
             Some("s3cr3t!@#")
         );
+        #[cfg(unix)]
+        for file in [&path, &dir.path().join("credentials.key")] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
-        vault.delete_secret("conn:1:db_password").unwrap();
-        assert_eq!(vault.get_secret("conn:1:db_password").unwrap(), None);
+        vault.delete_secret(KEY).unwrap();
+        assert_eq!(vault.get_secret(KEY).unwrap(), None);
 
-        let _ = fs::remove_dir_all(&dir);
+        vault.set_secret(KEY, "again").unwrap();
+        fs::remove_file(dir.path().join("credentials.key")).unwrap();
+        assert!(vault.get_secret(KEY).is_err());
+    }
+
+    #[test]
+    fn vault_files_of_earlier_versions_are_read_and_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.vault.json");
+        let vault = EncryptedFileVault::new(path.clone(), "seed".into());
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let (salt, nonce) = ([7u8; 16], [9u8; 12]);
+        let key = vault.legacy_key(&salt).unwrap();
+        let ciphertext = Aes256Gcm::new_from_slice(&key)
+            .unwrap()
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                format!(r#"{{"{KEY}":"old"}}"#).as_bytes(),
+            )
+            .unwrap();
+        let old = serde_json::json!({
+            "salt_b64": b64(&salt), "nonce_b64": b64(&nonce), "ciphertext_b64": b64(&ciphertext),
+        });
+        fs::write(&path, old.to_string()).unwrap();
+
+        assert_eq!(vault.get_secret(KEY).unwrap().as_deref(), Some("old"));
+        assert!(!fs::read_to_string(&path).unwrap().contains("salt_b64"));
+        assert_eq!(vault.get_secret(KEY).unwrap().as_deref(), Some("old"));
     }
 }

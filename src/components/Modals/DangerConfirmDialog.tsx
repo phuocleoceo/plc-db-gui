@@ -46,11 +46,17 @@ export function DangerConfirmDialog() {
     fn();
   };
 
+  const handleCancel = () => {
+    const fn = dangerConfirm.onCancel;
+    closeDangerConfirm();
+    fn?.();
+  };
+
   return (
     <ModalDialog
       open={true}
       onOpenChange={(open) => {
-        if (!open) closeDangerConfirm();
+        if (!open) handleCancel();
       }}
       onOpenAutoFocus={(e) => {
         // U-20: Default focus MUST land on Cancel so accidental Enter never triggers destructive SQL
@@ -143,7 +149,7 @@ export function DangerConfirmDialog() {
         )}
 
         <div className="flex justify-end gap-2 pt-2">
-          <Button ref={cancelBtnRef} variant="outline" onClick={closeDangerConfirm}>
+          <Button ref={cancelBtnRef} variant="outline" onClick={handleCancel}>
             Cancel
           </Button>
           <Button variant="danger" disabled={!canConfirm} onClick={handleConfirm}>

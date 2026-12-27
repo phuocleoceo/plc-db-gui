@@ -5,6 +5,8 @@ import {
   type ConnectionConfig,
   type ConnectionFolder,
 } from "../lib/bindings";
+import { withHostKeyTrust } from "../lib/sshTrust";
+import { errorText } from "../lib/format";
 
 interface ConnectionState {
   connections: ConnectionConfig[];
@@ -50,7 +52,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         error: null,
       });
     } catch (err) {
-      set({ error: String(err) });
+      set({ error: errorText(err) });
     }
   },
 
@@ -94,7 +96,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       error: null,
     }));
     try {
-      const session = await api.connectSession(connectionId);
+      const session = await withHostKeyTrust(() => api.connectSession(connectionId));
       set((state) => {
         const nextConnecting = { ...state.connectingIds };
         delete nextConnecting[connectionId];
@@ -109,7 +111,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       set((state) => {
         const nextConnecting = { ...state.connectingIds };
         delete nextConnecting[connectionId];
-        return { connectingIds: nextConnecting, error: String(err) };
+        return { connectingIds: nextConnecting, error: errorText(err) };
       });
       throw err;
     }

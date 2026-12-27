@@ -43,6 +43,8 @@ export interface DangerConfirmRequest {
   dontAskKey?: string | null;
   confirmLabel?: string;
   onConfirm: () => void;
+  /** The dialog was dismissed without confirming. */
+  onCancel?: () => void;
 }
 
 export interface ToastItem {

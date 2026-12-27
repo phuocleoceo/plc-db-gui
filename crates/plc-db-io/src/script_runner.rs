@@ -1,6 +1,6 @@
 use crate::progress::{IoJobStatus, IoProgressEvent};
 use plc_db_core::{DbError, DbResult, DbSession, FetchLimits};
-use plc_db_sql::{split_sql_statements, SqlDialect};
+use plc_db_sql::{SqlDialect, SqlStreamSplitter};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::fs::File;
@@ -17,15 +17,17 @@ pub struct SqlFileRunRequest {
     pub file_path: String,
     #[serde(default = "default_true")]
     pub stop_on_error: bool,
+    /// The user confirmed running a whole file against a Production connection.
+    #[serde(default)]
+    pub confirm_production: bool,
 }
 
 fn default_true() -> bool {
     true
 }
 
-/// Streams a large `.sql` file line-by-line without loading the entire file into RAM,
-/// accumulating chunks up to statement boundaries and executing each statement with
-/// real-time progress reporting and cancellation support.
+/// Runs a `.sql` file of any size: it is read line by line, and each statement is
+/// executed once complete, with progress reporting and cancellation.
 pub async fn run_sql_file_streaming<F>(
     session: Arc<dyn DbSession>,
     request: &SqlFileRunRequest,
@@ -46,119 +48,96 @@ where
     let mut reader = BufReader::with_capacity(128 * 1024, file);
     let dialect = SqlDialect::from(session.engine());
 
-    let mut buffer = String::new();
-    // `$$` markers in `buffer`, counted per line as it is appended: re-scanning
-    // the whole buffer on every line was quadratic in the buffer size.
-    let mut dollar_quotes = 0usize;
     let mut line = String::new();
     let mut bytes_processed = 0u64;
     let mut statements_executed = 0u64;
     let mut errors_count = 0u64;
 
-    loop {
-        if cancel.is_cancelled() {
-            let evt = IoProgressEvent {
-                job_id: request.job_id.clone(),
-                rows_processed: statements_executed,
-                bytes_processed,
-                total_bytes: Some(total_bytes),
-                elapsed_ms: start.elapsed().as_millis() as u64,
-                status: IoJobStatus::Cancelled,
-                message: Some(format!("Stopped after {statements_executed} statements")),
-                error: None,
-            };
-            on_progress(evt.clone());
-            return Ok(evt);
-        }
+    let event = |status, executed: u64, bytes: u64, message: Option<String>| IoProgressEvent {
+        job_id: request.job_id.clone(),
+        rows_processed: executed,
+        bytes_processed: bytes,
+        total_bytes: Some(total_bytes),
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        status,
+        message,
+        error: None,
+    };
 
+    let mut pending = Some(SqlStreamSplitter::new(dialect));
+    while let Some(mut current) = pending.take() {
         line.clear();
         let read_bytes = reader.read_line(&mut line)?;
-        let eof = read_bytes == 0;
         bytes_processed += read_bytes as u64;
-        dollar_quotes += line.matches("$$").count();
-        buffer.push_str(&line);
+        let statements = if read_bytes == 0 {
+            current.finish()
+        } else {
+            let ready = current.push(&line);
+            pending = Some(current);
+            ready
+        };
 
-        // Flush buffer when a semicolon-terminated line arrives or on EOF / 256KB threshold
-        let ready_to_flush = eof
-            || (buffer.trim_end().ends_with(';') && dollar_quotes.is_multiple_of(2))
-            || buffer.len() >= 256 * 1024;
-
-        if ready_to_flush && !buffer.trim().is_empty() {
-            let spans = split_sql_statements(&buffer, dialect);
-            for span in spans {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                match session
-                    .execute_statement(
-                        &span.sql,
-                        cancel.clone(),
-                        FetchLimits {
-                            max_rows: Some(1),
-                            ..Default::default()
-                        },
-                    )
+        for sql in statements {
+            let result = if cancel.is_cancelled() {
+                Err(DbError::Cancelled)
+            } else {
+                let limits = FetchLimits {
+                    max_rows: Some(1),
+                    ..Default::default()
+                };
+                session
+                    .execute_statement(&sql, cancel.clone(), limits)
                     .await
-                {
-                    Ok(_) => {
-                        statements_executed += 1;
-                    }
-                    Err(err) => {
-                        errors_count += 1;
-                        if request.stop_on_error {
-                            let evt = IoProgressEvent {
-                                job_id: request.job_id.clone(),
-                                rows_processed: statements_executed,
-                                bytes_processed,
-                                total_bytes: Some(total_bytes),
-                                elapsed_ms: start.elapsed().as_millis() as u64,
-                                status: IoJobStatus::Failed,
-                                message: None,
-                                error: Some(err.to_string()),
-                            };
-                            on_progress(evt.clone());
-                            return Err(err);
-                        }
+            };
+            match result {
+                Ok(_) => statements_executed += 1,
+                Err(DbError::Cancelled) if cancel.is_cancelled() => {
+                    let evt = event(
+                        IoJobStatus::Cancelled,
+                        statements_executed,
+                        bytes_processed,
+                        Some(format!("Stopped after {statements_executed} statements")),
+                    );
+                    on_progress(evt.clone());
+                    return Ok(evt);
+                }
+                Err(err) => {
+                    errors_count += 1;
+                    if request.stop_on_error {
+                        let mut evt = event(
+                            IoJobStatus::Failed,
+                            statements_executed,
+                            bytes_processed,
+                            None,
+                        );
+                        evt.error = Some(err.to_string());
+                        on_progress(evt);
+                        return Err(err);
                     }
                 }
             }
-            buffer.clear();
-            dollar_quotes = 0;
-
             if last_emit.elapsed() >= Duration::from_millis(100) {
-                on_progress(IoProgressEvent {
-                    job_id: request.job_id.clone(),
-                    rows_processed: statements_executed,
+                on_progress(event(
+                    IoJobStatus::Running,
+                    statements_executed,
                     bytes_processed,
-                    total_bytes: Some(total_bytes),
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                    status: IoJobStatus::Running,
-                    message: Some(format!(
+                    Some(format!(
                         "Executed {statements_executed} statements ({errors_count} errors)"
                     )),
-                    error: None,
-                });
+                ));
                 last_emit = Instant::now();
             }
         }
-
-        if eof {
-            break;
-        }
     }
 
-    let final_evt = IoProgressEvent {
-        job_id: request.job_id.clone(),
-        rows_processed: statements_executed,
-        bytes_processed: total_bytes,
-        total_bytes: Some(total_bytes),
-        elapsed_ms: start.elapsed().as_millis() as u64,
-        status: IoJobStatus::Completed,
-        message: Some(format!(
+    let final_evt = event(
+        IoJobStatus::Completed,
+        statements_executed,
+        total_bytes,
+        Some(format!(
             "Completed {statements_executed} statements ({errors_count} errors)"
         )),
-        error: None,
-    };
+    );
     on_progress(final_evt.clone());
     Ok(final_evt)
 }

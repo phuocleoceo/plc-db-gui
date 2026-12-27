@@ -10,7 +10,8 @@ import {
   type ImportPreview,
   type IoProgressEvent,
 } from "../lib/bindings";
-import { formatBytes } from "../lib/format";
+import { formatBytes, errorText } from "../lib/format";
+import { useConnectionStore } from "../stores/useConnectionStore";
 import { useUiStore } from "../stores/useUiStore";
 
 export function ImportExportModal() {
@@ -22,7 +23,12 @@ export function ImportExportModal() {
   const [filePath, setFilePath] = useState("");
   const [includeHeaders, setIncludeHeaders] = useState(true);
   const [truncateBeforeImport, setTruncateBeforeImport] = useState(false);
+  const [useTransaction, setUseTransaction] = useState(true);
   const [stopOnError, setStopOnError] = useState(true);
+  const [confirmProduction, setConfirmProduction] = useState(false);
+  const isProd = useConnectionStore(
+    (s) => (target ? s.activeSessions[target.sessionId]?.environment : undefined) === "prod",
+  );
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [mappings, setMappings] = useState<ImportColumnMapping[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
@@ -37,6 +43,7 @@ export function ImportExportModal() {
       setProgress(null);
       setError(null);
       setActiveJobId(null);
+      setConfirmProduction(false);
     }
   }, [target]);
 
@@ -76,7 +83,7 @@ export function ImportExportModal() {
             })),
           );
         } catch (err) {
-          setError(String(err));
+          setError(errorText(err));
         }
       }
     } else {
@@ -124,6 +131,7 @@ export function ImportExportModal() {
             mappings,
             batchSize: 500,
             truncateBeforeImport,
+            useTransaction,
           },
           setProgress,
         );
@@ -134,12 +142,13 @@ export function ImportExportModal() {
             sessionId: target.sessionId,
             filePath,
             stopOnError,
+            confirmProduction,
           },
           setProgress,
         );
       }
     } catch (err) {
-      setError(typeof err === "object" && err && "message" in err ? String(err.message) : String(err));
+      setError(errorText(err));
     } finally {
       setActiveJobId(null);
     }
@@ -229,6 +238,17 @@ export function ImportExportModal() {
               </div>
             </div>
 
+            <div className="flex items-center justify-between rounded border border-border bg-background/60 px-3 py-2">
+              <div>
+                <div className="font-medium">All or Nothing</div>
+                <div className="text-[11px] text-muted">
+                  Import in one transaction: an error or cancel leaves the table unchanged. Turn off
+                  for very large files.
+                </div>
+              </div>
+              <Switch checked={useTransaction} onCheckedChange={setUseTransaction} />
+            </div>
+
             <div className="max-h-40 overflow-y-auto rounded border border-border">
               <table className="w-full text-left text-[11px]">
                 <thead className="bg-surface-muted/70 text-muted">
@@ -315,6 +335,21 @@ export function ImportExportModal() {
           </div>
         )}
 
+        {target.mode === "sqlFile" && isProd && (
+          <label className="flex cursor-pointer items-center gap-2 rounded border border-danger/40 bg-danger/10 px-3 py-2 text-danger">
+            <input
+              type="checkbox"
+              checked={confirmProduction}
+              onChange={(e) => setConfirmProduction(e.target.checked)}
+              className="rounded border-border accent-primary"
+            />
+            <span>
+              Run every statement of this file on a <strong>Production</strong> connection, without
+              further checks.
+            </span>
+          </label>
+        )}
+
         {/* Progress Bar */}
         {progress && (
           <div className="rounded border border-border bg-background/60 p-3 space-y-1.5">
@@ -356,7 +391,11 @@ export function ImportExportModal() {
               <Button variant="ghost" onClick={close}>
                 Close
               </Button>
-              <Button variant="primary" onClick={handleStart}>
+              <Button
+                variant="primary"
+                onClick={handleStart}
+                disabled={target.mode === "sqlFile" && isProd && !confirmProduction}
+              >
                 <Play className="h-3.5 w-3.5" /> Start Streaming
               </Button>
             </>

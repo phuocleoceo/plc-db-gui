@@ -29,8 +29,8 @@
 use crate::tls::ensure_crypto_provider;
 use crate::{
     apply_page_structure, build_cell_inspector_payload, empty_query_result,
-    fetch_page_with_row_ids, full_cell_sql, group_cached_tables, row_id_page_sql, take_single_cell,
-    trim_page_sentinel, StructureCache,
+    fetch_page_with_row_ids, full_cell_sql, group_cached_tables, open_transaction_error,
+    row_id_page_sql, take_single_cell, tls::path_option, trim_page_sentinel, StructureCache,
 };
 use async_trait::async_trait;
 use oracle_rs::types::LobValue;
@@ -39,18 +39,19 @@ use plc_db_core::{
     CachedColumnMeta, CellInspectorPayload, CheckedStatement, ColumnDef, ColumnMeta,
     ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
     DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
-    HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RowLocator, SchemaCache, SchemaInfo,
-    SslMode, TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary,
-    TransactionState, TruncatedKind, UniqueConstraintDef,
+    HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RowBatch, RowBatcher, RowLocator,
+    SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind,
+    TableStructure, TableSummary, TransactionState, TruncatedKind, UniqueConstraintDef,
 };
 use plc_db_sql::{
     build_count_sql, build_oracle_select_page_sql_bound, build_select_page_sql_with_keyset,
     is_oracle_plsql_block, SqlDialect,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::sync::{mpsc, RwLock, RwLockReadGuard};
 use tokio_util::sync::CancellationToken;
 
 /// Rows per `fetch_more` round-trip (the protocol default is 100).
@@ -89,6 +90,7 @@ impl DbDriver for OracleDriver {
             config: config.clone(),
             read_only: config.read_only,
             auto_commit: config.auto_commit,
+            explicit_tx: AtomicBool::new(false),
             tx: Mutex::new(SessionTracker::default()),
             current_schema: Mutex::new(current_schema),
             session_user,
@@ -141,6 +143,14 @@ async fn open_connection(config: &ConnectionConfig) -> DbResult<Connection> {
         let mut tls = TlsConfig::new();
         if config.ssl.accept_invalid_certs {
             tls = tls.danger_accept_invalid_certs();
+        } else if let Some(ca) = path_option(&config.ssl.ca_cert_path) {
+            tls = tls.with_ca_cert(ca);
+        }
+        if let (Some(cert), Some(key)) = (
+            path_option(&config.ssl.client_cert_path),
+            path_option(&config.ssl.client_key_path),
+        ) {
+            tls = tls.with_client_cert(cert, key);
         }
         cfg = cfg.tls(TlsMode::Require).tls_config(tls);
     }
@@ -371,6 +381,8 @@ pub struct OracleSession {
     config: ConnectionConfig,
     read_only: bool,
     auto_commit: bool,
+    /// Between `begin_transaction` and `commit` / `rollback`: auto-commit is paused.
+    explicit_tx: AtomicBool,
     tx: Mutex<SessionTracker>,
     current_schema: Mutex<String>,
     /// Login user: its own objects are read through the cheaper USER_* views.
@@ -746,6 +758,11 @@ async fn fetch_rows(
 }
 
 impl OracleSession {
+    /// Whether each statement is committed right after it ran.
+    fn commits_each(&self) -> bool {
+        self.auto_commit && !self.explicit_tx.load(Ordering::Relaxed)
+    }
+
     fn resolve_schema(&self, schema: Option<&str>) -> String {
         schema
             .filter(|s| !s.is_empty())
@@ -942,7 +959,7 @@ impl OracleSession {
                         Some(cancel),
                     )
                     .await?;
-                if kind == StmtKind::QueryForUpdate && !self.auto_commit {
+                if kind == StmtKind::QueryForUpdate && !self.commits_each() {
                     self.mark_pending(1);
                 }
                 let rows = self
@@ -999,7 +1016,7 @@ impl OracleSession {
                             }
                         }
                     }
-                    _ if self.auto_commit => {
+                    _ if self.commits_each() => {
                         self.note_cursor();
                         conn.commit().await.map_err(conn_err(&conn))?;
                     }
@@ -1616,6 +1633,66 @@ impl DbSession for OracleSession {
             .map(|r| vec![r])
     }
 
+    async fn stream_statement(
+        &self,
+        sql: &str,
+        cancel: CancellationToken,
+        batch_rows: usize,
+        out: mpsc::Sender<RowBatch>,
+    ) -> DbResult<()> {
+        let (text, kind) = prepare_statement(sql);
+        if !matches!(kind, StmtKind::Query | StmtKind::QueryForUpdate) {
+            return Ok(());
+        }
+        self.maybe_recycle().await?;
+        let conn = self.live_conn().await?;
+        self.note_cursor();
+        let first = conn
+            .query_with_prefetch(&text, &[], FETCH_BATCH as u32)
+            .await
+            .map_err(conn_err(&conn))?;
+        if kind == StmtKind::QueryForUpdate && !self.commits_each() {
+            self.mark_pending(1);
+        }
+        let (columns, cursor_id) = (first.columns, first.cursor_id);
+        let (mut rows, mut more) = (first.rows, first.has_more_rows);
+        let mut batcher = RowBatcher::new(columns.iter().map(column_meta).collect(), batch_rows);
+        loop {
+            for row in self.convert_rows(&conn, rows, &columns, true).await? {
+                if let Some(batch) = batcher.push(row) {
+                    if out.send(batch).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            if !more {
+                break;
+            }
+            // Between round-trips only, like `fetch_rows`.
+            if cancel.is_cancelled() {
+                return Err(DbError::Cancelled);
+            }
+            let next = conn
+                .fetch_more(cursor_id, &columns, FETCH_BATCH as u32)
+                .await
+                .map_err(conn_err(&conn))?;
+            more = next.has_more_rows && !next.rows.is_empty();
+            rows = next.rows;
+        }
+        if let Some(batch) = batcher.finish() {
+            let _ = out.send(batch).await;
+        }
+        Ok(())
+    }
+
+    async fn begin_transaction(&self) -> DbResult<bool> {
+        if self.tx.lock().is_ok_and(|t| t.pending) {
+            return Err(open_transaction_error());
+        }
+        self.explicit_tx.store(true, Ordering::Relaxed);
+        Ok(true)
+    }
+
     /// Grid changesets / imports. In manual-commit mode the changes join the
     /// pending transaction (COMMIT / ROLLBACK from the UI); a failure rolls back
     /// only this batch, via a savepoint, keeping earlier pending work intact.
@@ -1666,7 +1743,7 @@ impl DbSession for OracleSession {
                 }
             }
         }
-        if self.auto_commit {
+        if self.commits_each() {
             self.note_cursor();
             conn.commit().await.map_err(&fail)?;
         } else {
@@ -1971,6 +2048,7 @@ impl DbSession for OracleSession {
             self.note_cursor();
             conn.commit().await.map_err(conn_err(&conn))?;
         }
+        self.explicit_tx.store(false, Ordering::Relaxed);
         self.clear_pending();
         self.maybe_recycle().await
     }
@@ -1983,6 +2061,7 @@ impl DbSession for OracleSession {
             self.note_cursor();
             conn.rollback().await.map_err(conn_err(&conn))?;
         }
+        self.explicit_tx.store(false, Ordering::Relaxed);
         self.clear_pending();
         self.maybe_recycle().await
     }

@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { useWorkspaceStore } from "./useWorkspaceStore";
 import type {
   DbValue,
   RowDelete,
@@ -37,6 +38,12 @@ export interface RowIdentityInfo {
   columnTypes: Record<string, string>;
 }
 
+/** One edited cell of an existing row, or of a new row when `clientRowId` is set. */
+export type CellEdit = { column: string; value: DbValue } & (
+  | { row: RowRef; clientRowId?: undefined }
+  | { row?: undefined; clientRowId: string }
+);
+
 interface ChangesetSnapshot {
   updatesByRow: Record<string, RowUpdate>;
   deletesByRow: Record<string, RowDelete>;
@@ -74,6 +81,8 @@ interface ChangesetStoreState {
 
   initTab: (tabId: string, schema: string | null, table: string, identity: RowIdentityInfo) => void;
   recordCellEdit: (tabId: string, row: RowRef, column: string, newValue: DbValue) => void;
+  /** Applies many edits as one store update and one undo step. */
+  recordCellEdits: (tabId: string, edits: CellEdit[]) => void;
   toggleDeleteRow: (tabId: string, row: RowRef) => void;
   revertRow: (tabId: string, row: RowRef) => void;
   /** "Apply to all N matching rows": the statement of this row must affect exactly `expected` rows. */
@@ -88,6 +97,8 @@ interface ChangesetStoreState {
   removeInsertedRow: (tabId: string, clientRowId: string) => void;
   undoLast: (tabId: string) => boolean;
   discardTab: (tabId: string) => void;
+  /** Forgets every tab that is not in `openTabIds`. */
+  retainTabs: (openTabIds: ReadonlySet<string>) => void;
   toTableChangeSet: (tabId: string) => TableChangeSet | null;
   getChangeCounts: (tabId: string) => { inserts: number; updates: number; deletes: number };
 }
@@ -132,28 +143,46 @@ export const useChangesetStore = create<ChangesetStoreState>((set, get) => ({
       };
     }),
 
-  recordCellEdit: (tabId, row, column, newValue) =>
+  recordCellEdit: (tabId, row, column, value) =>
+    get().recordCellEdits(tabId, [{ row, column, value }]),
+
+  recordCellEdits: (tabId, edits) =>
     set((state) => {
       const bucket = state.byTab[tabId];
-      if (!bucket) return state;
-      const existing = bucket.updatesByRow[row.rowKey];
+      if (!bucket || edits.length === 0) return state;
+      const updatesByRow = { ...bucket.updatesByRow };
+      const insertedValues = new Map<string, Record<string, DbValue>>();
+      for (const { row, clientRowId, column, value } of edits) {
+        if (!row) {
+          const values = insertedValues.get(clientRowId) ?? {};
+          values[column] = value;
+          insertedValues.set(clientRowId, values);
+          continue;
+        }
+        const existing = updatesByRow[row.rowKey];
+        updatesByRow[row.rowKey] = {
+          // Match values are captured at the row's FIRST edit (original values).
+          primaryKey: existing?.primaryKey ?? row.matchValues,
+          changes: { ...(existing?.changes ?? {}), [column]: value },
+          rowKey: row.rowKey,
+          rowLocator: existing?.rowLocator ?? row.rowLocator ?? null,
+          expectedRows: existing?.expectedRows ?? null,
+        };
+      }
       return {
         byTab: {
           ...state.byTab,
           [tabId]: {
             ...bucket,
             undoStack: pushUndo(bucket),
-            updatesByRow: {
-              ...bucket.updatesByRow,
-              [row.rowKey]: {
-                // Match values are captured at the row's FIRST edit (original values).
-                primaryKey: existing?.primaryKey ?? row.matchValues,
-                changes: { ...(existing?.changes ?? {}), [column]: newValue },
-                rowKey: row.rowKey,
-                rowLocator: existing?.rowLocator ?? row.rowLocator ?? null,
-                expectedRows: existing?.expectedRows ?? null,
-              },
-            },
+            updatesByRow,
+            inserts:
+              insertedValues.size === 0
+                ? bucket.inserts
+                : bucket.inserts.map((r) => {
+                    const values = insertedValues.get(r.clientRowId);
+                    return values ? { ...r, values: { ...r.values, ...values } } : r;
+                  }),
           },
         },
       };
@@ -249,24 +278,7 @@ export const useChangesetStore = create<ChangesetStoreState>((set, get) => ({
   },
 
   updateInsertedRowCell: (tabId, clientRowId, column, value) =>
-    set((state) => {
-      const bucket = state.byTab[tabId];
-      if (!bucket) return state;
-      return {
-        byTab: {
-          ...state.byTab,
-          [tabId]: {
-            ...bucket,
-            undoStack: pushUndo(bucket),
-            inserts: bucket.inserts.map((r) =>
-              r.clientRowId === clientRowId
-                ? { ...r, values: { ...r.values, [column]: value } }
-                : r,
-            ),
-          },
-        },
-      };
-    }),
+    get().recordCellEdits(tabId, [{ clientRowId, column, value }]),
 
   removeInsertedRow: (tabId, clientRowId) =>
     set((state) => {
@@ -321,6 +333,13 @@ export const useChangesetStore = create<ChangesetStoreState>((set, get) => ({
       };
     }),
 
+  retainTabs: (openTabIds) =>
+    set((state) => {
+      const entries = Object.entries(state.byTab);
+      const kept = entries.filter(([tabId]) => openTabIds.has(tabId));
+      return kept.length === entries.length ? state : { byTab: Object.fromEntries(kept) };
+    }),
+
   toTableChangeSet: (tabId) => {
     const bucket = get().byTab[tabId];
     if (!bucket) return null;
@@ -351,3 +370,10 @@ export const useChangesetStore = create<ChangesetStoreState>((set, get) => ({
     };
   },
 }));
+
+// Tabs close in many ways (tab bar, palette, disconnecting): drop their edits here.
+useWorkspaceStore.subscribe((state, prev) => {
+  if (state.tabs !== prev.tabs) {
+    useChangesetStore.getState().retainTabs(new Set(state.tabs.map((t) => t.id)));
+  }
+});

@@ -7,8 +7,6 @@
     "core:default",
     "core:webview:allow-set-webview-zoom",
     "dialog:default",
-    "clipboard-manager:allow-read-text",
-    "clipboard-manager:allow-write-text",
     "window-state:default"
   ]
 }

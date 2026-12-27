@@ -6,7 +6,22 @@ no-default-features = false
 
 [advisories]
 version = 2
-ignore = []
+# Nothing to upgrade to yet. Check again whenever one of the crates named is updated.
+ignore = [
+    # tiberius 0.12.3 (the latest) is built on rustls 0.21. SQL Server connections only.
+    { id = "RUSTSEC-2026-0346", reason = "rustls 0.21 through tiberius" },
+    { id = "RUSTSEC-2026-0349", reason = "rustls 0.21 through tiberius" },
+    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.101 through tiberius" },
+    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.101 through tiberius" },
+    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.101 through tiberius" },
+    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.101 through tiberius" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile unmaintained; through tiberius and testcontainers" },
+    # Unmaintained, without a known defect, and required by other crates.
+    { id = "RUSTSEC-2026-0543", reason = "chrono; through bson, tiberius, specta" },
+    { id = "RUSTSEC-2024-0436", reason = "paste; build-time macro of specta" },
+    # Tests only: unpacks nothing but our own container images.
+    { id = "RUSTSEC-2025-0111", reason = "tokio-tar through testcontainers" },
+]
 
 [licenses]
 version = 2

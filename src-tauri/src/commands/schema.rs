@@ -1,5 +1,6 @@
+use super::guard::ensure_writable;
 use crate::state::AppState;
-use plc_db_core::{CreateTableSpec, DbError, ErrorPayload, TableAlterSpec};
+use plc_db_core::{CreateTableSpec, ErrorPayload, TableAlterSpec};
 use plc_db_sql::{
     build_alter_table_sql, build_create_table_sql, build_drop_table_sql, build_truncate_sql,
     SqlDialect,
@@ -48,13 +49,7 @@ pub async fn apply_ddl_statements(
         .get_session(&session_id)
         .await
         .map_err(ErrorPayload::from)?;
-    if state
-        .is_session_read_only(&session_id)
-        .await
-        .map_err(ErrorPayload::from)?
-    {
-        return Err(DbError::ReadOnly.into());
-    }
+    ensure_writable(&state, &session_id).await?;
     let filtered: Vec<String> = statements
         .into_iter()
         .map(|s| s.trim().trim_end_matches(';').to_string())
@@ -78,13 +73,7 @@ pub async fn truncate_table(
         .get_session(&session_id)
         .await
         .map_err(ErrorPayload::from)?;
-    if state
-        .is_session_read_only(&session_id)
-        .await
-        .map_err(ErrorPayload::from)?
-    {
-        return Err(DbError::ReadOnly.into());
-    }
+    ensure_writable(&state, &session_id).await?;
     let dialect = SqlDialect::from(session.engine());
     let sql = build_truncate_sql(schema.as_deref(), &table, dialect);
     session
@@ -106,13 +95,7 @@ pub async fn drop_table(
         .get_session(&session_id)
         .await
         .map_err(ErrorPayload::from)?;
-    if state
-        .is_session_read_only(&session_id)
-        .await
-        .map_err(ErrorPayload::from)?
-    {
-        return Err(DbError::ReadOnly.into());
-    }
+    ensure_writable(&state, &session_id).await?;
     let dialect = SqlDialect::from(session.engine());
     let sql = build_drop_table_sql(schema.as_deref(), &table, dialect);
     session

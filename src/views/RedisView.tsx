@@ -25,6 +25,7 @@ import {
 import { isJsonContainerText, parseJson, tryCompactJson, tryFormatJson } from "../lib/json";
 import { useUiStore } from "../stores/useUiStore";
 import type { WorkspaceTab } from "../stores/useWorkspaceStore";
+import { errorText } from "../lib/format";
 
 function KeyTreeItem({
   node,
@@ -91,9 +92,6 @@ const VALUE_FORMAT_OPTIONS = [
   { value: "json", label: "JSON" },
 ];
 
-const errorText = (err: unknown) =>
-  typeof err === "object" && err && "message" in err ? String(err.message) : String(err);
-
 export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }) {
   const setStatusMessage = useUiStore((s) => s.setStatusMessage);
   const pushToast = useUiStore((s) => s.pushToast);
@@ -129,7 +127,7 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
       const nodes = await api.redisScanKeyTree(tab.sessionId, patternRef.current || "*", 500);
       if (seq === scanSeq.current) setTree(nodes);
     } catch (err) {
-      if (seq === scanSeq.current) setStatusMessage(`Redis scan failed: ${String(err)}`);
+      if (seq === scanSeq.current) setStatusMessage(`Redis scan failed: ${errorText(err)}`);
     } finally {
       if (seq === scanSeq.current) setScanning(false);
     }

@@ -374,7 +374,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
         pushToast({
           kind: "error",
           title: `Connection failed: ${conn.name}`,
-          detail: typeof err === "object" && err && "message" in err ? String(err.message) : String(err),
+          detail: errorText(err),
         });
       }
     },
@@ -468,7 +468,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
         sql: ddl,
       });
     } catch (err) {
-      pushToast({ kind: "error", title: `Failed to load DDL for ${table.name}`, detail: String(err) });
+      pushToast({ kind: "error", title: `Failed to load DDL for ${table.name}`, detail: errorText(err) });
     }
   };
 
@@ -503,7 +503,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
             pushToast({ kind: "success", title: `Truncated ${fullName}` });
           })
           .catch((err) => {
-            pushToast({ kind: "error", title: `Truncate failed: ${fullName}`, detail: String(err) });
+            pushToast({ kind: "error", title: `Truncate failed: ${fullName}`, detail: errorText(err) });
           });
       },
     });
@@ -540,7 +540,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
             pushToast({ kind: "success", title: `Dropped ${fullName}` });
           })
           .catch((err) => {
-            pushToast({ kind: "error", title: `Drop failed: ${fullName}`, detail: String(err) });
+            pushToast({ kind: "error", title: `Drop failed: ${fullName}`, detail: errorText(err) });
           });
       },
     });

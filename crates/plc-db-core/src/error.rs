@@ -14,6 +14,11 @@ pub enum DbError {
     #[error("SSH tunnel error: {0}")]
     SshTunnel(String),
 
+    /// The jump host presented a key that is not in `known_hosts`. Nothing was sent
+    /// to it; the UI shows the fingerprint and asks before trusting it.
+    #[error("Unknown SSH host key for {}:{} ({})", .0.host, .0.port, .0.fingerprint)]
+    SshHostKeyUnknown(Box<SshHostKeyInfo>),
+
     #[error("Query error{}: {message}", format_position(*line, *col))]
     QueryFailed {
         message: String,
@@ -117,6 +122,20 @@ impl From<serde_json::Error> for DbError {
     }
 }
 
+/// Key presented by an SSH server that is not trusted yet (JSON in the `detail`
+/// of an `SSH_HOST_KEY_UNKNOWN` error).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SshHostKeyInfo {
+    pub host: String,
+    pub port: u16,
+    pub key_type: String,
+    /// `SHA256:…`, as printed by `ssh-keygen -lf`.
+    pub fingerprint: String,
+    /// Base64 public key: what the user approves is exactly what gets stored.
+    pub public_key: String,
+}
+
 /// Structured details of an `AFFECTED_ROWS_MISMATCH` error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -144,33 +163,39 @@ pub struct ErrorPayload {
     pub affected_rows: Option<Box<AffectedRowsMismatchInfo>>,
 }
 
+impl ErrorPayload {
+    /// A payload with only a code and a message.
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            line: None,
+            col: None,
+            detail: None,
+            affected_rows: None,
+        }
+    }
+
+    pub fn with_detail(mut self, detail: Option<String>) -> Self {
+        self.detail = detail;
+        self
+    }
+}
+
 impl From<DbError> for ErrorPayload {
     fn from(err: DbError) -> Self {
         match err {
-            DbError::ConnectionFailed(message) => Self {
-                code: "CONNECTION_FAILED".into(),
-                message,
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
-            DbError::AuthFailed(message) => Self {
-                code: "AUTH_FAILED".into(),
-                message,
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
-            DbError::SshTunnel(message) => Self {
-                code: "SSH_TUNNEL".into(),
-                message,
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
+            DbError::ConnectionFailed(message) => Self::new("CONNECTION_FAILED", message),
+            DbError::AuthFailed(message) => Self::new("AUTH_FAILED", message),
+            DbError::SshTunnel(message) => Self::new("SSH_TUNNEL", message),
+            DbError::SshHostKeyUnknown(info) => {
+                let message = format!(
+                    "The SSH host {}:{} is not known yet. Its {} key fingerprint is {}.",
+                    info.host, info.port, info.key_type, info.fingerprint
+                );
+                Self::new("SSH_HOST_KEY_UNKNOWN", message)
+                    .with_detail(serde_json::to_string(&*info).ok())
+            }
             DbError::QueryFailed {
                 message,
                 line,
@@ -184,94 +209,22 @@ impl From<DbError> for ErrorPayload {
                 detail,
                 affected_rows: None,
             },
-            DbError::Cancelled => Self {
-                code: "CANCELLED".into(),
-                message: "Query was cancelled".into(),
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
-            DbError::SessionNotFound(id) => Self {
-                code: "SESSION_NOT_FOUND".into(),
-                message: format!("Session not found: {id}"),
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
-            DbError::ReadOnly => Self {
-                code: "READ_ONLY".into(),
-                message: "Connection is in read-only mode".into(),
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
-            DbError::Unsupported { engine, operation } => Self {
-                code: "UNSUPPORTED".into(),
-                message: format!("{operation} is not supported by {engine}"),
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
-            DbError::InvalidFilter(message) => Self {
-                code: "INVALID_FILTER".into(),
-                message,
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
-            DbError::InvalidConfig(message) => Self {
-                code: "INVALID_CONFIG".into(),
-                message,
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
-            DbError::InvalidChangeset(message) => Self {
-                code: "INVALID_CHANGESET".into(),
-                message,
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
-            DbError::Storage(message) => Self {
-                code: "STORAGE_ERROR".into(),
-                message,
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
-            DbError::Vault(message) => Self {
-                code: "VAULT_ERROR".into(),
-                message,
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
-            DbError::Io(message) => Self {
-                code: "IO_ERROR".into(),
-                message,
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
-            DbError::Internal(message) => Self {
-                code: "INTERNAL_ERROR".into(),
-                message,
-                line: None,
-                col: None,
-                detail: None,
-                affected_rows: None,
-            },
+            DbError::Cancelled => Self::new("CANCELLED", "Query was cancelled"),
+            DbError::SessionNotFound(id) => {
+                Self::new("SESSION_NOT_FOUND", format!("Session not found: {id}"))
+            }
+            DbError::ReadOnly => Self::new("READ_ONLY", "Connection is in read-only mode"),
+            DbError::Unsupported { engine, operation } => Self::new(
+                "UNSUPPORTED",
+                format!("{operation} is not supported by {engine}"),
+            ),
+            DbError::InvalidFilter(message) => Self::new("INVALID_FILTER", message),
+            DbError::InvalidConfig(message) => Self::new("INVALID_CONFIG", message),
+            DbError::InvalidChangeset(message) => Self::new("INVALID_CHANGESET", message),
+            DbError::Storage(message) => Self::new("STORAGE_ERROR", message),
+            DbError::Vault(message) => Self::new("VAULT_ERROR", message),
+            DbError::Io(message) => Self::new("IO_ERROR", message),
+            DbError::Internal(message) => Self::new("INTERNAL_ERROR", message),
             DbError::AffectedRowsMismatch {
                 statement_index,
                 row_key,

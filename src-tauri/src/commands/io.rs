@@ -1,5 +1,6 @@
-use crate::state::AppState;
-use plc_db_core::{DbError, ErrorPayload};
+use super::guard::{check_statements, ensure_writable};
+use crate::state::{blocking, AppState};
+use plc_db_core::{EnvironmentTag, ErrorPayload};
 use plc_db_io::{
     export_streaming, import_streaming, preview_import_file, run_sql_file_streaming, ExportRequest,
     ImportFormat, ImportPreview, ImportRequest, IoProgressEvent, SqlFileRunRequest,
@@ -14,11 +15,13 @@ pub async fn export_data(
     request: ExportRequest,
     on_progress: Channel<IoProgressEvent>,
 ) -> Result<IoProgressEvent, ErrorPayload> {
-    let session = state
-        .get_session(&request.session_id)
-        .await
-        .map_err(ErrorPayload::from)?;
-    let cancel = state.register_execution(&request.job_id).await;
+    if let Some(sql) = &request.custom_sql {
+        check_statements(&state, &request.session_id, &[sql], false).await?;
+    }
+    let session = state.get_session(&request.session_id).await?;
+    let cancel = state
+        .register_execution(&request.session_id, &request.job_id)
+        .await;
     let res = export_streaming(session, &request, cancel, |evt| {
         let _ = on_progress.send(evt);
     })
@@ -35,16 +38,8 @@ pub async fn preview_import(
     max_rows: Option<u32>,
 ) -> Result<ImportPreview, ErrorPayload> {
     let limit = max_rows.unwrap_or(20) as usize;
-    tokio::task::spawn_blocking(move || preview_import_file(&file_path, format, limit))
+    blocking(move || preview_import_file(&file_path, format, limit))
         .await
-        .map_err(|e| ErrorPayload {
-            code: "INTERNAL_ERROR".into(),
-            message: e.to_string(),
-            line: None,
-            col: None,
-            detail: None,
-            affected_rows: None,
-        })?
         .map_err(Into::into)
 }
 
@@ -55,18 +50,11 @@ pub async fn import_data(
     request: ImportRequest,
     on_progress: Channel<IoProgressEvent>,
 ) -> Result<IoProgressEvent, ErrorPayload> {
-    if state
-        .is_session_read_only(&request.session_id)
-        .await
-        .map_err(ErrorPayload::from)?
-    {
-        return Err(DbError::ReadOnly.into());
-    }
-    let session = state
-        .get_session(&request.session_id)
-        .await
-        .map_err(ErrorPayload::from)?;
-    let cancel = state.register_execution(&request.job_id).await;
+    ensure_writable(&state, &request.session_id).await?;
+    let session = state.open_job_session(&request.session_id).await?;
+    let cancel = state
+        .register_execution(&request.session_id, &request.job_id)
+        .await;
     let res = import_streaming(session, &request, cancel, |evt| {
         let _ = on_progress.send(evt);
     })
@@ -82,18 +70,20 @@ pub async fn run_sql_file(
     request: SqlFileRunRequest,
     on_progress: Channel<IoProgressEvent>,
 ) -> Result<IoProgressEvent, ErrorPayload> {
-    if state
-        .is_session_read_only(&request.session_id)
-        .await
-        .map_err(ErrorPayload::from)?
-    {
-        return Err(DbError::ReadOnly.into());
+    ensure_writable(&state, &request.session_id).await?;
+    // The file is only read while it runs, so its statements cannot be checked up
+    // front: on Production the user confirms the file as a whole.
+    let config = state.get_session_config(&request.session_id).await?;
+    if config.environment == EnvironmentTag::Prod && !request.confirm_production {
+        return Err(ErrorPayload::new(
+            "DANGEROUS_PROD_QUERY",
+            "Running a SQL file on a Production connection needs confirmation.",
+        ));
     }
-    let session = state
-        .get_session(&request.session_id)
-        .await
-        .map_err(ErrorPayload::from)?;
-    let cancel = state.register_execution(&request.job_id).await;
+    let session = state.get_session(&request.session_id).await?;
+    let cancel = state
+        .register_execution(&request.session_id, &request.job_id)
+        .await;
     let res = run_sql_file_streaming(session, &request, cancel, |evt| {
         let _ = on_progress.send(evt);
     })

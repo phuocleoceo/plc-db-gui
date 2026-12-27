@@ -3,12 +3,23 @@ pub mod state;
 
 use state::AppState;
 use tauri_specta::{collect_commands, Builder};
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+
+/// Daily log files kept on disk.
+const LOG_FILES_KEPT: usize = 14;
 
 fn init_logging(app_state: &AppState) {
     let log_dir = app_state.store.data_dir().join("logs");
     let _ = std::fs::create_dir_all(&log_dir);
-    let file_appender = tracing_appender::rolling::daily(log_dir, "plc-db-gui.log");
+    // Without a log file the app still runs (and logs to stderr).
+    let file_layer = RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix("plc-db-gui.log")
+        .max_log_files(LOG_FILES_KEPT)
+        .build(log_dir)
+        .ok()
+        .map(|file| fmt::layer().with_ansi(false).with_writer(file));
 
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,plc_db_gui=debug"));
@@ -16,7 +27,7 @@ fn init_logging(app_state: &AppState) {
     let _ = tracing_subscriber::registry()
         .with(env_filter)
         .with(fmt::layer().with_target(false))
-        .with(fmt::layer().with_ansi(false).with_writer(file_appender))
+        .with(file_layer)
         .try_init();
 }
 
@@ -30,6 +41,7 @@ pub fn build_specta() -> Builder<tauri::Wry> {
         commands::connections::save_folder,
         commands::connections::delete_folder,
         commands::connections::parse_uri,
+        commands::connections::trust_ssh_host_key,
         commands::connections::test_connection,
         commands::connections::connect_session,
         commands::connections::disconnect_session,
@@ -114,7 +126,6 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .plugin(tauri_plugin_clipboard_manager::init())
         .manage(app_state)
         .invoke_handler(specta_builder.invoke_handler())
         .run(tauri::generate_context!())

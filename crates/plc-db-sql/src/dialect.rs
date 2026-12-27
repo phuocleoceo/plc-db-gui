@@ -1,5 +1,5 @@
 use base64::Engine as _;
-use plc_db_core::{DatabaseEngine, DbValue};
+use plc_db_core::{DatabaseEngine, DbValue, SqlCopyStyle};
 
 /// SQL dialect abstraction handling identifier quoting, literal formatting,
 /// and pagination syntax across supported SQL engines.
@@ -26,6 +26,15 @@ impl From<DatabaseEngine> for SqlDialect {
             DatabaseEngine::ClickHouse => Self::ClickHouse,
             DatabaseEngine::Redis | DatabaseEngine::MongoDb => Self::Postgres,
         }
+    }
+}
+
+/// Quoting used by "Copy as SQL" for results of `engine`.
+pub fn sql_copy_style(engine: DatabaseEngine) -> SqlCopyStyle {
+    SqlCopyStyle {
+        quote_ident: |engine, name| SqlDialect::from(engine).quote_ident(name),
+        literal: |engine, value| SqlDialect::from(engine).format_literal(value),
+        engine,
     }
 }
 

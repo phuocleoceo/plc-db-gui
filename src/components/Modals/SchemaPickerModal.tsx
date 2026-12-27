@@ -5,6 +5,7 @@ import type { ActiveSessionInfo, ConnectionConfig, SchemaInfo } from "../../lib/
 import { useConnectionStore } from "../../stores/useConnectionStore";
 import { useSchemaStore } from "../../stores/useSchemaStore";
 import { Button, Input, ModalDialog } from "../ui/primitives";
+import { errorText } from "../../lib/format";
 
 export interface SchemaPickerTarget {
   conn: ConnectionConfig;
@@ -104,7 +105,7 @@ function SchemaPickerBody({
       await saveConnection({ ...latest, visibleSchemas: showAll ? null : chosen });
     } catch (err) {
       setError(
-        typeof err === "object" && err && "message" in err ? String(err.message) : String(err),
+        errorText(err),
       );
       setSaving(false);
       return;

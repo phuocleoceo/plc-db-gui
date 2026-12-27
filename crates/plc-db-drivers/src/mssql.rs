@@ -1,6 +1,7 @@
 use crate::{
-    apply_page_structure, build_cell_inspector_payload, empty_query_result, full_cell_sql,
-    group_cached_tables, take_single_cell, trim_page_sentinel, StructureCache,
+    apply_page_structure, build_cell_inspector_payload, build_insert_batches, empty_query_result,
+    full_cell_sql, group_cached_tables, open_transaction_error, take_single_cell, tls::path_option,
+    trim_page_sentinel, StructureCache,
 };
 use async_trait::async_trait;
 use futures::TryStreamExt;
@@ -8,8 +9,9 @@ use plc_db_core::{
     CachedColumnMeta, CellInspectorPayload, CheckedStatement, ColumnDef, ColumnMeta,
     ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
     DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
-    PrimaryKeyDef, QueryResult, RowLocator, SchemaCache, SchemaInfo, SslMode, TableCountResult,
-    TableDataRequest, TableKind, TableStructure, TableSummary, LARGE_CELL_PREVIEW_BYTES,
+    PrimaryKeyDef, QueryResult, RowBatch, RowBatcher, RowLocator, SchemaCache, SchemaInfo, SslMode,
+    TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary,
+    LARGE_CELL_PREVIEW_BYTES,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset,
@@ -24,7 +26,7 @@ use tiberius::{
     AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem, QueryStream, Row,
 };
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{mpsc, Mutex, MutexGuard};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 
@@ -118,6 +120,12 @@ async fn clear_rowcount(
 }
 
 impl MssqlSession {
+    /// Rolls a failed batch back, remembering whether the user's transaction survived.
+    async fn undo(&self, client: &mut TdsClient, scope: TxScope) {
+        let open = rollback_scope(client, scope).await;
+        self.in_transaction.store(open, Ordering::Relaxed);
+    }
+
     /// Runs user / grid SQL, streaming at most `max_rows + 1` rows per result set.
     ///
     /// With `cap_selects`, a plain read-only SELECT runs under
@@ -445,11 +453,76 @@ async fn execute_counted(client: &mut TdsClient, sql: &str) -> DbResult<u64> {
     Ok(u64::try_from(count).unwrap_or(0))
 }
 
-/// `ROLLBACK TRANSACTION`, draining the response so the connection stays usable.
-async fn rollback_quietly(client: &mut TdsClient) {
-    if let Ok(stream) = client.simple_query("ROLLBACK TRANSACTION").await {
-        let _ = stream.into_results().await;
+/// Runs a batch whose rows do not matter, draining the response so the connection
+/// stays usable.
+async fn run_quietly(client: &mut TdsClient, sql: &str) -> DbResult<()> {
+    client
+        .simple_query(sql)
+        .await
+        .map_err(map_tds_err)?
+        .into_results()
+        .await
+        .map_err(map_tds_err)?;
+    Ok(())
+}
+
+/// Transaction around a batch of changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TxScope {
+    Own,
+    /// A savepoint in the transaction the user has open. A plain `ROLLBACK` would
+    /// undo that whole transaction, whatever the nesting level.
+    Savepoint,
+}
+
+async fn begin_scope(client: &mut TdsClient) -> DbResult<TxScope> {
+    let rows = client
+        .simple_query(
+            "DECLARE @open INT = @@TRANCOUNT; \
+             IF @open > 0 SAVE TRANSACTION plc_batch; ELSE BEGIN TRANSACTION; \
+             SELECT @open",
+        )
+        .await
+        .map_err(map_tds_err)?
+        .into_first_result()
+        .await
+        .map_err(map_tds_err)?;
+    let open = rows.first().and_then(|r| r.get::<i32, _>(0)).unwrap_or(0);
+    Ok(if open > 0 {
+        TxScope::Savepoint
+    } else {
+        TxScope::Own
+    })
+}
+
+async fn commit_scope(client: &mut TdsClient, scope: TxScope) -> DbResult<()> {
+    match scope {
+        TxScope::Own => run_quietly(client, "COMMIT TRANSACTION").await,
+        TxScope::Savepoint => Ok(()),
     }
+}
+
+/// Returns whether a transaction is still open afterwards.
+async fn rollback_scope(client: &mut TdsClient, scope: TxScope) -> bool {
+    let sql = match scope {
+        TxScope::Own => "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION; SELECT @@TRANCOUNT",
+        // An error that dooms the transaction (XACT_STATE -1) leaves nothing to
+        // save: only a full rollback is allowed then.
+        TxScope::Savepoint => {
+            "IF XACT_STATE() = -1 ROLLBACK TRANSACTION; \
+             ELSE IF XACT_STATE() = 1 ROLLBACK TRANSACTION plc_batch; \
+             SELECT @@TRANCOUNT"
+        }
+    };
+    let open = async {
+        let rows = client.simple_query(sql).await?.into_first_result().await?;
+        Ok::<_, tiberius::error::Error>(rows.first().and_then(|r| r.get::<i32, _>(0)))
+    };
+    // Unknown after an error: assume nothing changed.
+    open.await
+        .ok()
+        .flatten()
+        .map_or(scope == TxScope::Savepoint, |count| count > 0)
 }
 
 /// Anything that is not a plain read may change table structure.
@@ -481,6 +554,8 @@ impl DbDriver for MssqlDriver {
         }
         if config.ssl.accept_invalid_certs {
             tds.trust_cert();
+        } else if let Some(ca) = path_option(&config.ssl.ca_cert_path) {
+            tds.trust_cert_ca(ca);
         }
 
         let client = open_client(tds.clone()).await?;
@@ -965,10 +1040,88 @@ impl DbSession for MssqlSession {
         self.run_statement(sql, cancel, limits, true).await
     }
 
+    async fn stream_statement(
+        &self,
+        sql: &str,
+        cancel: CancellationToken,
+        batch_rows: usize,
+        out: mpsc::Sender<RowBatch>,
+    ) -> DbResult<()> {
+        let mut guard = self.lock_client().await?;
+        let discardable = self.can_discard_connection();
+        let client = live(&mut guard)?;
+        let work = async {
+            let mut stream = client.simple_query(sql).await.map_err(map_tds_err)?;
+            // Only the first result set is sent; the rest is read and dropped.
+            let mut batcher: Option<RowBatcher> = None;
+            let mut done = false;
+            while let Some(item) = stream.try_next().await.map_err(map_tds_err)? {
+                match item {
+                    QueryItem::Metadata(meta) if batcher.is_none() && !done => {
+                        batcher = Some(RowBatcher::new(column_metas(meta.columns()), batch_rows));
+                    }
+                    QueryItem::Metadata(_) => {
+                        done = true;
+                    }
+                    QueryItem::Row(row) if !done => {
+                        let full = batcher
+                            .get_or_insert_with(|| {
+                                RowBatcher::new(column_metas(row.columns()), batch_rows)
+                            })
+                            .push(row_to_values(row, false));
+                        if let Some(batch) = full {
+                            if out.send(batch).await.is_err() {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    QueryItem::Row(_) => {}
+                }
+            }
+            if let Some(batch) = batcher.and_then(RowBatcher::finish) {
+                let _ = out.send(batch).await;
+            }
+            Ok::<bool, DbError>(true)
+        };
+        let result = tokio::select! {
+            _ = cancel.cancelled() => Err(DbError::Cancelled),
+            res = work => res,
+        };
+        // Unread rows are left on the wire: see `can_discard_connection`.
+        if discardable && matches!(result, Ok(false) | Err(DbError::Cancelled)) {
+            *guard = None;
+        }
+        result.map(|_| ())
+    }
+
+    async fn begin_transaction(&self) -> DbResult<bool> {
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
+        if begin_scope(client).await? == TxScope::Savepoint {
+            return Err(open_transaction_error());
+        }
+        self.in_transaction.store(true, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    async fn commit(&self) -> DbResult<()> {
+        let mut guard = self.lock_client().await?;
+        run_quietly(live(&mut guard)?, "COMMIT TRANSACTION").await?;
+        self.in_transaction.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn rollback(&self) -> DbResult<()> {
+        let mut guard = self.lock_client().await?;
+        rollback_scope(live(&mut guard)?, TxScope::Own).await;
+        self.in_transaction.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
     async fn execute_checked_transaction(
         &self,
         statements: &[CheckedStatement],
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> DbResult<u64> {
         if self.read_only {
             return Err(DbError::ReadOnly);
@@ -976,16 +1129,15 @@ impl DbSession for MssqlSession {
         self.structure_cache.clear();
         let mut guard = self.lock_client().await?;
         let client = live(&mut guard)?;
-        client
-            .simple_query("BEGIN TRANSACTION")
-            .await
-            .map_err(map_tds_err)?
-            .into_results()
-            .await
-            .map_err(map_tds_err)?;
+        let scope = begin_scope(client).await?;
 
         let mut total = 0u64;
         for (idx, stmt) in statements.iter().enumerate() {
+            // Between statements only: tiberius cannot interrupt a running one.
+            if cancel.is_cancelled() {
+                self.undo(client, scope).await;
+                return Err(DbError::Cancelled);
+            }
             let outcome = match stmt.expected_rows {
                 Some(_) => execute_counted(client, &stmt.sql).await,
                 None => client
@@ -997,7 +1149,7 @@ impl DbSession for MssqlSession {
             match outcome {
                 Ok(n) => {
                     if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
-                        rollback_quietly(client).await;
+                        self.undo(client, scope).await;
                         return Err(DbError::affected_rows_mismatch(
                             idx,
                             stmt.row_key.clone(),
@@ -1009,18 +1161,12 @@ impl DbSession for MssqlSession {
                     total += n;
                 }
                 Err(err) => {
-                    rollback_quietly(client).await;
+                    self.undo(client, scope).await;
                     return Err(err);
                 }
             }
         }
-        client
-            .simple_query("COMMIT TRANSACTION")
-            .await
-            .map_err(map_tds_err)?
-            .into_results()
-            .await
-            .map_err(map_tds_err)?;
+        commit_scope(client, scope).await?;
         Ok(total)
     }
 
@@ -1044,17 +1190,7 @@ impl DbSession for MssqlSession {
         let cols: Vec<String> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
         let prefix = format!("INSERT INTO {target} ({}) VALUES ", cols.join(", "));
         // MSSQL supports up to 1000 row constructors per INSERT statement
-        let mut statements = Vec::new();
-        for chunk in rows.chunks(500) {
-            let tuples: Vec<String> = chunk
-                .iter()
-                .map(|r| {
-                    let vals: Vec<String> = r.iter().map(|v| dialect.format_literal(v)).collect();
-                    format!("({})", vals.join(", "))
-                })
-                .collect();
-            statements.push(format!("{prefix}{}", tuples.join(", ")));
-        }
+        let statements = build_insert_batches(&prefix, rows, 500, dialect);
         if use_transaction {
             self.execute_transaction(&statements, cancel).await
         } else {
@@ -1062,6 +1198,9 @@ impl DbSession for MssqlSession {
             let client = live(&mut guard)?;
             let mut total = 0u64;
             for stmt in &statements {
+                if cancel.is_cancelled() {
+                    return Err(DbError::Cancelled);
+                }
                 let res = client.execute(stmt, &[]).await.map_err(map_tds_err)?;
                 total += res.total();
             }
@@ -1185,7 +1324,9 @@ impl DbSession for MssqlSession {
                 .await
                 .map_err(map_tds_err)?;
             let stream = client
-                .simple_query(&format!("SET LOCK_TIMEOUT {timeout_clamped}; {count_sql}"))
+                .simple_query(&format!(
+                    "SET LOCK_TIMEOUT {timeout_clamped}; {count_sql}; SET LOCK_TIMEOUT -1"
+                ))
                 .await
                 .map_err(map_tds_err)?;
             let rows = stream.into_first_result().await.map_err(map_tds_err)?;

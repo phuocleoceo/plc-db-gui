@@ -1,15 +1,15 @@
+use super::guard::{check_statements, ensure_writable};
 use crate::state::AppState;
 use chrono::Utc;
 use plc_db_core::{
     CellInspectorPayload, CellRange, ColumnFilter, CopyFormat, CountMode, DangerCheckResult,
-    DbError, EnvironmentTag, ErrorPayload, ExecuteScriptRequest, ExplainResult, FetchLimits,
-    MongoDocumentsPage, MongoQueryRequest, QueryExecutionEvent, QueryExecutionMode,
-    QueryHistoryEntry, QueryResult, RedisValuePayload, ResultRowsPage, RowLocator,
-    TableCountResult, TableDataRequest,
+    DbError, ErrorPayload, ExecuteScriptRequest, ExplainResult, FetchLimits, MongoDocumentsPage,
+    MongoQueryRequest, QueryExecutionEvent, QueryExecutionMode, QueryHistoryEntry, QueryResult,
+    RedisValuePayload, ResultRowsPage, RowLocator, TableCountResult, TableDataRequest,
 };
 use plc_db_sql::{
-    build_order_by_clause, build_where_clause, check_dangerous_sql, format_sql,
-    is_read_only_sql_statement, is_repeatable_read, split_sql_statements, statement_at_cursor,
+    build_order_by_clause, build_where_clause, check_dangerous_sql, format_sql, is_repeatable_read,
+    split_sql_statements, sql_copy_style, statement_at_cursor,
     validate_filter_expression as validate_filter_expr_sql, FilterValidationResult, SqlDialect,
     SqlStatementSpan,
 };
@@ -35,10 +35,6 @@ pub async fn execute_script(
         .map_err(ErrorPayload::from)?;
     let config = state
         .get_session_config(&request.session_id)
-        .await
-        .map_err(ErrorPayload::from)?;
-    let is_read_only = state
-        .is_session_read_only(&request.session_id)
         .await
         .map_err(ErrorPayload::from)?;
     let dialect = SqlDialect::from(session.engine());
@@ -74,41 +70,18 @@ pub async fn execute_script(
         return Ok(());
     }
 
-    // Read-Only enforcement in Rust (cannot be bypassed by UI or leading SQL comments, U-03)
-    if is_read_only && session.engine().is_sql() {
-        for span in &spans {
-            if !is_read_only_sql_statement(&span.sql) {
-                return Err(DbError::ReadOnly.into());
-            }
-        }
-    }
+    let statements: Vec<&str> = spans.iter().map(|s| s.sql.as_str()).collect();
+    check_statements(
+        &state,
+        &request.session_id,
+        &statements,
+        request.confirm_dangerous,
+    )
+    .await?;
 
-    // Server-side Production safety guard (defense-in-depth alongside UI pre-check, U-03)
-    if session.engine().is_sql()
-        && config.environment == EnvironmentTag::Prod
-        && !request.confirm_dangerous
-    {
-        let joined = spans
-            .iter()
-            .map(|s| s.sql.as_str())
-            .collect::<Vec<_>>()
-            .join(";\n");
-        let check = check_dangerous_sql(&joined, dialect);
-        if check.is_dangerous {
-            return Err(ErrorPayload {
-                code: "DANGEROUS_PROD_QUERY".into(),
-                message:
-                    "Destructive query detected on Production connection; confirmation required."
-                        .into(),
-                line: check.warnings.first().map(|w| w.line),
-                col: None,
-                detail: serde_json::to_string(&check.warnings).ok(),
-                affected_rows: None,
-            });
-        }
-    }
-
-    let cancel = state.register_execution(&request.execution_id).await;
+    let cancel = state
+        .register_execution(&request.session_id, &request.execution_id)
+        .await;
     let total_start = Instant::now();
     let mut executed_count = 0u32;
     let mut was_cancelled = false;
@@ -192,7 +165,7 @@ pub async fn execute_script(
                     }
                 }
 
-                let _ = state.store.record_history(&QueryHistoryEntry {
+                state.record_history(QueryHistoryEntry {
                     id: Uuid::new_v4().to_string(),
                     connection_id: config.id.clone(),
                     connection_name: config.name.clone(),
@@ -236,7 +209,7 @@ pub async fn execute_script(
                     line: mapped_line,
                     col: mapped_col,
                 });
-                let _ = state.store.record_history(&QueryHistoryEntry {
+                state.record_history(QueryHistoryEntry {
                     id: Uuid::new_v4().to_string(),
                     connection_id: config.id.clone(),
                     connection_name: config.name.clone(),
@@ -304,15 +277,12 @@ pub async fn fetch_more_result_rows(
         )
     };
 
-    let sql = source_sql.ok_or_else(|| ErrorPayload {
-        code: "INVALID_STATE".into(),
-        message: "Cannot load more rows: this statement may modify data, and loading more \
-                  would run it again. Raise the row limit before running it instead."
-            .into(),
-        line: None,
-        col: None,
-        detail: None,
-        affected_rows: None,
+    let sql = source_sql.ok_or_else(|| {
+        ErrorPayload::new(
+            "INVALID_STATE",
+            "Cannot load more rows: this statement may modify data, and loading more \
+                  would run it again. Raise the row limit before running it instead.",
+        )
     })?;
 
     let session = state
@@ -321,7 +291,7 @@ pub async fn fetch_more_result_rows(
         .map_err(ErrorPayload::from)?;
     let new_limit = (current_loaded as u32).saturating_add(additional_rows.clamp(100, 100_000));
     // Cancellable through `cancel_execution(result_id)`.
-    let cancel = state.register_execution(&result_id).await;
+    let cancel = state.register_execution(&session_id, &result_id).await;
     let fetched = session
         .execute_statement(
             &sql,
@@ -335,14 +305,9 @@ pub async fn fetch_more_result_rows(
     state.unregister_execution(&result_id).await;
     let mut sets = fetched.map_err(ErrorPayload::from)?;
 
-    let rs = sets.pop().ok_or_else(|| ErrorPayload {
-        code: "QUERY_FAILED".into(),
-        message: "Query returned no result set".into(),
-        line: None,
-        col: None,
-        detail: None,
-        affected_rows: None,
-    })?;
+    let rs = sets
+        .pop()
+        .ok_or_else(|| ErrorPayload::new("QUERY_FAILED", "Query returned no result set"))?;
 
     // Re-buffering spills rows to a temp file: do it on a blocking thread.
     tokio::task::spawn_blocking(move || {
@@ -380,9 +345,18 @@ pub async fn copy_result_range(
     format: CopyFormat,
     table_name: Option<String>,
 ) -> Result<String, ErrorPayload> {
+    let handle = state.result_store.get_buffer_handle(&result_id).await?;
+    let session_id = handle.lock().await.session_id.clone();
+    let engine = state.get_session_config(&session_id).await?.engine;
     state
         .result_store
-        .copy_ranges(&result_id, &ranges, format, table_name.as_deref())
+        .copy_ranges(
+            &result_id,
+            &ranges,
+            format,
+            table_name.as_deref(),
+            sql_copy_style(engine),
+        )
         .await
         .map_err(Into::into)
 }
@@ -410,7 +384,7 @@ pub async fn query_table_page(
     }
     let order_by = build_order_by_clause(&request.sorts, dialect);
 
-    let cancel = state.register_execution(&execution_id).await;
+    let cancel = state.register_execution(&session_id, &execution_id).await;
     let res = session
         .query_table_page(
             &request,
@@ -479,11 +453,14 @@ pub async fn explain_query(
     execution_id: String,
     sql: String,
 ) -> Result<ExplainResult, ErrorPayload> {
+    // `EXPLAIN` is put in front of this text, which could go on with `ANALYZE` or a
+    // second statement: a read-only connection only explains reads.
+    check_statements(&state, &session_id, &[&sql], true).await?;
     let session = state
         .get_session(&session_id)
         .await
         .map_err(ErrorPayload::from)?;
-    let cancel = state.register_execution(&execution_id).await;
+    let cancel = state.register_execution(&session_id, &execution_id).await;
     let res = session.explain(&sql, cancel).await;
     state.unregister_execution(&execution_id).await;
     res.map_err(Into::into)
@@ -539,13 +516,7 @@ pub async fn redis_set_key(
     value: RedisValuePayload,
     ttl_seconds: Option<i64>,
 ) -> Result<(), ErrorPayload> {
-    if state
-        .is_session_read_only(&session_id)
-        .await
-        .map_err(ErrorPayload::from)?
-    {
-        return Err(DbError::ReadOnly.into());
-    }
+    ensure_writable(&state, &session_id).await?;
     let session = state
         .get_session(&session_id)
         .await
@@ -563,13 +534,7 @@ pub async fn redis_delete_key(
     session_id: String,
     key: String,
 ) -> Result<u64, ErrorPayload> {
-    if state
-        .is_session_read_only(&session_id)
-        .await
-        .map_err(ErrorPayload::from)?
-    {
-        return Err(DbError::ReadOnly.into());
-    }
+    ensure_writable(&state, &session_id).await?;
     let session = state
         .get_session(&session_id)
         .await
@@ -603,13 +568,7 @@ pub async fn mongo_insert_document(
     collection: String,
     document_json: String,
 ) -> Result<String, ErrorPayload> {
-    if state
-        .is_session_read_only(&session_id)
-        .await
-        .map_err(ErrorPayload::from)?
-    {
-        return Err(DbError::ReadOnly.into());
-    }
+    ensure_writable(&state, &session_id).await?;
     let session = state
         .get_session(&session_id)
         .await
@@ -630,13 +589,7 @@ pub async fn mongo_replace_document(
     id_json: String,
     document_json: String,
 ) -> Result<u64, ErrorPayload> {
-    if state
-        .is_session_read_only(&session_id)
-        .await
-        .map_err(ErrorPayload::from)?
-    {
-        return Err(DbError::ReadOnly.into());
-    }
+    ensure_writable(&state, &session_id).await?;
     let session = state
         .get_session(&session_id)
         .await
@@ -656,13 +609,7 @@ pub async fn mongo_delete_document(
     collection: String,
     id_json: String,
 ) -> Result<u64, ErrorPayload> {
-    if state
-        .is_session_read_only(&session_id)
-        .await
-        .map_err(ErrorPayload::from)?
-    {
-        return Err(DbError::ReadOnly.into());
-    }
+    ensure_writable(&state, &session_id).await?;
     let session = state
         .get_session(&session_id)
         .await

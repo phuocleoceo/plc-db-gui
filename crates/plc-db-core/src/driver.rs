@@ -3,7 +3,7 @@ use crate::{
     connection::{ConnectionConfig, ConnectionTestResult, DatabaseEngine},
     error::{DbError, DbResult},
     query::{
-        ExplainResult, FetchLimits, QueryResult, TableCountResult, TableDataRequest,
+        ColumnMeta, ExplainResult, FetchLimits, QueryResult, TableCountResult, TableDataRequest,
         TransactionState,
     },
     schema::{
@@ -16,7 +16,63 @@ use crate::{
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+/// Approximate size at which a streamed batch is sent even if it holds fewer rows
+/// than asked for, so wide rows (documents, blobs) do not pile up in memory.
+const STREAM_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// One batch of a streamed result set. The first batch is always sent, even when
+/// the result has no rows, so the receiver learns the columns.
+#[derive(Debug, Clone)]
+pub struct RowBatch {
+    pub columns: Arc<Vec<ColumnMeta>>,
+    pub rows: Vec<Vec<DbValue>>,
+}
+
+/// Groups the rows of a result set into [`RowBatch`]es bounded by row count and size.
+pub struct RowBatcher {
+    columns: Arc<Vec<ColumnMeta>>,
+    rows: Vec<Vec<DbValue>>,
+    bytes: usize,
+    batch_rows: usize,
+    sent: bool,
+}
+
+impl RowBatcher {
+    pub fn new(columns: Vec<ColumnMeta>, batch_rows: usize) -> Self {
+        Self {
+            columns: Arc::new(columns),
+            rows: Vec::new(),
+            bytes: 0,
+            batch_rows: batch_rows.max(1),
+            sent: false,
+        }
+    }
+
+    /// Adds a row; returns a batch once one is full.
+    pub fn push(&mut self, row: Vec<DbValue>) -> Option<RowBatch> {
+        self.bytes += row.iter().map(DbValue::approx_bytes).sum::<usize>();
+        self.rows.push(row);
+        (self.rows.len() >= self.batch_rows || self.bytes >= STREAM_BATCH_BYTES)
+            .then(|| self.take())
+    }
+
+    /// The remaining rows, or the empty first batch of a result without rows.
+    pub fn finish(mut self) -> Option<RowBatch> {
+        (!self.rows.is_empty() || !self.sent).then(|| self.take())
+    }
+
+    fn take(&mut self) -> RowBatch {
+        self.sent = true;
+        self.bytes = 0;
+        RowBatch {
+            columns: Arc::clone(&self.columns),
+            rows: std::mem::take(&mut self.rows),
+        }
+    }
+}
 
 /// Factory trait implemented by each database engine driver.
 #[async_trait]
@@ -125,6 +181,65 @@ pub trait DbSession: Send + Sync {
         cancel: CancellationToken,
         limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>>;
+
+    /// Runs one query and sends its rows (complete values) through `out` in batches
+    /// of at most `batch_rows`, so exporting a large result needs constant memory.
+    /// Stops early, without an error, when the receiver is dropped.
+    ///
+    /// By default the whole result is fetched first; SQL drivers override this.
+    async fn stream_statement(
+        &self,
+        sql: &str,
+        cancel: CancellationToken,
+        batch_rows: usize,
+        out: mpsc::Sender<RowBatch>,
+    ) -> DbResult<()> {
+        let full = FetchLimits {
+            max_rows: None,
+            full_values: true,
+        };
+        let Some(result) = self.execute_statement(sql, cancel, full).await?.pop() else {
+            return Ok(());
+        };
+        if result.columns.is_empty() {
+            return Ok(());
+        }
+        let mut batcher = RowBatcher::new(result.columns, batch_rows);
+        for row in result.rows {
+            if let Some(batch) = batcher.push(row) {
+                if out.send(batch).await.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(batch) = batcher.finish() {
+            let _ = out.send(batch).await;
+        }
+        Ok(())
+    }
+
+    /// Sends every document of a collection (complete values) through `out`, one
+    /// column per top-level field used anywhere in it (document databases).
+    async fn stream_collection(
+        &self,
+        _schema: Option<&str>,
+        _collection: &str,
+        _cancel: CancellationToken,
+        _batch_rows: usize,
+        _out: mpsc::Sender<RowBatch>,
+    ) -> DbResult<()> {
+        Err(DbError::Unsupported {
+            engine: self.engine().display_name().into(),
+            operation: "Exporting a collection".into(),
+        })
+    }
+
+    /// Opens a transaction that spans several calls (an all-or-nothing import) and
+    /// is ended with [`DbSession::commit`] / [`DbSession::rollback`]. `Ok(false)`:
+    /// the engine cannot do that, so every batch commits on its own.
+    async fn begin_transaction(&self) -> DbResult<bool> {
+        Ok(false)
+    }
 
     /// Executes a sequence of SQL statements atomically inside a single transaction.
     ///

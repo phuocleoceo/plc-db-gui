@@ -218,7 +218,7 @@ export const useSchemaStore = create<SchemaStoreState>((set, get) => ({
             useUiStore.getState().pushToast({
               kind: "warning",
               title: "Schema metadata loaded partially",
-              detail: String(err),
+              detail: errorText(err),
             });
             return null;
           });

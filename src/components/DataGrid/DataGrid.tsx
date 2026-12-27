@@ -17,6 +17,7 @@ import {
   type ColumnMeta,
   type ColumnSort,
   type CopyFormat,
+  type DatabaseEngine,
   type DbValue,
   type RowIdentityMode,
   type RowInsert,
@@ -27,9 +28,10 @@ import {
   formatDbValue,
   formatGridSelection,
   parseEditedCellValue,
+  errorText,
 } from "../../lib/format";
 import { isModKey } from "../../lib/shortcuts";
-import { serializePk, type RowRef } from "../../stores/useChangesetStore";
+import { serializePk, type CellEdit, type RowRef } from "../../stores/useChangesetStore";
 import { useUiStore } from "../../stores/useUiStore";
 import type { InspectedCellTarget } from "./CellInspector";
 import { buildColumnPrefixLayout, computeAutoColumnWidths } from "./columnSizing";
@@ -66,6 +68,8 @@ const COPY_FORMAT_OPTIONS: { value: CopyFormat; label: string }[] = [
 
 interface DataGridProps {
   tableName?: string;
+  /** Decides quoting and literals of "Copy as SQL". */
+  engine: DatabaseEngine;
   columns: ColumnMeta[];
   rows: DbValue[][];
   /** Optional Rust `ResultStore` handle for windowed virtual scrolling over huge query results (U-02). */
@@ -85,6 +89,8 @@ interface DataGridProps {
   onToggleSort?: (column: string, multi: boolean) => void;
   onEditCell?: (row: RowRef, column: string, newValue: DbValue) => void;
   onEditInsertedCell?: (clientRowId: string, column: string, newValue: DbValue) => void;
+  /** Several cells changed at once (Set NULL on a selection): one undo step. */
+  onEditCells?: (edits: CellEdit[]) => void;
   onToggleDeleteRow?: (row: RowRef) => void;
   onRevertRow?: (row: RowRef) => void;
   onRemoveInsertedRow?: (clientRowId: string) => void;
@@ -236,6 +242,7 @@ const GridCell = React.memo(function GridCell({
 /** Memoized so parent re-renders (e.g. typing in the SQL editor) don't re-render the grid. */
 export const DataGrid = React.memo(function DataGrid({
   tableName = "result",
+  engine,
   columns,
   rows,
   resultId,
@@ -250,6 +257,7 @@ export const DataGrid = React.memo(function DataGrid({
   onToggleSort,
   onEditCell,
   onEditInsertedCell,
+  onEditCells,
   onToggleDeleteRow,
   onRevertRow,
   onRemoveInsertedRow,
@@ -274,7 +282,7 @@ export const DataGrid = React.memo(function DataGrid({
   const totalDisplayRows = insertedRows.length + existingRowCount;
 
   // U-02: LRU windowed row cache over Rust ResultStore
-  const { getRow, ensureRangeLoaded } = useResultPages(
+  const { getRow, ensureRangeLoaded, loadError, retry } = useResultPages(
     resultId,
     rows,
     existingRowCount,
@@ -331,7 +339,10 @@ export const DataGrid = React.memo(function DataGrid({
   );
 
   // U-08: key cache per row array so `serializePk` (JSON.stringify) runs once per row, not per render
-  const pkKeyCache = useMemo(() => new WeakMap<DbValue[], string>(), [keyIndices]);
+  const pkKeyCache = useMemo(
+    () => ({ keyIndices, keys: new WeakMap<DbValue[], string>() }),
+    [keyIndices],
+  );
 
   /** UI row key (U2-07): never shared by two identical rows of a table without a key. */
   const rowKeyOf = useCallback(
@@ -340,12 +351,12 @@ export const DataGrid = React.memo(function DataGrid({
         case "primaryKey":
         case "uniqueKey": {
           if (!keyIndices) return undefined;
-          let key = pkKeyCache.get(cells);
+          let key = pkKeyCache.keys.get(cells);
           if (key === undefined) {
             const pk: Record<string, DbValue> = {};
             for (const item of keyIndices) pk[item.name] = cells[item.idx] ?? NULL_VALUE;
             key = serializePk(pk);
-            pkKeyCache.set(cells, key);
+            pkKeyCache.keys.set(cells, key);
           }
           return key;
         }
@@ -618,12 +629,21 @@ export const DataGrid = React.memo(function DataGrid({
       totalDisplayRows,
       columns.length,
     );
+    const edits: CellEdit[] = [];
     for (const r of rowIndices) {
+      const model = resolveRow(r);
+      const row = rowRefOf(model);
       for (const c of colIndices) {
-        commitCellValue(r, c, NULL_VALUE);
+        const column = columns[c].name;
+        if (model.kind === "inserted" && model.clientRowId) {
+          edits.push({ clientRowId: model.clientRowId, column, value: NULL_VALUE });
+        } else if (row) {
+          edits.push({ row, column, value: NULL_VALUE });
+        }
       }
     }
-  }, [editable, selection, totalDisplayRows, columns.length, commitCellValue]);
+    onEditCells?.(edits);
+  }, [editable, selection, totalDisplayRows, columns, resolveRow, rowRefOf, onEditCells]);
 
   // U-06 & U-43: Copy selection — delegates massive ranges to Rust `copy_result_range`!
   const copySelection = useCallback(
@@ -652,7 +672,7 @@ export const DataGrid = React.memo(function DataGrid({
             const selectedRows: DbValue[][] = rowIndices.map((ri) =>
               columns.map((_, ci): DbValue => getDisplayCellValue(ri, ci) ?? NULL_VALUE),
             );
-            text = formatGridSelection(tableName, columns, selectedRows, colIndices, format);
+            text = formatGridSelection(tableName, columns, selectedRows, colIndices, format, engine);
           }
         }
         await navigator.clipboard.writeText(text);
@@ -661,7 +681,7 @@ export const DataGrid = React.memo(function DataGrid({
         pushToast({
           kind: "error",
           title: "Copy failed",
-          detail: String(err),
+          detail: errorText(err),
         });
       }
     },
@@ -671,6 +691,7 @@ export const DataGrid = React.memo(function DataGrid({
       insertedRows.length,
       totalDisplayRows,
       tableName,
+      engine,
       columns,
       defaultCopyFormat,
       getDisplayCellValue,
@@ -1088,6 +1109,17 @@ export const DataGrid = React.memo(function DataGrid({
               })}
             </div>
           </div>
+          {loadError && (
+            <div
+              role="alert"
+              className="sticky bottom-0 left-0 z-20 flex w-fit max-w-full items-center gap-2 rounded-tr border border-danger/40 bg-surface px-3 py-1.5 text-xs text-danger"
+            >
+              <span className="truncate">Some rows could not be loaded: {loadError}</span>
+              <button type="button" onClick={retry} className="font-medium underline">
+                Retry
+              </button>
+            </div>
+          )}
         </div>
       </ContextMenu.Trigger>
 

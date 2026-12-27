@@ -23,6 +23,7 @@ import {
 } from "../../lib/bindings";
 import { cn } from "../../lib/cn";
 import {
+  errorText,
   formatBytes,
   formatDbValue,
   parseBoolText,
@@ -248,11 +249,7 @@ export function CellInspector({
         if (cancelled) return;
         setFullPayload(null);
         // The backend refuses unless exactly one row matches: say why the preview stays.
-        setFullError(
-          typeof err === "object" && err && "message" in err
-            ? String((err as { message: unknown }).message)
-            : String(err),
-        );
+        setFullError(errorText(err));
       })
       .finally(() => {
         if (!cancelled) setLoadingFull(false);

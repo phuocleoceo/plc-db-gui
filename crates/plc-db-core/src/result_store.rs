@@ -1,10 +1,10 @@
-use crate::{ColumnMeta, DbError, DbResult, DbValue};
+use crate::{ColumnMeta, DatabaseEngine, DbError, DbResult, DbValue};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tempfile::NamedTempFile;
@@ -14,6 +14,10 @@ use uuid::Uuid;
 /// Maximum rows kept directly in RAM per result buffer before spilling to an indexed
 /// temporary JSONL file (U-02).
 pub const DEFAULT_IN_MEMORY_ROW_CAP: usize = 25_000;
+
+/// Approximate memory all result buffers together may keep in RAM. Rows beyond it
+/// are spilled to disk, whatever their number: 25k wide rows can take gigabytes.
+pub const DEFAULT_MEMORY_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
 /// Safety net for buffers the UI never released (crashed tab, lost event):
 /// beyond this many live results the least recently used one is dropped.
@@ -59,6 +63,28 @@ pub struct ResultRowsPage {
     pub total_loaded: u32,
     pub has_more: bool,
 }
+
+/// Dialect-specific quoting for "Copy as SQL". This crate knows nothing about SQL
+/// dialects, so the caller passes in the two functions it needs.
+#[derive(Clone, Copy)]
+pub struct SqlCopyStyle {
+    pub quote_ident: fn(DatabaseEngine, &str) -> String,
+    pub literal: fn(DatabaseEngine, &DbValue) -> String,
+    pub engine: DatabaseEngine,
+}
+
+impl SqlCopyStyle {
+    fn ident(&self, name: &str) -> String {
+        (self.quote_ident)(self.engine, name)
+    }
+
+    fn value(&self, value: Option<&DbValue>) -> String {
+        (self.literal)(self.engine, value.unwrap_or(&DbValue::Null))
+    }
+}
+
+/// Memory used by the in-RAM rows of every live buffer.
+type MemoryUse = Arc<AtomicUsize>;
 
 struct SpillBuffer {
     file: NamedTempFile,
@@ -126,9 +152,20 @@ pub struct ResultBuffer {
     pub in_memory_rows: Vec<Vec<DbValue>>,
     spill: Option<SpillBuffer>,
     pub in_memory_cap: usize,
+    /// Bytes this buffer has added to `memory`.
+    in_memory_bytes: usize,
+    memory: MemoryUse,
+    memory_budget: usize,
     pub has_more: bool,
     pub elapsed_ms: u64,
     pub created_at: Instant,
+}
+
+impl Drop for ResultBuffer {
+    fn drop(&mut self) {
+        self.memory
+            .fetch_sub(self.in_memory_bytes, Ordering::Relaxed);
+    }
 }
 
 impl ResultBuffer {
@@ -136,18 +173,40 @@ impl ResultBuffer {
         self.in_memory_rows.len() + self.spill.as_ref().map_or(0, |s| s.offsets.len())
     }
 
-    pub fn push_rows(&mut self, mut rows: Vec<Vec<DbValue>>) -> DbResult<()> {
-        let remaining_mem = self.in_memory_cap.saturating_sub(self.in_memory_rows.len());
-        if remaining_mem >= rows.len() {
-            self.in_memory_rows.append(&mut rows);
-            return Ok(());
+    /// How many of `rows` may stay in RAM (row cap and shared memory budget), and
+    /// their approximate size.
+    fn memory_share(&self, rows: &[Vec<DbValue>]) -> (usize, usize) {
+        // Rows are read back in order: once some are on disk, later ones follow.
+        if self.spill.is_some() {
+            return (0, 0);
         }
+        let max_rows = self.in_memory_cap.saturating_sub(self.in_memory_rows.len());
+        let free = self
+            .memory_budget
+            .saturating_sub(self.memory.load(Ordering::Relaxed));
+        let mut bytes = 0usize;
+        for (i, row) in rows.iter().take(max_rows).enumerate() {
+            let size = row.iter().map(DbValue::approx_bytes).sum::<usize>();
+            if bytes + size > free {
+                return (i, bytes);
+            }
+            bytes += size;
+        }
+        (rows.len().min(max_rows), bytes)
+    }
 
-        if remaining_mem > 0 {
-            let overflow = rows.split_off(remaining_mem);
-            self.in_memory_rows.append(&mut rows);
-            rows = overflow;
-        }
+    /// Whether adding `rows` would write to the spill file.
+    fn would_spill(&self, rows: &[Vec<DbValue>]) -> bool {
+        self.memory_share(rows).0 < rows.len()
+    }
+
+    pub fn push_rows(&mut self, mut rows: Vec<Vec<DbValue>>) -> DbResult<()> {
+        let (keep, bytes) = self.memory_share(&rows);
+        self.memory.fetch_add(bytes, Ordering::Relaxed);
+        self.in_memory_bytes += bytes;
+        let overflow = rows.split_off(keep);
+        self.in_memory_rows.append(&mut rows);
+        rows = overflow;
 
         if !rows.is_empty() {
             if self.spill.is_none() {
@@ -162,6 +221,9 @@ impl ResultBuffer {
 
     pub fn replace_rows(&mut self, rows: Vec<Vec<DbValue>>, has_more: bool) -> DbResult<()> {
         self.in_memory_rows.clear();
+        self.memory
+            .fetch_sub(self.in_memory_bytes, Ordering::Relaxed);
+        self.in_memory_bytes = 0;
         self.spill = None;
         self.has_more = has_more;
         self.push_rows(rows)
@@ -210,6 +272,8 @@ pub struct ResultStore {
     in_memory_cap: usize,
     max_buffers: usize,
     clock: AtomicU64,
+    memory: MemoryUse,
+    memory_budget: usize,
 }
 
 impl Default for ResultStore {
@@ -236,6 +300,8 @@ impl ResultStore {
             in_memory_cap: in_memory_cap.max(1),
             max_buffers: MAX_LIVE_BUFFERS,
             clock: AtomicU64::new(0),
+            memory: MemoryUse::default(),
+            memory_budget: DEFAULT_MEMORY_BUDGET_BYTES,
         }
     }
 
@@ -261,11 +327,14 @@ impl ResultStore {
             in_memory_rows: Vec::with_capacity(rows.len().min(self.in_memory_cap)),
             spill: None,
             in_memory_cap: self.in_memory_cap,
+            in_memory_bytes: 0,
+            memory: Arc::clone(&self.memory),
+            memory_budget: self.memory_budget,
             has_more,
             elapsed_ms,
             created_at: Instant::now(),
         };
-        let buf = if rows.len() > self.in_memory_cap {
+        let buf = if buf.would_spill(&rows) {
             // Spilling writes a temp file: keep that off the async workers.
             blocking(move || {
                 buf.push_rows(rows)?;
@@ -352,13 +421,14 @@ impl ResultStore {
         ranges: &[CellRange],
         format: CopyFormat,
         table_name: Option<&str>,
+        style: SqlCopyStyle,
     ) -> DbResult<String> {
         let handle = self.get_buffer_handle(result_id).await?;
         let ranges = ranges.to_vec();
         let table_name = table_name.unwrap_or("result").to_string();
         blocking(move || {
             let guard = handle.blocking_lock();
-            format_result_ranges(&guard, &ranges, format, &table_name)
+            format_result_ranges(&guard, &ranges, format, &table_name, style)
         })
         .await
     }
@@ -369,6 +439,7 @@ fn format_result_ranges(
     ranges: &[CellRange],
     format: CopyFormat,
     table_name: &str,
+    style: SqlCopyStyle,
 ) -> DbResult<String> {
     if ranges.is_empty() || buf.columns.is_empty() {
         return Ok(String::new());
@@ -536,12 +607,9 @@ fn format_result_ranges(
             }
         }
         CopyFormat::SqlInsert => {
-            let quoted_cols: Vec<String> = col_names
-                .iter()
-                .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
-                .collect();
+            let quoted_cols: Vec<String> = col_names.iter().map(|c| style.ident(c)).collect();
             let cols_str = quoted_cols.join(", ");
-            let tbl = format!("\"{}\"", table_name.replace('"', "\"\""));
+            let tbl = style.ident(table_name);
             for (start, end) in merged {
                 let mut pos = start;
                 while pos <= end {
@@ -550,7 +618,7 @@ fn format_result_ranges(
                     for row in &slice {
                         let vals: Vec<String> = col_indices
                             .iter()
-                            .map(|&c| format_sql_val(row.get(c)))
+                            .map(|&c| style.value(row.get(c)))
                             .collect();
                         out.push_str(&format!(
                             "INSERT INTO {tbl} ({cols_str}) VALUES ({});\n",
@@ -565,7 +633,7 @@ fn format_result_ranges(
             }
         }
         CopyFormat::SqlUpdate => {
-            let tbl = format!("\"{}\"", table_name.replace('"', "\"\""));
+            let tbl = style.ident(table_name);
             let pk_indices: Vec<usize> = buf
                 .columns
                 .iter()
@@ -573,8 +641,10 @@ fn format_result_ranges(
                 .filter(|(_, c)| c.is_primary_key)
                 .map(|(i, _)| i)
                 .collect();
+            // Without a known key, match on every column: guessing that the first
+            // one is unique can produce UPDATEs that hit many rows.
             let key_cols: Vec<usize> = if pk_indices.is_empty() {
-                vec![0]
+                (0..total_cols).collect()
             } else {
                 pk_indices
             };
@@ -587,20 +657,17 @@ fn format_result_ranges(
                         let sets: Vec<String> = col_indices
                             .iter()
                             .map(|&c| {
-                                format!(
-                                    "\"{}\" = {}",
-                                    buf.columns[c].name.replace('"', "\"\""),
-                                    format_sql_val(row.get(c))
-                                )
+                                let name = style.ident(&buf.columns[c].name);
+                                format!("{name} = {}", style.value(row.get(c)))
                             })
                             .collect();
                         let wheres: Vec<String> = key_cols
                             .iter()
                             .map(|&c| {
-                                let name = buf.columns[c].name.replace('"', "\"\"");
+                                let name = style.ident(&buf.columns[c].name);
                                 match row.get(c) {
-                                    None | Some(DbValue::Null) => format!("\"{name}\" IS NULL"),
-                                    v => format!("\"{name}\" = {}", format_sql_val(v)),
+                                    None | Some(DbValue::Null) => format!("{name} IS NULL"),
+                                    v => format!("{name} = {}", style.value(v)),
                                 }
                             })
                             .collect();
@@ -637,19 +704,67 @@ fn push_delimited(out: &mut String, val: &str, sep: char) {
     }
 }
 
-fn format_sql_val(val: Option<&DbValue>) -> String {
-    match val {
-        None | Some(DbValue::Null) => "NULL".into(),
-        Some(DbValue::Bool(b)) => if *b { "TRUE" } else { "FALSE" }.into(),
-        Some(DbValue::Int64(s)) | Some(DbValue::Decimal(s)) => s.clone(),
-        Some(DbValue::Float64(f)) => f.to_string(),
-        Some(other) => format!("'{}'", other.to_display_string().replace('\'', "''")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STYLE: SqlCopyStyle = SqlCopyStyle {
+        quote_ident: |_, name| format!("`{name}`"),
+        literal: |_, v| match v {
+            DbValue::Null => "NULL".into(),
+            other => format!("'{}'", other.to_display_string()),
+        },
+        engine: DatabaseEngine::MySql,
+    };
+
+    #[tokio::test]
+    async fn rows_over_the_memory_budget_go_to_disk_and_free_it_on_release() {
+        let mut store = ResultStore::new(1_000);
+        store.memory_budget = 4 * 1024;
+        let rows: Vec<Vec<DbValue>> = (0..20)
+            .map(|i| vec![DbValue::Text(format!("{i:0>1000}"))])
+            .collect();
+        let id = store
+            .create_buffer("s".into(), None, one_col(), rows, false, 1)
+            .await
+            .unwrap();
+        assert!(store.memory.load(Ordering::Relaxed) <= 4 * 1024);
+        let page = store.get_rows(&id, 0, 100).await.unwrap();
+        assert_eq!(page.rows.len(), 20);
+        assert_eq!(page.rows[19][0], DbValue::Text(format!("{:0>1000}", 19)));
+        store.release(&id).await;
+        assert_eq!(store.memory.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn sql_copy_uses_the_dialect_and_never_guesses_a_key() {
+        let store = ResultStore::new(10);
+        let mut cols = one_col();
+        cols[0].is_primary_key = false;
+        cols.push(ColumnMeta {
+            name: "name".into(),
+            ..cols[0].clone()
+        });
+        let rows = vec![vec![DbValue::int64(1), DbValue::Null]];
+        let id = store
+            .create_buffer("s".into(), None, cols, rows, false, 1)
+            .await
+            .unwrap();
+        let range = [CellRange {
+            r1: 0,
+            c1: 1,
+            r2: 0,
+            c2: 1,
+        }];
+        let sql = store
+            .copy_ranges(&id, &range, CopyFormat::SqlUpdate, Some("t"), STYLE)
+            .await
+            .unwrap();
+        assert_eq!(
+            sql,
+            "UPDATE `t` SET `name` = NULL WHERE `id` = '1' AND `name` IS NULL;"
+        );
+    }
 
     #[tokio::test]
     async fn spills_large_results_and_reads_in_o1_seek() {
@@ -685,6 +800,7 @@ mod tests {
                 }],
                 CopyFormat::Csv,
                 Some("users"),
+                STYLE,
             )
             .await
             .unwrap();

@@ -1,3 +1,5 @@
+mod common;
+
 use plc_db_core::{
     ColumnFilter, ColumnSort, CountMode, DatabaseEngine, DbDriver, DbError, DbValue, FetchLimits,
     RowDelete, RowInsert, RowUpdate, SortDirection, TableChangeSet, TableDataRequest,
@@ -182,6 +184,7 @@ async fn streaming_export_import_and_sql_file_runner() {
             session_id: "s1".into(),
             file_path: sql_file.to_string_lossy().into_owned(),
             stop_on_error: true,
+            confirm_production: false,
         },
         CancellationToken::new(),
         |_| {},
@@ -288,6 +291,19 @@ fn local_store_and_aes_gcm_fallback_vault() {
 
 /// The row limit only cuts what is shown: a write returning more rows than the
 /// limit is still applied completely, and exactly once.
+#[tokio::test]
+async fn sqlite_passes_the_shared_driver_checks() {
+    let mut cfg = make_test_config(DatabaseEngine::Sqlite);
+    cfg.file_path = Some(":memory:".into());
+    common::check_sql_driver(&SqliteDriver, &cfg).await;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("checks.db");
+    std::fs::File::create(&path).unwrap();
+    cfg.file_path = Some(path.to_string_lossy().into_owned());
+    common::check_sql_driver(&SqliteDriver, &cfg).await;
+}
+
 #[tokio::test]
 async fn sqlite_row_limit_does_not_cut_a_write_short() {
     let mut cfg = make_test_config(DatabaseEngine::Sqlite);

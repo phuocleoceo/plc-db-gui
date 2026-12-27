@@ -116,6 +116,15 @@ export interface SshTunnelConfig {
   passphrase?: string | null;
 }
 
+/** Detail of `SSH_HOST_KEY_UNKNOWN`: the key a jump host presented for the first time. */
+export interface SshHostKeyInfo {
+  host: string;
+  port: number;
+  keyType: string;
+  fingerprint: string;
+  publicKey: string;
+}
+
 export interface ConnectionFolder {
   id: string;
   name: string;
@@ -582,6 +591,7 @@ export interface ImportRequest {
   mappings: ImportColumnMapping[];
   batchSize: number;
   truncateBeforeImport: boolean;
+  /** All or nothing: a failed import leaves the table as it was (default true). */
   useTransaction?: boolean;
 }
 
@@ -590,6 +600,8 @@ export interface SqlFileRunRequest {
   sessionId: string;
   filePath: string;
   stopOnError: boolean;
+  /** Required on a Production connection. */
+  confirmProduction?: boolean;
 }
 
 export interface QueryHistoryEntry {
@@ -693,6 +705,7 @@ export const api = {
   saveFolder: (folder: ConnectionFolder) => invoke<ConnectionFolder>("save_folder", { folder }),
   deleteFolder: (folderId: string) => invoke<void>("delete_folder", { folderId }),
   parseUri: (uri: string) => invoke<ParsedConnectionUri>("parse_uri", { uri }),
+  trustSshHostKey: (info: SshHostKeyInfo) => invoke<void>("trust_ssh_host_key", { info }),
   testConnection: (config: ConnectionConfig) =>
     invoke<ConnectionTestResult>("test_connection", { config }),
   connectSession: (connectionId: string) =>

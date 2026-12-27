@@ -8,6 +8,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # A newer push to main supersedes an in-flight run.
 concurrency:
   group: ci-${{ github.ref }}
@@ -18,7 +21,7 @@ env:
 
 jobs:
   frontend:
-    name: Frontend Typecheck & Build
+    name: Frontend Typecheck, Lint, Tests & Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +31,17 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run check:commands
       - run: npm run build
+
+  cargo-deny:
+    name: Licenses & Security Advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
 
   rust-check:
     name: Rust Format, Clippy & Unit Tests (${{ matrix.os }})
@@ -63,4 +76,4 @@ jobs:
       - name: Run unit tests
         run: cargo test --workspace --exclude plc-db-gui --exclude plc-db-tests
       - name: Run SQLite end-to-end tests
-        run: cargo test -p plc-db-tests sqlite
+        run: cargo test -p plc-db-tests --test sqlite_e2e

@@ -1,17 +1,21 @@
+use crate::encode_uri_userinfo;
+use crate::tls::path_option;
 use async_trait::async_trait;
 use bson::{doc, Bson, Document};
 use futures::{StreamExt, TryStreamExt};
-use mongodb::options::{ClientOptions, FindOptions};
+use mongodb::options::{ClientOptions, FindOptions, Tls, TlsOptions};
 use mongodb::Client;
 use plc_db_core::{
     ColumnMeta, ConnectionConfig, ConnectionTestResult, DatabaseEngine, DatabaseInfo, DbDriver,
     DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, MongoCollectionInfo,
-    MongoDocumentsPage, MongoQueryRequest, QueryResult, SchemaCache, SchemaInfo, TableDataRequest,
-    TableKind, TableStructure, TableSummary,
+    MongoDocumentsPage, MongoQueryRequest, QueryResult, RowBatch, RowBatcher, SchemaCache,
+    SchemaInfo, SslMode, TableDataRequest, TableKind, TableStructure, TableSummary,
 };
+use plc_db_sql::is_read_only_mongo_command;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Idle pooled connections are closed after this, unless the URI sets `maxIdleTimeMS`.
@@ -38,7 +42,9 @@ impl DbDriver for MongoDriver {
             let host = config.effective_host();
             let port = config.effective_port();
             let auth = match (&config.username, &config.password) {
-                (Some(u), Some(p)) if !u.is_empty() => format!("{u}:{p}@"),
+                (Some(u), Some(p)) if !u.is_empty() => {
+                    format!("{}:{}@", encode_uri_userinfo(u), encode_uri_userinfo(p))
+                }
                 _ => String::new(),
             };
             let db = config.database.as_deref().unwrap_or("admin");
@@ -48,6 +54,21 @@ impl DbDriver for MongoDriver {
         let mut opts = ClientOptions::parse(&uri)
             .await
             .map_err(|e| DbError::ConnectionFailed(format!("Invalid MongoDB URI: {e}")))?;
+        // Settings of the form win over the URI only when they ask for TLS.
+        let ssl = &config.ssl;
+        if !matches!(ssl.mode, SslMode::Disable) {
+            let mut tls = TlsOptions::default();
+            tls.allow_invalid_certificates = Some(ssl.accept_invalid_certs);
+            tls.ca_file_path = path_option(&ssl.ca_cert_path).map(Into::into);
+            // The driver reads the certificate and its key from one PEM file.
+            tls.cert_key_file_path = path_option(&ssl.client_cert_path).map(Into::into);
+            if !matches!(ssl.mode, SslMode::Prefer)
+                || tls.ca_file_path.is_some()
+                || ssl.accept_invalid_certs
+            {
+                opts.tls = Some(Tls::Enabled(tls));
+            }
+        }
         // One client (a connection pool) serves every database, so switching between
         // them opens and closes nothing. The driver keeps idle sockets forever by
         // default: drop the ones a burst of work left behind.
@@ -92,22 +113,61 @@ impl DbDriver for MongoDriver {
     }
 }
 
-fn bson_to_db_value(val: &Bson) -> DbValue {
-    match val {
+/// `grid`: shorten large values to a preview (exports need them whole).
+fn bson_to_db_value(val: &Bson, grid: bool) -> DbValue {
+    let value = match val {
         Bson::Null => DbValue::Null,
         Bson::Boolean(b) => DbValue::Bool(*b),
         Bson::Int32(i) => DbValue::int64(i64::from(*i)),
         Bson::Int64(i) => DbValue::int64(*i),
         Bson::Double(f) => DbValue::Float64(*f),
-        Bson::String(s) => DbValue::Text(s.clone()).into_grid_preview(),
+        Bson::String(s) => DbValue::Text(s.clone()),
         Bson::ObjectId(oid) => DbValue::Text(oid.to_hex()),
         Bson::DateTime(dt) => DbValue::Timestamp(dt.try_to_rfc3339_string().unwrap_or_default()),
-        Bson::Binary(bin) => DbValue::bytes(&bin.bytes).into_grid_preview(),
+        Bson::Binary(bin) => DbValue::bytes(&bin.bytes),
         Bson::Document(_) | Bson::Array(_) => {
-            DbValue::Json(val.clone().into_relaxed_extjson().to_string()).into_grid_preview()
+            DbValue::Json(val.clone().into_relaxed_extjson().to_string())
         }
         other => DbValue::Text(other.to_string()),
+    };
+    if grid {
+        value.into_grid_preview()
+    } else {
+        value
     }
+}
+
+fn mongo_err(e: mongodb::error::Error) -> DbError {
+    DbError::QueryFailed {
+        message: e.to_string(),
+        line: None,
+        col: None,
+        detail: None,
+    }
+}
+
+fn field_columns(names: &[String]) -> Vec<ColumnMeta> {
+    names
+        .iter()
+        .map(|name| ColumnMeta {
+            is_primary_key: name == "_id",
+            name: name.clone(),
+            data_type: "bson".into(),
+            nullable: true,
+            fk_ref_table: None,
+            fk_ref_column: None,
+        })
+        .collect()
+}
+
+fn document_row(doc: &Document, names: &[String], grid: bool) -> Vec<DbValue> {
+    names
+        .iter()
+        .map(|k| {
+            doc.get(k)
+                .map_or(DbValue::Null, |v| bson_to_db_value(v, grid))
+        })
+        .collect()
 }
 
 /// Parses MongoDB Extended JSON v2 (relaxed or canonical) into a document, so
@@ -371,18 +431,16 @@ impl DbSession for MongoSession {
         cancel: CancellationToken,
         _limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
+        if self.read_only && !is_read_only_mongo_command(command_json) {
+            return Err(DbError::ReadOnly);
+        }
         let start = Instant::now();
         let cmd_doc = parse_json_doc(Some(command_json))?;
         let db = self.client.database(&self.default_db);
 
         let res_doc = tokio::select! {
             _ = cancel.cancelled() => return Err(DbError::Cancelled),
-            res = db.run_command(cmd_doc) => res.map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })?,
+            res = db.run_command(cmd_doc) => res.map_err(mongo_err)?,
         };
 
         let pretty = serde_json::to_string_pretty(&Bson::Document(res_doc).into_relaxed_extjson())
@@ -439,26 +497,18 @@ impl DbSession for MongoSession {
         let opts = FindOptions::builder()
             .limit(i64::from(request.limit))
             .skip(request.offset)
+            // Without an order, documents can repeat or go missing between pages.
+            .sort(doc! { "_id": 1 })
             .build();
-        let mut cursor =
-            coll.find(doc! {})
-                .with_options(opts)
-                .await
-                .map_err(|e| DbError::QueryFailed {
-                    message: e.to_string(),
-                    line: None,
-                    col: None,
-                    detail: None,
-                })?;
+        let mut cursor = coll
+            .find(doc! {})
+            .with_options(opts)
+            .await
+            .map_err(mongo_err)?;
 
         let mut docs = Vec::new();
         let mut keys = BTreeSet::new();
-        while let Some(d) = cursor.try_next().await.map_err(|e| DbError::QueryFailed {
-            message: e.to_string(),
-            line: None,
-            col: None,
-            detail: None,
-        })? {
+        while let Some(d) = cursor.try_next().await.map_err(mongo_err)? {
             for k in d.keys() {
                 keys.insert(k.clone());
             }
@@ -466,26 +516,11 @@ impl DbSession for MongoSession {
         }
 
         let col_names: Vec<String> = keys.into_iter().collect();
-        let columns: Vec<ColumnMeta> = col_names
-            .iter()
-            .map(|name| ColumnMeta {
-                is_primary_key: name == "_id",
-                name: name.clone(),
-                data_type: "bson".into(),
-                nullable: true,
-                fk_ref_table: None,
-                fk_ref_column: None,
-            })
-            .collect();
-
+        let columns = field_columns(&col_names);
+        let has_more = docs.len() as u64 >= u64::from(request.limit);
         let rows: Vec<Vec<DbValue>> = docs
             .iter()
-            .map(|d| {
-                col_names
-                    .iter()
-                    .map(|k| d.get(k).map(bson_to_db_value).unwrap_or(DbValue::Null))
-                    .collect()
-            })
+            .map(|d| document_row(d, &col_names, true))
             .collect();
 
         Ok(QueryResult {
@@ -495,7 +530,7 @@ impl DbSession for MongoSession {
             total_rows: None,
             total_rows_estimated: false,
             elapsed_ms: start.elapsed().as_millis() as u64,
-            has_more: false,
+            has_more,
             message: None,
             result_id: None,
             row_identity_mode: None,
@@ -503,6 +538,58 @@ impl DbSession for MongoSession {
             row_locators: None,
             metadata_warning: None,
         })
+    }
+
+    async fn stream_collection(
+        &self,
+        schema: Option<&str>,
+        collection: &str,
+        cancel: CancellationToken,
+        batch_rows: usize,
+        out: mpsc::Sender<RowBatch>,
+    ) -> DbResult<()> {
+        let coll = self
+            .client
+            .database(schema.unwrap_or(&self.default_db))
+            .collection::<Document>(collection);
+        let work = async {
+            // Documents differ in their fields, but a file has one header: ask the
+            // server for all field names first.
+            let mut names = BTreeSet::new();
+            let mut fields = coll
+                .aggregate([
+                    doc! { "$project": { "f": { "$objectToArray": "$$ROOT" } } },
+                    doc! { "$unwind": "$f" },
+                    doc! { "$group": { "_id": "$f.k" } },
+                ])
+                .allow_disk_use(true)
+                .await
+                .map_err(mongo_err)?;
+            while let Some(field) = fields.try_next().await.map_err(mongo_err)? {
+                if let Ok(name) = field.get_str("_id") {
+                    names.insert(name.to_string());
+                }
+            }
+            let names: Vec<String> = names.into_iter().collect();
+
+            let mut batcher = RowBatcher::new(field_columns(&names), batch_rows);
+            let mut docs = coll.find(doc! {}).await.map_err(mongo_err)?;
+            while let Some(d) = docs.try_next().await.map_err(mongo_err)? {
+                if let Some(batch) = batcher.push(document_row(&d, &names, false)) {
+                    if out.send(batch).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            if let Some(batch) = batcher.finish() {
+                let _ = out.send(batch).await;
+            }
+            Ok(())
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => Err(DbError::Cancelled),
+            res = work => res,
+        }
     }
 
     async fn explain(&self, _sql: &str, _cancel: CancellationToken) -> DbResult<ExplainResult> {
@@ -514,15 +601,7 @@ impl DbSession for MongoSession {
 
     async fn mongo_list_collections(&self, database: &str) -> DbResult<Vec<MongoCollectionInfo>> {
         let db = self.client.database(database);
-        let mut names = db
-            .list_collection_names()
-            .await
-            .map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })?;
+        let mut names = db.list_collection_names().await.map_err(mongo_err)?;
         names.sort_unstable();
         // Count collections concurrently (bounded) instead of one round-trip per
         // collection in sequence — on Atlas that was ~100 ms × N collections.
@@ -574,19 +653,9 @@ impl DbSession for MongoSession {
                 .find(filter.clone())
                 .with_options(opts)
                 .await
-                .map_err(|e| DbError::QueryFailed {
-                    message: e.to_string(),
-                    line: None,
-                    col: None,
-                    detail: None,
-                })?;
+                .map_err(mongo_err)?;
             let mut documents = Vec::new();
-            while let Some(doc) = cursor.try_next().await.map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })? {
+            while let Some(doc) = cursor.try_next().await.map_err(mongo_err)? {
                 // Compact: the UI parses and lays documents out itself, and
                 // pretty-printing roughly doubles the IPC payload.
                 let json = if req.preview {
@@ -648,15 +717,7 @@ impl DbSession for MongoSession {
             .client
             .database(database)
             .collection::<Document>(collection);
-        let res = coll
-            .insert_one(doc)
-            .await
-            .map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })?;
+        let res = coll.insert_one(doc).await.map_err(mongo_err)?;
         Ok(to_display_json(res.inserted_id).to_string())
     }
 
@@ -677,15 +738,10 @@ impl DbSession for MongoSession {
             .client
             .database(database)
             .collection::<Document>(collection);
-        let res =
-            coll.replace_one(filter, replacement)
-                .await
-                .map_err(|e| DbError::QueryFailed {
-                    message: e.to_string(),
-                    line: None,
-                    col: None,
-                    detail: None,
-                })?;
+        let res = coll
+            .replace_one(filter, replacement)
+            .await
+            .map_err(mongo_err)?;
         Ok(res.modified_count)
     }
 
@@ -703,15 +759,7 @@ impl DbSession for MongoSession {
             .client
             .database(database)
             .collection::<Document>(collection);
-        let res = coll
-            .delete_one(filter)
-            .await
-            .map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })?;
+        let res = coll.delete_one(filter).await.map_err(mongo_err)?;
         Ok(res.deleted_count)
     }
 }

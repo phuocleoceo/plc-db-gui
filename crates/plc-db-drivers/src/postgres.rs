@@ -1,7 +1,7 @@
 use crate::{
     apply_page_structure, build_cell_inspector_payload, empty_query_result,
-    fetch_page_with_row_ids, full_cell_sql, row_id_page_sql, take_single_cell,
-    tls::build_rustls_config, trim_page_sentinel, StructureCache,
+    fetch_page_with_row_ids, full_cell_sql, open_transaction_error, row_id_page_sql,
+    take_single_cell, tls::build_rustls_config, trim_page_sentinel, CancelWatcher, StructureCache,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
@@ -10,9 +10,9 @@ use plc_db_core::{
     CachedColumnMeta, CachedTableMeta, CellInspectorPayload, CheckedStatement, ColumnDef,
     ColumnMeta, ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo,
     DbDriver, DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
-    HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RoutineDef, RowLocator, SchemaCache,
-    SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind, TableStructure,
-    TableSummary, TriggerDef, TruncatedKind,
+    HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RoutineDef, RowBatch, RowBatcher,
+    RowLocator, SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind,
+    TableStructure, TableSummary, TriggerDef, TruncatedKind,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset,
@@ -24,6 +24,7 @@ use std::error::Error as StdError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Mutex, MutexGuard};
 use tokio_postgres::error::{ErrorPosition, SqlState};
 use tokio_postgres::{CancelToken, Client, NoTls, Row, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -45,6 +46,21 @@ pub struct PostgresSession {
     in_transaction: AtomicBool,
     /// Makes cursor names unique (see `declare_capped_cursor`).
     cursor_seq: AtomicU64,
+    /// Held by whatever runs statements for the user. The client pipelines
+    /// concurrent calls on one connection: without it a query could slip into the
+    /// transaction of a grid save, and cancelling a statement that is still waiting
+    /// would stop the one that is running.
+    turn: Mutex<()>,
+}
+
+/// Transaction around a batch of changes (see [`PostgresSession::begin_scope`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TxScope {
+    /// Our own `BEGIN ... COMMIT`.
+    Own,
+    /// A savepoint inside the transaction the user has open, which stays theirs to
+    /// commit or roll back.
+    Savepoint,
 }
 
 /// What a successful or failed `sql` does to the transaction block:
@@ -148,6 +164,17 @@ impl DbDriver for PostgresDriver {
             client
         };
 
+        if config.read_only {
+            // Second line of defence behind the statement check: also stops writes
+            // hidden in functions. Some proxies reject it, so it is best effort.
+            if let Err(err) = client
+                .batch_execute("SET default_transaction_read_only = on")
+                .await
+            {
+                warn!("Could not make the PostgreSQL session read-only: {err}");
+            }
+        }
+
         let cancel_token = client.cancel_token();
         Ok(Arc::new(PostgresSession {
             client: Arc::new(client),
@@ -157,6 +184,7 @@ impl DbDriver for PostgresDriver {
             structure_cache: StructureCache::default(),
             in_transaction: AtomicBool::new(false),
             cursor_seq: AtomicU64::new(0),
+            turn: Mutex::new(()),
         }))
     }
 
@@ -830,6 +858,25 @@ fn pg_relkind_to_table_kind(relkind: &str) -> TableKind {
     }
 }
 
+/// `AND` condition limiting a catalog query to the visible schemas (`$1`); empty
+/// when every schema is wanted. Goes with [`schema_params`].
+fn schema_filter(visible: &[String]) -> &'static str {
+    if visible.is_empty() {
+        ""
+    } else {
+        "AND n.nspname = ANY($1)"
+    }
+}
+
+/// `params` when [`schema_filter`] refers to them (an unused one is an error).
+fn schema_params<'a, T>(visible: &[String], params: &'a [T]) -> &'a [T] {
+    if visible.is_empty() {
+        &[]
+    } else {
+        params
+    }
+}
+
 impl PostgresSession {
     /// Catalog query in ONE round trip: `query_typed` sends Parse/Bind/Execute
     /// in a single batch, whereas `query(&str, …)` prepares first (2 RTT).
@@ -877,13 +924,69 @@ impl PostgresSession {
         cancel_with(&self.cancel_token, self.tls_config.clone()).await;
     }
 
-    fn spawn_cancel_listener(&self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
+    /// Waits until no other user statement is running, or `cancel` fires.
+    async fn take_turn(&self, cancel: &CancellationToken) -> DbResult<MutexGuard<'_, ()>> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(DbError::Cancelled),
+            turn = self.turn.lock() => Ok(turn),
+        }
+    }
+
+    fn watch_cancel(&self, cancel: &CancellationToken) -> CancelWatcher {
         let token = self.cancel_token.clone();
         let tls = self.tls_config.clone();
-        tokio::spawn(async move {
-            cancel.cancelled().await;
-            cancel_with(&token, tls).await;
-        })
+        CancelWatcher::spawn(cancel, async move { cancel_with(&token, tls).await })
+    }
+
+    /// Starts a unit of work that can be undone as a whole. Inside a transaction
+    /// the user opened this is a savepoint: `BEGIN` would only raise a warning
+    /// there, and our `COMMIT` / `ROLLBACK` would end *their* transaction.
+    async fn begin_scope(&self) -> DbResult<TxScope> {
+        if self.in_transaction.load(Ordering::Relaxed) {
+            match self.client.batch_execute("SAVEPOINT plc_batch").await {
+                Ok(()) => return Ok(TxScope::Savepoint),
+                Err(err) if err.code() == Some(&SqlState::NO_ACTIVE_SQL_TRANSACTION) => {
+                    self.in_transaction.store(false, Ordering::Relaxed);
+                }
+                Err(err) => return Err(pg_error_to_db_error(err)),
+            }
+        }
+        self.client
+            .batch_execute("BEGIN")
+            .await
+            .map_err(pg_error_to_db_error)?;
+        Ok(TxScope::Own)
+    }
+
+    async fn commit_scope(&self, scope: TxScope) -> DbResult<()> {
+        let sql = match scope {
+            TxScope::Own => "COMMIT",
+            TxScope::Savepoint => "RELEASE SAVEPOINT plc_batch",
+        };
+        self.client
+            .batch_execute(sql)
+            .await
+            .map_err(pg_error_to_db_error)
+    }
+
+    async fn rollback_scope(&self, scope: TxScope) {
+        let sql = match scope {
+            TxScope::Own => "ROLLBACK",
+            TxScope::Savepoint => "ROLLBACK TO SAVEPOINT plc_batch; RELEASE SAVEPOINT plc_batch",
+        };
+        let _ = self.client.batch_execute(sql).await;
+    }
+
+    /// Ends `scope` according to the outcome of the work done in it.
+    async fn end_scope<T>(&self, scope: TxScope, outcome: DbResult<T>) -> DbResult<T> {
+        match outcome {
+            Ok(value) => self.commit_scope(scope).await.map(|()| value),
+            Err(err) => {
+                self.rollback_scope(scope).await;
+                Err(err)
+            }
+        }
     }
 
     /// Table structure for grid annotations, served from a short TTL cache.
@@ -904,6 +1007,187 @@ impl PostgresSession {
     fn invalidate_structure_cache(&self) {
         self.structure_cache.clear();
     }
+
+    /// Runs one statement for [`DbSession::execute_statement`], which holds the turn
+    /// and watches for cancellation.
+    async fn run_statement(&self, sql: &str, limits: FetchLimits) -> DbResult<QueryResult> {
+        let start = Instant::now();
+        let stmt = self
+            .client
+            .prepare(sql)
+            .await
+            .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?;
+        if stmt.columns().is_empty() {
+            // DDL (ALTER / DROP / CREATE ...) may change table structure.
+            self.invalidate_structure_cache();
+            let affected = self
+                .client
+                .execute(&stmt, &[])
+                .await
+                .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?;
+            Ok(QueryResult {
+                columns: vec![],
+                rows: vec![],
+                rows_affected: Some(affected),
+                total_rows: None,
+                total_rows_estimated: false,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                has_more: false,
+                message: Some(format!("{affected} row(s) affected")),
+                result_id: None,
+                row_identity_mode: None,
+                row_identity_columns: vec![],
+                row_locators: None,
+                metadata_warning: None,
+            })
+        } else {
+            let columns = pg_column_metas(&stmt);
+
+            // U-01: Stream rows via `query_raw` and stop immediately at `max_rows + 1`
+            let max_rows = limits.max_rows.map(|m| m as usize);
+            // Export paths ask for complete values; the grid gets previews.
+            let grid = !limits.full_values;
+            let mut rows: Vec<Vec<DbValue>> =
+                Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));
+            let mut has_more = false;
+            // Interrupting at the limit is an error to the server: it would
+            // undo a write, or doom the user's open transaction.
+            let in_transaction = self.in_transaction.load(Ordering::Relaxed);
+            let cursor = match max_rows {
+                Some(limit) if in_transaction && can_use_cursor(sql) => self
+                    .declare_capped_cursor(sql, limit + 1)
+                    .await
+                    .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?,
+                _ => None,
+            };
+            let run_stmt = cursor.as_ref().map_or(&stmt, |(_, fetch)| fetch);
+            let may_cancel =
+                !self.in_transaction.load(Ordering::Relaxed) && is_repeatable_read(sql);
+
+            {
+                let empty_params: [&(dyn tokio_postgres::types::ToSql + Sync); 0] = [];
+                let stream = self
+                    .client
+                    .query_raw(run_stmt, empty_params)
+                    .await
+                    .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?;
+                pin_mut!(stream);
+
+                while let Some(pg_row) = stream
+                    .try_next()
+                    .await
+                    .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?
+                {
+                    if let Some(limit) = max_rows {
+                        if rows.len() >= limit {
+                            has_more = true;
+                            if may_cancel {
+                                break;
+                            }
+                            // Let the statement finish; drop its rows.
+                            continue;
+                        }
+                    }
+                    let decoded: Vec<DbValue> = (0..columns.len())
+                        .map(|idx| decode_pg_value(&pg_row, idx, grid))
+                        .collect();
+                    rows.push(decoded);
+                }
+            }
+
+            // Stream is dropped above before potentially cancelling remaining server output
+            if let Some((name, _)) = &cursor {
+                self.client
+                    .batch_execute(&format!("CLOSE {name}"))
+                    .await
+                    .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?;
+            } else if has_more && may_cancel {
+                // Signal server to stop producing unread tuples so connection drains fast
+                self.send_cancel().await;
+            }
+
+            Ok(QueryResult {
+                columns,
+                rows,
+                rows_affected: None,
+                total_rows: None,
+                total_rows_estimated: false,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                has_more,
+                message: None,
+                result_id: None,
+                row_identity_mode: None,
+                row_identity_columns: vec![],
+                row_locators: None,
+                metadata_warning: None,
+            })
+        }
+    }
+
+    /// Sends the rows of a query to `out` as the server produces them.
+    async fn stream_rows(
+        &self,
+        sql: &str,
+        batch_rows: usize,
+        out: &mpsc::Sender<RowBatch>,
+    ) -> DbResult<()> {
+        let fail = |e| pg_error_to_db_error_with_sql(e, Some(sql));
+        let stmt = self.client.prepare(sql).await.map_err(fail)?;
+        if stmt.columns().is_empty() {
+            return Ok(());
+        }
+        let columns = pg_column_metas(&stmt);
+        let width = columns.len();
+        let mut batcher = RowBatcher::new(columns, batch_rows);
+        // See `run_statement`: only a plain read outside a transaction may be cut short.
+        let may_cancel = !self.in_transaction.load(Ordering::Relaxed) && is_repeatable_read(sql);
+        let mut receiver_gone = false;
+        {
+            let no_params: [&(dyn ToSql + Sync); 0] = [];
+            let stream = self
+                .client
+                .query_raw(&stmt, no_params)
+                .await
+                .map_err(fail)?;
+            pin_mut!(stream);
+            while let Some(row) = stream.try_next().await.map_err(fail)? {
+                if receiver_gone {
+                    continue;
+                }
+                let decoded = (0..width)
+                    .map(|idx| decode_pg_value(&row, idx, false))
+                    .collect();
+                if let Some(batch) = batcher.push(decoded) {
+                    receiver_gone = out.send(batch).await.is_err();
+                    if receiver_gone && may_cancel {
+                        break;
+                    }
+                }
+            }
+        }
+        if receiver_gone {
+            if may_cancel {
+                self.send_cancel().await;
+            }
+        } else if let Some(batch) = batcher.finish() {
+            let _ = out.send(batch).await;
+        }
+        Ok(())
+    }
+}
+
+fn pg_column_metas(stmt: &tokio_postgres::Statement) -> Vec<ColumnMeta> {
+    stmt.columns()
+        .iter()
+        .map(|c| ColumnMeta {
+            name: c.name().to_string(),
+            data_type: c.type_().name().to_string(),
+            nullable: true,
+            is_primary_key: false,
+            fk_ref_table: None,
+            fk_ref_column: None,
+        })
+        .collect()
 }
 
 async fn cancel_with(token: &CancelToken, tls: Option<rustls::ClientConfig>) {
@@ -941,15 +1225,11 @@ impl DbSession for PostgresSession {
     }
 
     async fn list_databases(&self) -> DbResult<Vec<DatabaseInfo>> {
-        // pg_database_size() walks the database directory and raises an error
-        // without CONNECT privilege (which used to fail the whole list): only
-        // size the databases we may connect to.
+        // No pg_database_size(): it walks every database directory on disk, which
+        // takes seconds on big servers, and nothing shows the size.
         let rows = self
             .catalog(
-                "SELECT datname, \
-                        CASE WHEN has_database_privilege(oid, 'CONNECT') \
-                             THEN pg_database_size(oid) END, \
-                        datname = current_database() \
+                "SELECT datname, datname = current_database() \
                  FROM pg_catalog.pg_database WHERE NOT datistemplate ORDER BY datname",
                 &[],
             )
@@ -958,8 +1238,8 @@ impl DbSession for PostgresSession {
             .into_iter()
             .map(|r| DatabaseInfo {
                 name: r.get(0),
-                size_bytes: r.get::<_, Option<i64>>(1).map(|v| v.max(0) as u64),
-                is_default: r.get(2),
+                size_bytes: None,
+                is_default: r.get(1),
             })
             .collect())
     }
@@ -1247,10 +1527,18 @@ impl DbSession for PostgresSession {
     }
 
     async fn build_schema_cache(&self, database: Option<&str>) -> DbResult<SchemaCache> {
+        self.build_schema_cache_for(database, &[]).await
+    }
+
+    async fn build_schema_cache_for(
+        &self,
+        database: Option<&str>,
+        visible: &[String],
+    ) -> DbResult<SchemaCache> {
         // Straight from pg_attribute ⨝ pg_class (information_schema.columns is a
         // heavy view with per-row privilege checks). Schemas, columns and
         // fingerprints are independent and pipelined on the connection.
-        let columns_fut = self.catalog(
+        let columns_sql = format!(
             "SELECT n.nspname, c.relname, c.relkind::text, a.attname, \
                     pg_catalog.format_type(a.atttypid, a.atttypmod), \
                     COALESCE(a.attnum = ANY(pk.indkey), false) \
@@ -1261,13 +1549,17 @@ impl DbSession for PostgresSession {
              WHERE a.attnum > 0 AND NOT a.attisdropped \
                AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
                AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' \
+               {} \
              ORDER BY n.nspname, c.relname, a.attnum",
-            &[],
+            schema_filter(visible),
         );
+        let visible_param = visible.to_vec();
+        let params: &[(&(dyn ToSql + Sync), PgType)] = &[(&visible_param, PgType::NAME_ARRAY)];
+        let columns_fut = self.catalog(&columns_sql, schema_params(visible, params));
         let (schemas, rows, hashes) = tokio::join!(
             self.list_schemas(database),
             columns_fut,
-            self.schema_fingerprints(database),
+            self.schema_fingerprints_for(database, visible),
         );
         let schemas: Vec<String> = schemas?.into_iter().map(|s| s.name).collect();
 
@@ -1300,7 +1592,7 @@ impl DbSession for PostgresSession {
 
         let table_hashes = hashes.ok().flatten().unwrap_or_default();
 
-        Ok(SchemaCache {
+        let mut cache = SchemaCache {
             database: database.map(ToString::to_string),
             schemas,
             tables,
@@ -1308,16 +1600,25 @@ impl DbSession for PostgresSession {
             partial: false,
             error: None,
             table_hashes,
-        })
+        };
+        cache.retain_schemas(visible);
+        Ok(cache)
     }
 
     async fn schema_fingerprints(
         &self,
+        database: Option<&str>,
+    ) -> DbResult<Option<HashMap<String, String>>> {
+        self.schema_fingerprints_for(database, &[]).await
+    }
+
+    async fn schema_fingerprints_for(
+        &self,
         _database: Option<&str>,
+        visible: &[String],
     ) -> DbResult<Option<HashMap<String, String>>> {
         // Modeled after DbGate's tableModifications.js incremental catalog hash (U-10)
-        let rows = self
-            .catalog(
+        let sql = format!(
                 "SELECT n.nspname, c.relname, \
                         md5(COALESCE((SELECT string_agg(a.attname || ':' || pg_catalog.format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text, ',' ORDER BY a.attnum) \
                                       FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '')) \
@@ -1328,10 +1629,13 @@ impl DbSession for PostgresSession {
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                  WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') \
                    AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
-                   AND n.nspname NOT LIKE 'pg_toast%'",
-                &[],
-            )
-            .await?;
+                   AND n.nspname NOT LIKE 'pg_toast%' \
+                   {}",
+                schema_filter(visible),
+            );
+        let visible_param = visible.to_vec();
+        let params: &[(&(dyn ToSql + Sync), PgType)] = &[(&visible_param, PgType::NAME_ARRAY)];
+        let rows = self.catalog(&sql, schema_params(visible, params)).await?;
         let mut map = HashMap::with_capacity(rows.len());
         for r in rows {
             let schema: String = r.get(0);
@@ -1348,142 +1652,54 @@ impl DbSession for PostgresSession {
         cancel: CancellationToken,
         limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
-        let start = Instant::now();
+        let _turn = self.take_turn(&cancel).await?;
         let tx_effect = transaction_effect(sql);
         if tx_effect == Some(false) {
             // The block is over even when the COMMIT itself fails.
             self.in_transaction.store(false, Ordering::Relaxed);
         }
-        let watcher = self.spawn_cancel_listener(cancel.clone());
-        let stmt_res = self.client.prepare(sql).await;
-
-        let result = match stmt_res {
-            Ok(stmt) => {
-                if stmt.columns().is_empty() {
-                    // DDL (ALTER / DROP / CREATE ...) may change table structure.
-                    self.invalidate_structure_cache();
-                    let affected = self
-                        .client
-                        .execute(&stmt, &[])
-                        .await
-                        .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?;
-                    Ok(QueryResult {
-                        columns: vec![],
-                        rows: vec![],
-                        rows_affected: Some(affected),
-                        total_rows: None,
-                        total_rows_estimated: false,
-                        elapsed_ms: start.elapsed().as_millis() as u64,
-                        has_more: false,
-                        message: Some(format!("{affected} row(s) affected")),
-                        result_id: None,
-                        row_identity_mode: None,
-                        row_identity_columns: vec![],
-                        row_locators: None,
-                        metadata_warning: None,
-                    })
-                } else {
-                    let columns: Vec<ColumnMeta> = stmt
-                        .columns()
-                        .iter()
-                        .map(|c| ColumnMeta {
-                            name: c.name().to_string(),
-                            data_type: c.type_().name().to_string(),
-                            nullable: true,
-                            is_primary_key: false,
-                            fk_ref_table: None,
-                            fk_ref_column: None,
-                        })
-                        .collect();
-
-                    // U-01: Stream rows via `query_raw` and stop immediately at `max_rows + 1`
-                    let max_rows = limits.max_rows.map(|m| m as usize);
-                    // Export paths ask for complete values; the grid gets previews.
-                    let grid = !limits.full_values;
-                    let mut rows: Vec<Vec<DbValue>> =
-                        Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));
-                    let mut has_more = false;
-                    // Interrupting at the limit is an error to the server: it would
-                    // undo a write, or doom the user's open transaction.
-                    let in_transaction = self.in_transaction.load(Ordering::Relaxed);
-                    let cursor = match max_rows {
-                        Some(limit) if in_transaction && can_use_cursor(sql) => self
-                            .declare_capped_cursor(sql, limit + 1)
-                            .await
-                            .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?,
-                        _ => None,
-                    };
-                    let run_stmt = cursor.as_ref().map_or(&stmt, |(_, fetch)| fetch);
-                    let may_cancel =
-                        !self.in_transaction.load(Ordering::Relaxed) && is_repeatable_read(sql);
-
-                    {
-                        let empty_params: [&(dyn tokio_postgres::types::ToSql + Sync); 0] = [];
-                        let stream = self
-                            .client
-                            .query_raw(run_stmt, empty_params)
-                            .await
-                            .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?;
-                        pin_mut!(stream);
-
-                        while let Some(pg_row) = stream
-                            .try_next()
-                            .await
-                            .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?
-                        {
-                            if let Some(limit) = max_rows {
-                                if rows.len() >= limit {
-                                    has_more = true;
-                                    if may_cancel {
-                                        break;
-                                    }
-                                    // Let the statement finish; drop its rows.
-                                    continue;
-                                }
-                            }
-                            let decoded: Vec<DbValue> = (0..columns.len())
-                                .map(|idx| decode_pg_value(&pg_row, idx, grid))
-                                .collect();
-                            rows.push(decoded);
-                        }
-                    }
-
-                    // Stream is dropped above before potentially cancelling remaining server output
-                    if let Some((name, _)) = &cursor {
-                        self.client
-                            .batch_execute(&format!("CLOSE {name}"))
-                            .await
-                            .map_err(|e| pg_error_to_db_error_with_sql(e, Some(sql)))?;
-                    } else if has_more && may_cancel {
-                        // Signal server to stop producing unread tuples so connection drains fast
-                        self.send_cancel().await;
-                    }
-
-                    Ok(QueryResult {
-                        columns,
-                        rows,
-                        rows_affected: None,
-                        total_rows: None,
-                        total_rows_estimated: false,
-                        elapsed_ms: start.elapsed().as_millis() as u64,
-                        has_more,
-                        message: None,
-                        result_id: None,
-                        row_identity_mode: None,
-                        row_identity_columns: vec![],
-                        row_locators: None,
-                        metadata_warning: None,
-                    })
-                }
-            }
-            Err(err) => Err(pg_error_to_db_error_with_sql(err, Some(sql))),
-        };
-
-        watcher.abort();
+        let watcher = self.watch_cancel(&cancel);
+        let result = self.run_statement(sql, limits).await;
+        watcher.finish().await;
         if tx_effect == Some(true) && result.is_ok() {
             self.in_transaction.store(true, Ordering::Relaxed);
         }
         result.map(|r| vec![r])
+    }
+
+    async fn stream_statement(
+        &self,
+        sql: &str,
+        cancel: CancellationToken,
+        batch_rows: usize,
+        out: mpsc::Sender<RowBatch>,
+    ) -> DbResult<()> {
+        let _turn = self.take_turn(&cancel).await?;
+        let watcher = self.watch_cancel(&cancel);
+        let result = self.stream_rows(sql, batch_rows, &out).await;
+        watcher.finish().await;
+        result
+    }
+
+    async fn begin_transaction(&self) -> DbResult<bool> {
+        if self.in_transaction.load(Ordering::Relaxed) {
+            return Err(open_transaction_error());
+        }
+        self.execute_statement("BEGIN", CancellationToken::new(), FetchLimits::default())
+            .await
+            .map(|_| true)
+    }
+
+    async fn commit(&self) -> DbResult<()> {
+        self.execute_statement("COMMIT", CancellationToken::new(), FetchLimits::default())
+            .await
+            .map(|_| ())
+    }
+
+    async fn rollback(&self) -> DbResult<()> {
+        self.execute_statement("ROLLBACK", CancellationToken::new(), FetchLimits::default())
+            .await
+            .map(|_| ())
     }
 
     async fn bulk_import_rows(
@@ -1501,7 +1717,8 @@ impl DbSession for PostgresSession {
         if rows.is_empty() || columns.is_empty() {
             return Ok(0);
         }
-        let watcher = self.spawn_cancel_listener(cancel);
+        let _turn = self.take_turn(&cancel).await?;
+        let watcher = self.watch_cancel(&cancel);
         let dialect = SqlDialect::Postgres;
         let target = dialect.quote_table(schema, table);
         let col_list: Vec<String> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
@@ -1510,12 +1727,11 @@ impl DbSession for PostgresSession {
             col_list.join(", ")
         );
 
-        if use_transaction {
-            self.client
-                .batch_execute("BEGIN")
-                .await
-                .map_err(pg_error_to_db_error)?;
-        }
+        let scope = if use_transaction {
+            Some(self.begin_scope().await?)
+        } else {
+            None
+        };
 
         let copy_res: DbResult<u64> = async {
             let sink = self
@@ -1573,25 +1789,11 @@ impl DbSession for PostgresSession {
         }
         .await;
 
-        let final_res = match copy_res {
-            Ok(n) => {
-                if use_transaction {
-                    self.client
-                        .batch_execute("COMMIT")
-                        .await
-                        .map_err(pg_error_to_db_error)?;
-                }
-                Ok(n)
-            }
-            Err(err) => {
-                if use_transaction {
-                    let _ = self.client.batch_execute("ROLLBACK").await;
-                }
-                Err(err)
-            }
+        let final_res = match scope {
+            Some(scope) => self.end_scope(scope, copy_res).await,
+            None => copy_res,
         };
-
-        watcher.abort();
+        watcher.finish().await;
         final_res
     }
 
@@ -1604,43 +1806,38 @@ impl DbSession for PostgresSession {
             return Err(DbError::ReadOnly);
         }
         self.invalidate_structure_cache();
-        let watcher = self.spawn_cancel_listener(cancel);
-        self.client
-            .batch_execute("BEGIN")
-            .await
-            .map_err(pg_error_to_db_error)?;
+        let _turn = self.take_turn(&cancel).await?;
+        let watcher = self.watch_cancel(&cancel);
+        let scope = self.begin_scope().await?;
 
-        let mut total = 0u64;
-        for (idx, stmt) in statements.iter().enumerate() {
-            match self.client.execute(stmt.sql.as_str(), &[]).await {
+        let work = async {
+            let mut total = 0u64;
+            for (idx, stmt) in statements.iter().enumerate() {
                 // The command tag excludes rows changed by triggers. A `BEFORE`
                 // trigger returning NULL reports 0 rows (and trips the guard).
-                Ok(n) => {
-                    if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
-                        let _ = self.client.batch_execute("ROLLBACK").await;
-                        watcher.abort();
-                        return Err(DbError::affected_rows_mismatch(
-                            idx,
-                            stmt.row_key.clone(),
-                            expected,
-                            n,
-                            &stmt.sql,
-                        ));
-                    }
-                    total += n;
+                let n = self
+                    .client
+                    .execute(stmt.sql.as_str(), &[])
+                    .await
+                    .map_err(pg_error_to_db_error)?;
+                if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
+                    return Err(DbError::affected_rows_mismatch(
+                        idx,
+                        stmt.row_key.clone(),
+                        expected,
+                        n,
+                        &stmt.sql,
+                    ));
                 }
-                Err(err) => {
-                    let _ = self.client.batch_execute("ROLLBACK").await;
-                    watcher.abort();
-                    return Err(pg_error_to_db_error(err));
-                }
+                total += n;
             }
+            Ok(total)
         }
+        .await;
 
-        let commit_res = self.client.batch_execute("COMMIT").await;
-        watcher.abort();
-        commit_res.map_err(pg_error_to_db_error)?;
-        Ok(total)
+        let result = self.end_scope(scope, work).await;
+        watcher.finish().await;
+        result
     }
 
     async fn query_table_page(
@@ -1770,7 +1967,15 @@ impl DbSession for PostgresSession {
         // the 3 s timeout, or in an aborted transaction after a failure.
         let count_sql = build_count_sql(schema, table, where_clause, SqlDialect::Postgres);
         let timeout_clamped = timeout_ms.clamp(200, 30_000);
-        let watcher = self.spawn_cancel_listener(cancel.clone());
+        let _turn = self.take_turn(&cancel).await?;
+        // Inside the user's transaction the timeout would stay in force until they
+        // commit, and hitting it would abort their work: undo both afterwards.
+        let savepoint = if self.in_transaction.load(Ordering::Relaxed) {
+            Some(self.begin_scope().await?)
+        } else {
+            None
+        };
+        let watcher = self.watch_cancel(&cancel);
         let outcome: Result<Option<i64>, tokio_postgres::Error> = if count_sql.contains(';') {
             // A user filter containing ';' must never reach the simple-query
             // protocol, where it would run as additional statements. The
@@ -1783,8 +1988,11 @@ impl DbSession for PostgresSession {
             {
                 Ok(res) => res.map(|row| row.get(0)),
                 Err(_) => {
-                    watcher.abort();
+                    drop(watcher);
                     self.send_cancel().await;
+                    if let Some(scope) = savepoint {
+                        self.rollback_scope(scope).await;
+                    }
                     return Ok(TableCountResult {
                         count: None,
                         estimated: false,
@@ -1802,7 +2010,10 @@ impl DbSession for PostgresSession {
                 })
             })
         };
-        watcher.abort();
+        watcher.finish().await;
+        if let Some(scope) = savepoint {
+            self.rollback_scope(scope).await;
+        }
 
         match outcome {
             Ok(total) => Ok(TableCountResult {

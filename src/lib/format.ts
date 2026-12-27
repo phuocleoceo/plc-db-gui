@@ -1,4 +1,4 @@
-import type { ColumnMeta, CopyFormat, DbValue } from "./bindings";
+import type { ColumnMeta, CopyFormat, DatabaseEngine, DbValue } from "./bindings";
 
 export function formatDbValue(val: DbValue | undefined): string {
   if (!val || val.type === "null") return "NULL";
@@ -95,69 +95,102 @@ function escapeDelimited(str: string, sep: string): string {
   return str;
 }
 
-export function rowToCsv(row: DbValue[]): string {
-  return row
-    .map((cell) => escapeDelimited(cell.type === "null" ? "" : formatDbValue(cell), ","))
-    .join(",");
+/** Mirrors `SqlDialect::quote_ident` in Rust. */
+export function quoteIdent(name: string, engine: DatabaseEngine): string {
+  if (engine === "mySql") return `\`${name.replaceAll("`", "``")}\``;
+  if (engine === "mssql") return `[${name.replaceAll("]", "]]")}]`;
+  return `"${name.replaceAll('"', '""')}"`;
 }
 
-export function rowToTsv(row: DbValue[]): string {
-  return row
-    .map((cell) => escapeDelimited(cell.type === "null" ? "" : formatDbValue(cell), "\t"))
-    .join("\t");
+function quoteString(text: string, engine: DatabaseEngine): string {
+  const escaped = engine === "mySql" ? text.replaceAll("\\", "\\\\") : text;
+  return `'${escaped.replaceAll("'", "''")}'`;
 }
 
-export function rowToJson(columns: ColumnMeta[], row: DbValue[]): string {
-  const obj: Record<string, unknown> = {};
-  columns.forEach((col, i) => {
-    const val = row[i];
-    if (!val || val.type === "null") {
-      obj[col.name] = null;
-    } else if (val.type === "bool" || val.type === "float64") {
-      obj[col.name] = val.value;
-    } else {
-      obj[col.name] = formatDbValue(val);
-    }
-  });
-  return JSON.stringify(obj, null, 2);
+function oracleDatetime(raw: string, timestamp: boolean): string | null {
+  const s = raw.trim().replace("T", " ").replace(/Z$/, " +00:00");
+  if (!/^\d{4}-\d\d-\d\d[\d\-:. +]*$/.test(s)) return null;
+  if (s.length === 10) return timestamp ? `TIMESTAMP '${s} 00:00:00'` : `DATE '${s}'`;
+  return `TIMESTAMP '${s}'`;
 }
 
-function sqlLiteral(cell: DbValue | undefined): string {
+function bytesLiteral(base64: string, engine: DatabaseEngine): string {
+  const hex = Array.from(atob(base64), (c) => c.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+  if (engine === "postgres") return `E'\\\\x${hex}'`;
+  if (engine === "mssql") return `0x${hex}`;
+  if (engine === "oracle") return `HEXTORAW('${hex}')`;
+  return `X'${hex}'`;
+}
+
+/** Mirrors `SqlDialect::format_literal` in Rust, which formats large copies. */
+export function sqlLiteral(cell: DbValue | undefined, engine: DatabaseEngine): string {
   if (!cell || cell.type === "null") return "NULL";
-  if (cell.type === "bool") return cell.value ? "TRUE" : "FALSE";
-  if (cell.type === "int64" || cell.type === "decimal" || cell.type === "float64") {
-    return String(cell.value);
+  switch (cell.type) {
+    case "bool":
+      if (engine === "mssql" || engine === "sqlite" || engine === "oracle") {
+        return cell.value ? "1" : "0";
+      }
+      return cell.value ? "TRUE" : "FALSE";
+    case "int64":
+    case "decimal":
+      return /^[\d+\-.eE]+$/.test(cell.value) ? cell.value : quoteString(cell.value, engine);
+    case "float64":
+      return Number.isFinite(cell.value) ? String(cell.value) : "NULL";
+    case "json":
+      return quoteString(cell.value, engine) + (engine === "postgres" ? "::jsonb" : "");
+    case "bytes":
+      return bytesLiteral(cell.value.base64, engine);
+    case "array": {
+      const items = cell.value.map((v) => sqlLiteral(v, engine)).join(", ");
+      return engine === "postgres" || engine === "duckDb" || engine === "clickHouse"
+        ? `ARRAY[${items}]`
+        : quoteString(`[${items}]`, engine);
+    }
+    case "truncated":
+      return quoteString(cell.value.preview, engine);
+    default: {
+      if (engine === "oracle" && (cell.type === "date" || cell.type === "timestamp")) {
+        const literal = oracleDatetime(cell.value, cell.type === "timestamp");
+        if (literal) return literal;
+      }
+      return (engine === "mssql" ? "N" : "") + quoteString(cell.value, engine);
+    }
   }
-  return `'${formatDbValue(cell).replaceAll("'", "''")}'`;
 }
 
-export function rowToSqlInsert(table: string, columns: ColumnMeta[], row: DbValue[]): string {
-  const cols = columns.map((c) => `"${c.name}"`).join(", ");
-  const vals = row.map((cell) => sqlLiteral(cell)).join(", ");
-  return `INSERT INTO "${table}" (${cols}) VALUES (${vals});`;
-}
-
-export function rowToSqlUpdate(
+function rowToSqlInsert(
   table: string,
   columns: ColumnMeta[],
   row: DbValue[],
-  selectedColIndices?: number[],
+  engine: DatabaseEngine,
 ): string {
-  const colIdx = selectedColIndices ?? columns.map((_, i) => i);
-  const pkCols = columns
-    .map((c, i) => (c.isPrimaryKey ? i : -1))
-    .filter((i) => i >= 0);
-  const whereCols = pkCols.length > 0 ? pkCols : [0];
+  const cols = columns.map((c) => quoteIdent(c.name, engine)).join(", ");
+  const vals = row.map((cell) => sqlLiteral(cell, engine)).join(", ");
+  return `INSERT INTO ${quoteIdent(table, engine)} (${cols}) VALUES (${vals});`;
+}
 
-  const sets = colIdx.map((i) => `"${columns[i].name}" = ${sqlLiteral(row[i])}`).join(", ");
+function rowToSqlUpdate(
+  table: string,
+  columns: ColumnMeta[],
+  row: DbValue[],
+  colIndices: number[],
+  engine: DatabaseEngine,
+): string {
+  const all = columns.map((_, i) => i);
+  const pkCols = all.filter((i) => columns[i].isPrimaryKey);
+  // Without a key, match every column: one column alone could match other rows.
+  const whereCols = pkCols.length > 0 ? pkCols : all;
+  const name = (i: number) => quoteIdent(columns[i].name, engine);
+
+  const sets = colIndices.map((i) => `${name(i)} = ${sqlLiteral(row[i], engine)}`).join(", ");
   const wheres = whereCols
     .map((i) => {
       const cell = row[i];
-      if (!cell || cell.type === "null") return `"${columns[i].name}" IS NULL`;
-      return `"${columns[i].name}" = ${sqlLiteral(cell)}`;
+      if (!cell || cell.type === "null") return `${name(i)} IS NULL`;
+      return `${name(i)} = ${sqlLiteral(cell, engine)}`;
     })
     .join(" AND ");
-  return `UPDATE "${table}" SET ${sets} WHERE ${wheres};`;
+  return `UPDATE ${quoteIdent(table, engine)} SET ${sets} WHERE ${wheres};`;
 }
 
 /**
@@ -169,6 +202,7 @@ export function formatGridSelection(
   rows: DbValue[][],
   colIndices: number[],
   format: CopyFormat,
+  engine: DatabaseEngine,
 ): string {
   if (rows.length === 0 || colIndices.length === 0) return "";
   const selectedCols = colIndices.map((i) => columns[i]);
@@ -231,12 +265,13 @@ export function formatGridSelection(
             tableName,
             selectedCols,
             colIndices.map((ci) => row[ci] ?? { type: "null" }),
+            engine,
           ),
         )
         .join("\n");
     case "sqlUpdate":
       return rows
-        .map((row) => rowToSqlUpdate(tableName, columns, row, colIndices))
+        .map((row) => rowToSqlUpdate(tableName, columns, row, colIndices, engine))
         .join("\n");
   }
 }

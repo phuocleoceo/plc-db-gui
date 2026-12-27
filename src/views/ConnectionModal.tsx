@@ -13,8 +13,16 @@ import {
 import { useConnectionStore } from "../stores/useConnectionStore";
 import { useUiStore } from "../stores/useUiStore";
 import { Button, Input, ModalDialog, Select, Switch } from "../components/ui/primitives";
+import { withHostKeyTrust } from "../lib/sshTrust";
+import { errorText } from "../lib/format";
 
-const ENGINES: { value: DatabaseEngine; label: string; defaultPort: number | null; fileBased?: boolean }[] = [
+const ENGINES: {
+  value: DatabaseEngine;
+  label: string;
+  defaultPort: number | null;
+  fileBased?: boolean;
+  unavailable?: boolean;
+}[] = [
   { value: "postgres", label: "PostgreSQL", defaultPort: 5432 },
   { value: "mySql", label: "MySQL / MariaDB", defaultPort: 3306 },
   { value: "sqlite", label: "SQLite", defaultPort: null, fileBased: true },
@@ -22,9 +30,26 @@ const ENGINES: { value: DatabaseEngine; label: string; defaultPort: number | nul
   { value: "oracle", label: "Oracle", defaultPort: 1521 },
   { value: "redis", label: "Redis", defaultPort: 6379 },
   { value: "mongoDb", label: "MongoDB", defaultPort: 27017 },
-  { value: "duckDb", label: "DuckDB", defaultPort: null, fileBased: true },
-  { value: "clickHouse", label: "ClickHouse", defaultPort: 8123 },
+  // Not part of the released app: only offered for a connection that already uses them.
+  { value: "duckDb", label: "DuckDB", defaultPort: null, fileBased: true, unavailable: true },
+  { value: "clickHouse", label: "ClickHouse", defaultPort: 8123, unavailable: true },
 ];
+
+type CertField = "caCertPath" | "clientCertPath" | "clientKeyPath";
+
+/** Certificate files the driver of `engine` can use. */
+function certFields(engine: DatabaseEngine): { key: CertField; label: string }[] {
+  const ca = { key: "caCertPath", label: "CA Certificate (PEM)" } as const;
+  if (engine === "mssql") return [ca];
+  if (engine === "mongoDb") {
+    return [ca, { key: "clientCertPath", label: "Client Certificate + Key (one PEM file)" }];
+  }
+  return [
+    ca,
+    { key: "clientCertPath", label: "Client Certificate (PEM)" },
+    { key: "clientKeyPath", label: "Client Private Key (PEM)" },
+  ];
+}
 
 function createEmptyConnection(): ConnectionConfig {
   const now = new Date().toISOString();
@@ -132,17 +157,24 @@ export function ConnectionModal() {
         connectionUri: parsed.engine === "mongoDb" ? uriInput : null,
       }));
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     }
   };
 
   const handleBrowseFile = async () => {
     const selected = await openFileDialog({
       multiple: false,
-      filters: [{ name: "Database Files", extensions: ["db", "sqlite", "sqlite3", "duckdb", "parquet"] }],
+      filters: [{ name: "Database Files", extensions: ["db", "sqlite", "sqlite3"] }],
     });
     if (typeof selected === "string") {
       setForm((prev) => ({ ...prev, filePath: selected }));
+    }
+  };
+
+  const handleBrowseCert = async (key: CertField) => {
+    const selected = await openFileDialog({ multiple: false });
+    if (typeof selected === "string") {
+      setForm((prev) => ({ ...prev, ssl: { ...prev.ssl, [key]: selected } }));
     }
   };
 
@@ -151,13 +183,13 @@ export function ConnectionModal() {
     setTestResult(null);
     setError(null);
     try {
-      const res = await api.testConnection(form);
+      const res = await withHostKeyTrust(() => api.testConnection(form));
       setTestResult(res);
     } catch (err) {
       setTestResult({
         success: false,
         latencyMs: 0,
-        message: typeof err === "object" && err && "message" in err ? String(err.message) : String(err),
+        message: errorText(err),
       });
     } finally {
       setTesting(false);
@@ -181,7 +213,7 @@ export function ConnectionModal() {
       await saveConnection(targetChanged ? { ...form, visibleSchemas: null } : form);
       close();
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setSaving(false);
     }
@@ -312,7 +344,9 @@ export function ConnectionModal() {
                 aria-label="Engine"
                 value={form.engine}
                 onValueChange={(val) => handleEngineChange(val as DatabaseEngine)}
-                options={ENGINES.map((eng) => ({ value: eng.value, label: eng.label }))}
+                options={ENGINES.filter((eng) => !eng.unavailable || eng.value === form.engine).map(
+                  (eng) => ({ value: eng.value, label: eng.label }),
+                )}
               />
             </div>
           </div>
@@ -462,6 +496,27 @@ export function ConnectionModal() {
               }
             />
           </div>
+
+          {!isFileBased &&
+            form.ssl.mode !== "disable" &&
+            certFields(form.engine).map(({ key, label }) => (
+              <label key={key} className="block space-y-1">
+                <span className="font-medium text-muted">{label}</span>
+                <div className="flex gap-1.5">
+                  <Input
+                    value={form.ssl[key] ?? ""}
+                    onChange={(e) =>
+                      setForm({ ...form, ssl: { ...form.ssl, [key]: e.target.value || null } })
+                    }
+                    placeholder="Optional"
+                  />
+                  <Button variant="outline" onClick={() => void handleBrowseCert(key)}>
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Browse
+                  </Button>
+                </div>
+              </label>
+            ))}
         </div>
       )}
 

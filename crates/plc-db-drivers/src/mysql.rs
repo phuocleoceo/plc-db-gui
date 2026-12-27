@@ -1,31 +1,144 @@
 use crate::{
-    apply_page_structure, build_cell_inspector_payload, empty_query_result, full_cell_sql,
-    group_cached_tables, take_single_cell, trim_page_sentinel, StructureCache,
+    apply_page_structure, build_cell_inspector_payload, build_insert_batches, empty_query_result,
+    full_cell_sql, group_cached_tables, open_transaction_error, take_single_cell, tls::path_option,
+    trim_page_sentinel, CancelWatcher, StructureCache,
 };
 use async_trait::async_trait;
 use futures::StreamExt;
+use mysql_async::consts::StatusFlags;
 use mysql_async::prelude::*;
-use mysql_async::{OptsBuilder, Pool, Row, SslOpts, Value};
+use mysql_async::{ClientIdentity, Conn, Opts, OptsBuilder, Pool, Row, SslOpts, Value};
 use plc_db_core::{
     CachedColumnMeta, CellInspectorPayload, CheckedStatement, ColumnDef, ColumnMeta,
     ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
     DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
-    PrimaryKeyDef, QueryResult, RoutineDef, RowLocator, SchemaCache, SchemaInfo, SslMode,
-    TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary, TriggerDef,
+    PrimaryKeyDef, QueryResult, RoutineDef, RowBatch, RowBatcher, RowLocator, SchemaCache,
+    SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind, TableStructure,
+    TableSummary, TriggerDef,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset,
-    is_repeatable_read, SqlDialect,
+    is_repeatable_read, sql_keywords, SqlDialect,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 
 pub struct MySqlDriver;
 
+/// An idle user connection is checked before use after this long: servers and
+/// firewalls close idle connections.
+const USER_CONN_PING_AFTER: Duration = Duration::from_secs(30);
+/// Longest wait for a killed statement to end before its connection is given up.
+const KILLED_STATEMENT_GRACE: Duration = Duration::from_secs(5);
+
+/// The connection all statements typed by the user run on, so `BEGIN`, `SET`,
+/// `USE`, temporary tables and locks last from one statement to the next. (Pool
+/// connections are reset on return, which would roll an open transaction back.)
+struct UserConn {
+    conn: Conn,
+    last_used: Instant,
+    /// A `SET`, `USE`, temporary table... was run on it (see [`sets_session_state`]).
+    stateful: bool,
+}
+
+/// Exclusive use of the user connection. Unless it is handed back with
+/// [`UserLease::give_back`] the connection is closed, which is what must happen
+/// when a call is dropped half-way through a response.
+struct UserLease<'a> {
+    slot: MutexGuard<'a, Option<UserConn>>,
+    user: UserConn,
+    pinned: &'a AtomicBool,
+}
+
+impl UserLease<'_> {
+    fn give_back(mut self) {
+        // After an error there is no OK packet: what was known before still holds.
+        if let Some(flags) = status_flags(&self.user.conn) {
+            let transaction = flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS)
+                || !flags.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT);
+            self.pinned
+                .store(transaction || self.user.stateful, Ordering::Relaxed);
+        }
+        self.user.last_used = Instant::now();
+        *self.slot = Some(self.user);
+    }
+}
+
+/// A connection for reads and grid saves: the user's while it holds state those
+/// must see (open transaction, temporary tables), a pooled one otherwise.
+enum WorkConn<'a> {
+    Pooled(Conn),
+    User(UserLease<'a>),
+}
+
+impl Deref for WorkConn<'_> {
+    type Target = Conn;
+    fn deref(&self) -> &Conn {
+        match self {
+            Self::Pooled(conn) => conn,
+            Self::User(lease) => &lease.user.conn,
+        }
+    }
+}
+
+impl DerefMut for WorkConn<'_> {
+    fn deref_mut(&mut self) -> &mut Conn {
+        match self {
+            Self::Pooled(conn) => conn,
+            Self::User(lease) => &mut lease.user.conn,
+        }
+    }
+}
+
+impl WorkConn<'_> {
+    fn release(self) {
+        if let Self::User(lease) = self {
+            lease.give_back();
+        }
+    }
+}
+
+/// Transaction around a batch of changes (see [`MySqlSession::begin_scope`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TxScope {
+    /// Our own `START TRANSACTION ... COMMIT`.
+    Own,
+    /// A savepoint inside the transaction the user has open.
+    Savepoint,
+    /// Autocommit is off and nothing was pending: the changes stay pending, like
+    /// those of any other statement in that mode.
+    Manual,
+}
+
+fn status_flags(conn: &Conn) -> Option<StatusFlags> {
+    conn.last_ok_packet().map(|ok| ok.status_flags())
+}
+
+/// Whether a statement leaves something behind that only exists on its connection.
+fn sets_session_state(sql: &str) -> bool {
+    let Some(words) = sql_keywords(sql) else {
+        return true;
+    };
+    match words.first().map(String::as_str) {
+        Some("SET" | "USE" | "LOCK" | "PREPARE") => true,
+        Some("CREATE") => words.iter().take(4).any(|w| w == "TEMPORARY"),
+        _ => false,
+    }
+}
+
 pub struct MySqlSession {
     pool: Pool,
+    opts: Opts,
+    user: Mutex<Option<UserConn>>,
+    /// The user connection holds state other work must see (see [`WorkConn`]). A
+    /// stale `true` is harmless: it only makes that work wait its turn.
+    pinned: AtomicBool,
     database: Option<String>,
     read_only: bool,
     structure_cache: StructureCache,
@@ -136,33 +249,179 @@ impl MySqlSession {
         }
     }
 
-    /// Runs a single-value COUNT on its own connection; on client timeout or
-    /// cancellation the server-side statement is killed, not just abandoned.
+    async fn open_user_conn(&self) -> DbResult<UserConn> {
+        let conn = Conn::new(self.opts.clone())
+            .await
+            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+        self.pinned.store(false, Ordering::Relaxed);
+        Ok(UserConn {
+            conn,
+            last_used: Instant::now(),
+            stateful: false,
+        })
+    }
+
+    /// Waits for the user connection (or `cancel`), opening it when needed.
+    async fn lease_user(&self, cancel: &CancellationToken) -> DbResult<UserLease<'_>> {
+        let mut slot = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(DbError::Cancelled),
+            slot = self.user.lock() => slot,
+        };
+        let mut user = match slot.take() {
+            Some(user) => user,
+            None => self.open_user_conn().await?,
+        };
+        if user.last_used.elapsed() > USER_CONN_PING_AFTER {
+            let alive = tokio::time::timeout(KILLED_STATEMENT_GRACE, user.conn.ping()).await;
+            if !matches!(alive, Ok(Ok(()))) {
+                // Replacing it silently would run the rest of a transaction with
+                // autocommit on, so the user has to know when one was lost.
+                if self.pinned.swap(false, Ordering::Relaxed) {
+                    return Err(DbError::ConnectionFailed(
+                        "The connection to MySQL was lost, and with it the open transaction or \
+                         session settings. Run the statements again from the start."
+                            .into(),
+                    ));
+                }
+                user = self.open_user_conn().await?;
+            }
+        }
+        Ok(UserLease {
+            slot,
+            user,
+            pinned: &self.pinned,
+        })
+    }
+
+    async fn work_conn(&self, cancel: &CancellationToken) -> DbResult<WorkConn<'_>> {
+        if self.pinned.load(Ordering::Relaxed) {
+            self.lease_user(cancel).await.map(WorkConn::User)
+        } else {
+            self.conn().await.map(WorkConn::Pooled)
+        }
+    }
+
+    fn watch_cancel(&self, cancel: &CancellationToken, conn_id: u32) -> CancelWatcher {
+        let pool = self.pool.clone();
+        CancelWatcher::spawn(cancel, async move {
+            if let Ok(mut killer) = pool.get_conn().await {
+                let _ = killer.query_drop(format!("KILL QUERY {conn_id}")).await;
+            }
+        })
+    }
+
+    /// Starts a unit of work that can be undone as a whole without ending a
+    /// transaction the user has open (`START TRANSACTION` would commit it).
+    async fn begin_scope(&self, conn: &mut Conn) -> DbResult<TxScope> {
+        // Any OK packet tells the current state. Outside a transaction the
+        // savepoint vanishes right away.
+        conn.query_drop("SAVEPOINT plc_batch")
+            .await
+            .map_err(map_mysql_err)?;
+        let flags = status_flags(conn).unwrap_or(StatusFlags::SERVER_STATUS_AUTOCOMMIT);
+        if flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS) {
+            return Ok(TxScope::Savepoint);
+        }
+        conn.query_drop("START TRANSACTION")
+            .await
+            .map_err(map_mysql_err)?;
+        Ok(if flags.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT) {
+            TxScope::Own
+        } else {
+            TxScope::Manual
+        })
+    }
+
+    /// Ends `scope` according to the outcome of the work done in it.
+    async fn end_scope<T>(
+        &self,
+        conn: &mut Conn,
+        scope: TxScope,
+        outcome: DbResult<T>,
+    ) -> DbResult<T> {
+        match outcome {
+            Ok(value) => {
+                let sql = match scope {
+                    TxScope::Own => "COMMIT",
+                    TxScope::Savepoint => "RELEASE SAVEPOINT plc_batch",
+                    TxScope::Manual => return Ok(value),
+                };
+                conn.query_drop(sql).await.map_err(map_mysql_err)?;
+                Ok(value)
+            }
+            Err(err) => {
+                let undo = match scope {
+                    TxScope::Own | TxScope::Manual => "ROLLBACK",
+                    TxScope::Savepoint => "ROLLBACK TO SAVEPOINT plc_batch",
+                };
+                let _ = conn.query_drop(undo).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Runs `COMMIT` / `ROLLBACK` / `START TRANSACTION` on the user connection.
+    async fn control_transaction(&self, sql: &str) -> DbResult<()> {
+        let mut lease = self.lease_user(&CancellationToken::new()).await?;
+        match lease.user.conn.query_drop(sql).await {
+            Ok(()) => {
+                lease.give_back();
+                Ok(())
+            }
+            Err(err) => {
+                // Kept after a server error: the transaction is still there.
+                if !err.is_fatal() {
+                    lease.give_back();
+                }
+                Err(map_mysql_err(err))
+            }
+        }
+    }
+
+    /// Runs a single-value COUNT; on client timeout or cancellation the
+    /// server-side statement is killed, not just abandoned.
     async fn bounded_count(
         &self,
         sql: &str,
         wait: Duration,
         cancel: &CancellationToken,
     ) -> DbResult<CountRun> {
-        let mut conn = self.conn().await?;
+        let mut conn = self.work_conn(cancel).await?;
         let conn_id = conn.id();
-        let (run, kill) = tokio::select! {
-            res = conn.query_first::<u64, _>(sql) => match res {
-                Ok(total) => (CountRun::Done(total), false),
-                Err(err) => match server_error_code(&err) {
+        let mut settled = true;
+        let run = {
+            let query = conn.query_first::<u64, _>(sql);
+            tokio::pin!(query);
+            let stopped = tokio::select! {
+                res = &mut query => Err(res),
+                _ = tokio::time::sleep(wait) => Ok(CountRun::TimedOut),
+                _ = cancel.cancelled() => Ok(CountRun::Cancelled),
+            };
+            match stopped {
+                Ok(run) => {
+                    self.kill_query(conn_id).await;
+                    // Read the reply, so the connection can be used again.
+                    settled = tokio::time::timeout(KILLED_STATEMENT_GRACE, &mut query)
+                        .await
+                        .is_ok();
+                    run
+                }
+                Err(Ok(total)) => CountRun::Done(total),
+                Err(Err(err)) => match server_error_code(&err) {
                     Some(ER_QUERY_TIMEOUT | ER_STATEMENT_TIMEOUT | ER_QUERY_INTERRUPTED) => {
-                        (CountRun::TimedOut, false)
+                        CountRun::TimedOut
                     }
-                    _ => (CountRun::Failed(err), false),
+                    _ => {
+                        settled = !err.is_fatal();
+                        CountRun::Failed(err)
+                    }
                 },
-            },
-            _ = tokio::time::sleep(wait) => (CountRun::TimedOut, true),
-            _ = cancel.cancelled() => (CountRun::Cancelled, true),
+            }
         };
-        if kill {
-            self.kill_query(conn_id).await;
+        if settled {
+            conn.release();
         }
-        drop(conn);
         Ok(run)
     }
 
@@ -244,11 +503,25 @@ impl DbDriver for MySqlDriver {
                 ssl_opts = ssl_opts
                     .with_danger_accept_invalid_certs(true)
                     .with_danger_skip_domain_validation(true);
+            } else if config.ssl.mode == SslMode::VerifyCa {
+                ssl_opts = ssl_opts.with_danger_skip_domain_validation(true);
+            }
+            if let Some(ca) = path_option(&config.ssl.ca_cert_path) {
+                ssl_opts = ssl_opts.with_root_certs(vec![PathBuf::from(ca).into()]);
+            }
+            if let (Some(cert), Some(key)) = (
+                path_option(&config.ssl.client_cert_path),
+                path_option(&config.ssl.client_key_path),
+            ) {
+                ssl_opts = ssl_opts.with_client_identity(Some(ClientIdentity::new(
+                    PathBuf::from(cert).into(),
+                    PathBuf::from(key).into(),
+                )));
             }
             opts = opts.ssl_opts(ssl_opts);
         }
 
-        let pool = Pool::new(opts);
+        let mut pool = Pool::new(opts.clone());
         let mut conn = pool
             .get_conn()
             .await
@@ -257,6 +530,19 @@ impl DbDriver for MySqlDriver {
             .query_first("SELECT VERSION()")
             .await
             .map_err(|e| DbError::ConnectionFailed(format!("MySQL ping failed: {e}")))?;
+        if config.read_only {
+            // Second line of defence behind the statement check: also stops writes
+            // hidden in functions. `setup` commands run again after every reset.
+            // Some proxies and very old servers reject it, so it is best effort.
+            const READ_ONLY: &str = "SET SESSION TRANSACTION READ ONLY";
+            match conn.query_drop(READ_ONLY).await {
+                Ok(()) => {
+                    opts = opts.setup(vec![READ_ONLY]);
+                    pool = Pool::new(opts.clone());
+                }
+                Err(err) => tracing::warn!("Could not make the MySQL session read-only: {err}"),
+            }
+        }
         drop(conn);
         let is_mariadb = version
             .as_deref()
@@ -264,6 +550,9 @@ impl DbDriver for MySqlDriver {
 
         Ok(Arc::new(MySqlSession {
             pool,
+            opts: opts.into(),
+            user: Mutex::new(None),
+            pinned: AtomicBool::new(false),
             database: config.database.clone(),
             read_only: config.read_only,
             structure_cache: StructureCache::default(),
@@ -765,7 +1054,72 @@ impl DbSession for MySqlSession {
         cancel: CancellationToken,
         limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
-        self.run_statement(sql, cancel, limits, true).await
+        let mut lease = self.lease_user(&cancel).await?;
+        if sets_session_state(sql) {
+            lease.user.stateful = true;
+            self.pinned.store(true, Ordering::Relaxed);
+        }
+        let (result, reusable) = self
+            .run_statement(&mut lease.user.conn, sql, cancel, limits, true)
+            .await;
+        if reusable {
+            lease.give_back();
+        }
+        result
+    }
+
+    async fn stream_statement(
+        &self,
+        sql: &str,
+        cancel: CancellationToken,
+        batch_rows: usize,
+        out: mpsc::Sender<RowBatch>,
+    ) -> DbResult<()> {
+        let mut conn = self.work_conn(&cancel).await?;
+        let conn_id = conn.id();
+        let watcher = self.watch_cancel(&cancel, conn_id);
+        let result = self
+            .stream_rows(&mut conn, conn_id, sql, batch_rows, &out)
+            .await;
+        watcher.finish().await;
+        match result {
+            Ok(()) => {
+                conn.release();
+                Ok(())
+            }
+            Err(err) => {
+                if !err.is_fatal() {
+                    conn.release();
+                }
+                Err(map_mysql_err(err))
+            }
+        }
+    }
+
+    async fn begin_transaction(&self) -> DbResult<bool> {
+        let mut lease = self.lease_user(&CancellationToken::new()).await?;
+        let conn = &mut lease.user.conn;
+        conn.query_drop("DO 0").await.map_err(map_mysql_err)?;
+        let open =
+            status_flags(conn).is_some_and(|f| f.contains(StatusFlags::SERVER_STATUS_IN_TRANS));
+        if !open {
+            conn.query_drop("START TRANSACTION")
+                .await
+                .map_err(map_mysql_err)?;
+        }
+        lease.give_back();
+        if open {
+            return Err(open_transaction_error());
+        }
+        Ok(true)
+    }
+
+    async fn commit(&self) -> DbResult<()> {
+        self.control_transaction("COMMIT").await
+    }
+
+    async fn rollback(&self) -> DbResult<()> {
+        self.control_transaction("ROLLBACK").await
     }
 
     async fn bulk_import_rows(
@@ -775,7 +1129,7 @@ impl DbSession for MySqlSession {
         columns: &[String],
         rows: &[Vec<DbValue>],
         use_transaction: bool,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> DbResult<u64> {
         if self.read_only {
             return Err(DbError::ReadOnly);
@@ -787,77 +1141,27 @@ impl DbSession for MySqlSession {
         let target = dialect.quote_table(schema, table);
         let cols: Vec<String> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
         let prefix = format!("INSERT INTO {target} ({}) VALUES ", cols.join(", "));
-
-        let mut statements = Vec::new();
-        for chunk in rows.chunks(500) {
-            let tuples: Vec<String> = chunk
-                .iter()
-                .map(|r| {
-                    let vals: Vec<String> = r.iter().map(|v| dialect.format_literal(v)).collect();
-                    format!("({})", vals.join(", "))
-                })
-                .collect();
-            statements.push(format!("{prefix}{}", tuples.join(", ")));
-        }
-
-        if use_transaction {
-            self.execute_transaction(&statements, CancellationToken::new())
-                .await
-        } else {
-            let mut conn = self
-                .pool
-                .get_conn()
-                .await
-                .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
-            let mut total = 0u64;
-            for stmt in &statements {
-                conn.query_drop(stmt).await.map_err(map_mysql_err)?;
-                total += conn.affected_rows();
-            }
-            Ok(total)
-        }
+        let statements: Vec<CheckedStatement> = build_insert_batches(&prefix, rows, 500, dialect)
+            .into_iter()
+            .map(|sql| CheckedStatement {
+                sql,
+                expected_rows: None,
+                row_key: None,
+            })
+            .collect();
+        self.run_batch(&statements, use_transaction, cancel).await
     }
 
     async fn execute_checked_transaction(
         &self,
         statements: &[CheckedStatement],
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> DbResult<u64> {
         if self.read_only {
             return Err(DbError::ReadOnly);
         }
         self.structure_cache.clear();
-        let mut conn = self
-            .pool
-            .get_conn()
-            .await
-            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
-        let mut tx = conn
-            .start_transaction(mysql_async::TxOpts::default())
-            .await
-            .map_err(map_mysql_err)?;
-        let mut total = 0u64;
-        for (idx, stmt) in statements.iter().enumerate() {
-            if let Err(err) = tx.query_drop(stmt.sql.as_str()).await {
-                let _ = tx.rollback().await;
-                return Err(map_mysql_err(err));
-            }
-            // Matched rows (CLIENT_FOUND_ROWS); trigger changes are not counted.
-            let n = tx.affected_rows();
-            if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
-                let _ = tx.rollback().await;
-                return Err(DbError::affected_rows_mismatch(
-                    idx,
-                    stmt.row_key.clone(),
-                    expected,
-                    n,
-                    &stmt.sql,
-                ));
-            }
-            total += n;
-        }
-        tx.commit().await.map_err(map_mysql_err)?;
-        Ok(total)
+        self.run_batch(statements, true, cancel).await
     }
 
     async fn query_table_page(
@@ -898,19 +1202,26 @@ impl DbSession for MySqlSession {
             .ok()
         };
 
+        let page_fut = async {
+            let mut conn = self.work_conn(&cancel).await?;
+            let limits = FetchLimits {
+                max_rows: Some(fetch_limit),
+                ..Default::default()
+            };
+            let (result, reusable) = self
+                .run_statement(&mut conn, &sql, cancel.clone(), limits, false)
+                .await;
+            if reusable {
+                conn.release();
+            }
+            result
+        };
+
         // SELECT, (cached) structure and count each take their own pool
         // connection, so they run in parallel instead of back-to-back.
         // `max_rows` = LIMIT + 1 so the sentinel row never triggers KILL QUERY.
         let (results, structure, count) = tokio::join!(
-            self.run_statement(
-                &sql,
-                cancel.clone(),
-                FetchLimits {
-                    max_rows: Some(fetch_limit),
-                    ..Default::default()
-                },
-                false,
-            ),
+            page_fut,
             self.cached_table_structure(request.schema.as_deref(), &request.table),
             count_fut,
         );
@@ -1017,12 +1328,11 @@ impl DbSession for MySqlSession {
         locator: &RowLocator,
     ) -> DbResult<CellInspectorPayload> {
         let sql = full_cell_sql(schema, table, column, locator, SqlDialect::MySql)?;
-        let mut conn = self
-            .pool
-            .get_conn()
-            .await
-            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
-        let rows: Vec<Row> = conn.query(&sql).await.map_err(map_mysql_err)?;
+        let mut conn = self.work_conn(&CancellationToken::new()).await?;
+        let rows: Result<Vec<Row>, _> = conn.query(&sql).await;
+        // Also after an error: dropping it would discard an open transaction.
+        conn.release();
+        let rows = rows.map_err(map_mysql_err)?;
         let val = take_single_cell(
             rows.into_iter()
                 .map(|r| {
@@ -1068,15 +1378,17 @@ impl MySqlSession {
     /// stops by itself and nothing has to be killed or drained. Grid pages pass
     /// `false`: their SQL already carries `LIMIT n + 1`, and the two extra
     /// SET round trips would be pure overhead.
+    ///
+    /// Also returns whether `conn` may run another statement.
     async fn run_statement(
         &self,
+        conn: &mut Conn,
         sql: &str,
         cancel: CancellationToken,
         limits: FetchLimits,
         cap_selects: bool,
-    ) -> DbResult<Vec<QueryResult>> {
+    ) -> (DbResult<Vec<QueryResult>>, bool) {
         let start = Instant::now();
-        let mut conn = self.conn().await?;
         let conn_id = conn.id();
 
         let max_rows = limits.max_rows.map(|m| m as usize);
@@ -1090,47 +1402,22 @@ impl MySqlSession {
                     .query_drop(format!("SET SESSION sql_select_limit = {}", limit + 1))
                     .await
                     .is_ok();
-                if select_limit_set {
-                    // Safety net if this future is dropped before the reset
-                    // below runs: COM_RESET_CONNECTION on return to the pool.
-                    conn.reset_connection(true);
-                }
             }
         }
 
-        let kill_pool = self.pool.clone();
-        let watcher = tokio::spawn(async move {
-            cancel.cancelled().await;
-            if let Ok(mut killer) = kill_pool.get_conn().await {
-                let _ = killer.query_drop(format!("KILL QUERY {conn_id}")).await;
-            }
-        });
+        let watcher = self.watch_cancel(&cancel, conn_id);
 
         let mut results = Vec::new();
         let query_res = async {
-            let mut result_set = conn.query_iter(sql).await.map_err(map_mysql_err)?;
+            let mut result_set = conn.query_iter(sql).await?;
             while !result_set.is_empty() {
-                let cols_meta: Vec<ColumnMeta> = result_set
-                    .columns()
-                    .map(|cols| {
-                        cols.iter()
-                            .map(|c| ColumnMeta {
-                                name: c.name_str().into_owned(),
-                                data_type: format!("{:?}", c.column_type()),
-                                nullable: true,
-                                is_primary_key: false,
-                                fk_ref_table: None,
-                                fk_ref_column: None,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let cols_meta = column_metas(result_set.columns().as_deref().unwrap_or_default());
 
                 if cols_meta.is_empty() {
                     // DDL (ALTER / DROP / CREATE ...) may change table structure.
                     self.structure_cache.clear();
                     let affected = result_set.affected_rows();
-                    let _ = result_set.collect::<Row>().await.map_err(map_mysql_err)?;
+                    let _ = result_set.collect::<Row>().await?;
                     results.push(QueryResult {
                         columns: vec![],
                         rows: vec![],
@@ -1152,11 +1439,9 @@ impl MySqlSession {
                         Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));
                     let mut has_more = false;
 
-                    if let Some(mut stream) =
-                        result_set.stream::<Row>().await.map_err(map_mysql_err)?
-                    {
+                    if let Some(mut stream) = result_set.stream::<Row>().await? {
                         while let Some(row_res) = stream.next().await {
-                            let r = row_res.map_err(map_mysql_err)?;
+                            let r = row_res?;
                             if let Some(limit) = max_rows {
                                 if rows.len() >= limit {
                                     has_more = true;
@@ -1221,22 +1506,134 @@ impl MySqlSession {
                     metadata_warning: None,
                 });
             }
-            Ok::<Vec<QueryResult>, DbError>(results)
+            Ok::<Vec<QueryResult>, mysql_async::Error>(results)
         }
         .await;
 
-        watcher.abort();
-        if select_limit_set {
-            // Runs on success and error alike (the async block above never
-            // returns early out of this function).
-            // If this fails the connection is still flagged for
-            // COM_RESET_CONNECTION, so the limit never leaks to later queries.
-            let _ = conn
+        watcher.finish().await;
+        let mut reusable = !matches!(&query_res, Err(err) if err.is_fatal());
+        if select_limit_set && reusable {
+            // Left in force, the limit would silently cut later results short.
+            reusable = conn
                 .query_drop("SET SESSION sql_select_limit = DEFAULT")
-                .await;
+                .await
+                .is_ok();
         }
-        query_res
+        (query_res.map_err(map_mysql_err), reusable)
     }
+
+    /// Sends the rows of the first result set of `sql` to `out` as they arrive.
+    async fn stream_rows(
+        &self,
+        conn: &mut Conn,
+        conn_id: u32,
+        sql: &str,
+        batch_rows: usize,
+        out: &mpsc::Sender<RowBatch>,
+    ) -> Result<(), mysql_async::Error> {
+        let mut result_set = conn.query_iter(sql).await?;
+        let columns = column_metas(result_set.columns().as_deref().unwrap_or_default());
+        if !columns.is_empty() {
+            let mut batcher = RowBatcher::new(columns, batch_rows);
+            let mut receiver_gone = false;
+            if let Some(mut stream) = result_set.stream::<Row>().await? {
+                while let Some(row) = stream.next().await {
+                    let vals = row?
+                        .unwrap()
+                        .into_iter()
+                        .map(|v| mysql_val_to_db_value(v, false))
+                        .collect();
+                    if let Some(batch) = batcher.push(vals) {
+                        if out.send(batch).await.is_err() {
+                            receiver_gone = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if receiver_gone {
+                if is_repeatable_read(sql) {
+                    self.kill_query(conn_id).await;
+                }
+                let _ = result_set.drop_result().await;
+                return Ok(());
+            }
+            if let Some(batch) = batcher.finish() {
+                let _ = out.send(batch).await;
+            }
+        }
+        result_set.drop_result().await
+    }
+
+    /// Runs changes in order; with `atomic`, either all of them apply or none.
+    async fn run_batch(
+        &self,
+        statements: &[CheckedStatement],
+        atomic: bool,
+        cancel: CancellationToken,
+    ) -> DbResult<u64> {
+        let mut conn = self.work_conn(&cancel).await?;
+        let watcher = self.watch_cancel(&cancel, conn.id());
+        let scope = if atomic {
+            match self.begin_scope(&mut conn).await {
+                Ok(scope) => Some(scope),
+                Err(err) => {
+                    conn.release();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let work = async {
+            let mut total = 0u64;
+            for (idx, stmt) in statements.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(DbError::Cancelled);
+                }
+                conn.query_drop(stmt.sql.as_str())
+                    .await
+                    .map_err(map_mysql_err)?;
+                // Matched rows (CLIENT_FOUND_ROWS); trigger changes are not counted.
+                let n = conn.affected_rows();
+                if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
+                    return Err(DbError::affected_rows_mismatch(
+                        idx,
+                        stmt.row_key.clone(),
+                        expected,
+                        n,
+                        &stmt.sql,
+                    ));
+                }
+                total += n;
+            }
+            Ok(total)
+        }
+        .await;
+        // Before the scope ends: a late KILL would hit the COMMIT / ROLLBACK.
+        watcher.finish().await;
+        let result = match scope {
+            Some(scope) => self.end_scope(&mut conn, scope, work).await,
+            None => work,
+        };
+        // A broken connection is noticed (and replaced) by its next user.
+        conn.release();
+        result
+    }
+}
+
+fn column_metas(columns: &[mysql_async::Column]) -> Vec<ColumnMeta> {
+    columns
+        .iter()
+        .map(|c| ColumnMeta {
+            name: c.name_str().into_owned(),
+            data_type: format!("{:?}", c.column_type()),
+            nullable: true,
+            is_primary_key: false,
+            fk_ref_table: None,
+            fk_ref_column: None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1256,6 +1653,43 @@ mod tests {
         assert!(!is_plain_select("SELECTED"));
         assert!(!is_plain_select("SHOW TABLES"));
         assert!(!is_plain_select("/* unterminated SELECT 1"));
+    }
+
+    #[test]
+    fn detects_statements_that_leave_session_state() {
+        for sql in [
+            "SET @a = 1",
+            "use shop",
+            "/* x */ CREATE TEMPORARY TABLE t (a INT)",
+            "LOCK TABLES t WRITE",
+            "SELECT 'unterminated",
+        ] {
+            assert!(sets_session_state(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT 1",
+            "CREATE TABLE t (a INT)",
+            "INSERT INTO t VALUES (1)",
+        ] {
+            assert!(!sets_session_state(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn insert_batches_are_bounded_by_rows_and_bytes() {
+        let small: Vec<Vec<DbValue>> = (0..5).map(|i| vec![DbValue::int64(i)]).collect();
+        let sql = build_insert_batches("INSERT INTO t VALUES ", &small, 2, SqlDialect::MySql);
+        assert_eq!(
+            sql,
+            [
+                "INSERT INTO t VALUES (0), (1)",
+                "INSERT INTO t VALUES (2), (3)",
+                "INSERT INTO t VALUES (4)"
+            ]
+        );
+        let wide = vec![vec![DbValue::Text("x".repeat(500 * 1024))]; 3];
+        let sql = build_insert_batches("INSERT INTO t VALUES ", &wide, 500, SqlDialect::MySql);
+        assert_eq!(sql.len(), 3);
     }
 
     #[test]

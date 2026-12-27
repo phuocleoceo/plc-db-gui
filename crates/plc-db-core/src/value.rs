@@ -196,6 +196,25 @@ impl DbValue {
         }
     }
 
+    /// Rough heap + inline size, used to bound buffered rows by memory.
+    pub fn approx_bytes(&self) -> usize {
+        let heap = match self {
+            Self::Null | Self::Bool(_) | Self::Float64(_) => 0,
+            Self::Int64(s)
+            | Self::Decimal(s)
+            | Self::Text(s)
+            | Self::Date(s)
+            | Self::Time(s)
+            | Self::Timestamp(s)
+            | Self::Json(s)
+            | Self::Uuid(s) => s.len(),
+            Self::Bytes { base64, .. } => base64.len(),
+            Self::Array(items) => items.iter().map(Self::approx_bytes).sum(),
+            Self::Truncated { preview, .. } => preview.len(),
+        };
+        std::mem::size_of::<Self>() + heap
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }

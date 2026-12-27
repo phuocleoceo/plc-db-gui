@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { api, type TransactionState } from "../lib/bindings";
 import { useConnectionStore } from "./useConnectionStore";
 import { useUiStore } from "./useUiStore";
+import { errorText } from "../lib/format";
 
 /**
  * Pending-transaction state for manual-commit sessions (Oracle). Other engines
@@ -19,9 +20,6 @@ interface TransactionStoreState {
 export function isManualTransactionSession(sessionId: string): boolean {
   return useConnectionStore.getState().activeSessions[sessionId]?.engine === "oracle";
 }
-
-const errorText = (err: unknown) =>
-  typeof err === "object" && err && "message" in err ? String(err.message) : String(err);
 
 export const useTransactionStore = create<TransactionStoreState>((set) => ({
   bySession: {},

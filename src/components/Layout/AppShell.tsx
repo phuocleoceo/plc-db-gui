@@ -31,6 +31,7 @@ import { ObjectTree } from "../ObjectTree/ObjectTree";
 import { Badge, Button } from "../ui/primitives";
 import { StatusBar } from "./StatusBar";
 import { TabBar } from "./TabBar";
+import { errorText } from "../../lib/format";
 
 // U-13: Lazy-load heavy CodeMirror QueryTab and secondary views so cold start remains < 800ms
 const QueryTab = lazy(() =>
@@ -322,7 +323,7 @@ export function AppShell({ isDark }: { isDark: boolean }) {
       pushToast({
         kind: "error",
         title: "Failed to enable Read-Only mode",
-        detail: String(err),
+        detail: errorText(err),
       });
     } finally {
       setLockingProd(false);
@@ -346,7 +347,7 @@ export function AppShell({ isDark }: { isDark: boolean }) {
       openQueryTab({ sessionId: sess.sessionId, connectionId: conn.id });
       setStatusMessage(`Connected to ${conn.name}`);
     } catch (err) {
-      pushToast({ kind: "error", title: `Failed to connect to ${conn.name}`, detail: String(err) });
+      pushToast({ kind: "error", title: `Failed to connect to ${conn.name}`, detail: errorText(err) });
     }
   };
 
@@ -391,7 +392,7 @@ export function AppShell({ isDark }: { isDark: boolean }) {
         sql: "CREATE TABLE demo_users (id INTEGER PRIMARY KEY, name TEXT, email TEXT);\nINSERT INTO demo_users VALUES (1, 'Alice', 'alice@example.com'), (2, 'Bob', 'bob@example.com');\nSELECT * FROM demo_users;",
       });
     } catch (err) {
-      pushToast({ kind: "error", title: "Could not create SQLite sample", detail: String(err) });
+      pushToast({ kind: "error", title: "Could not create SQLite sample", detail: errorText(err) });
     }
   };
 

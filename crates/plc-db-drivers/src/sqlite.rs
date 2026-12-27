@@ -1,22 +1,29 @@
 use crate::{
     apply_page_structure, build_cell_inspector_payload, empty_query_result,
-    fetch_page_with_row_ids, full_cell_sql, row_id_page_sql, take_single_cell, trim_page_sentinel,
+    fetch_page_with_row_ids, full_cell_sql, open_transaction_error, row_id_page_sql,
+    take_single_cell, trim_page_sentinel, CancelWatcher,
 };
 use async_trait::async_trait;
+use base64::Engine as _;
 use plc_db_core::{
     CachedColumnMeta, CachedTableMeta, CellInspectorPayload, CheckedStatement, ColumnDef,
     ColumnMeta, ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo,
     DbDriver, DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
-    HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RowLocator, SchemaCache, SchemaInfo,
-    TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary, TriggerDef,
+    HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RowBatch, RowBatcher, RowLocator,
+    SchemaCache, SchemaInfo, TableCountResult, TableDataRequest, TableKind, TableStructure,
+    TableSummary, TriggerDef,
 };
 use plc_db_sql::{
     build_count_sql, build_select_page_sql_with_keyset, sqlite_rowid_alias, SqlDialect,
 };
-use rusqlite::{types::ValueRef, Connection, InterruptHandle, OpenFlags};
+use rusqlite::{
+    types::{Value as SqlValue, ValueRef},
+    Connection, InterruptHandle, OpenFlags,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub struct SqliteDriver;
@@ -144,6 +151,150 @@ fn sqlite_val_to_db_value(v: ValueRef<'_>, grid: bool) -> DbValue {
     }
 }
 
+fn sqlite_err(err: rusqlite::Error) -> DbError {
+    match err {
+        rusqlite::Error::SqliteFailure(e, _)
+            if e.code == rusqlite::ErrorCode::OperationInterrupted =>
+        {
+            DbError::Cancelled
+        }
+        other => DbError::QueryFailed {
+            message: other.to_string(),
+            line: None,
+            col: None,
+            detail: None,
+        },
+    }
+}
+
+fn result_columns(stmt: &rusqlite::Statement<'_>) -> Vec<ColumnMeta> {
+    stmt.columns()
+        .map(|c| ColumnMeta {
+            name: c.name().to_string(),
+            data_type: c.decl_type().unwrap_or("TEXT").to_string(),
+            nullable: true,
+            is_primary_key: false,
+            fk_ref_table: None,
+            fk_ref_column: None,
+        })
+        .collect()
+}
+
+/// Runs `work` as a unit that applies completely or not at all. Inside a
+/// transaction the user has open it is a savepoint, so that one stays theirs.
+fn atomically<T>(conn: &Connection, work: impl FnOnce(&Connection) -> DbResult<T>) -> DbResult<T> {
+    let (begin, commit, undo) = if conn.is_autocommit() {
+        ("BEGIN", "COMMIT", "ROLLBACK")
+    } else {
+        (
+            "SAVEPOINT plc_batch",
+            "RELEASE plc_batch",
+            "ROLLBACK TO plc_batch; RELEASE plc_batch",
+        )
+    };
+    conn.execute_batch(begin).map_err(sqlite_err)?;
+    let result = work(conn).and_then(|value| {
+        conn.execute_batch(commit)
+            .map(|()| value)
+            .map_err(sqlite_err)
+    });
+    if result.is_err() {
+        let _ = conn.execute_batch(undo);
+    }
+    result
+}
+
+/// A bound parameter storing the same value as the literal of
+/// `SqlDialect::format_literal` would.
+fn bind_value(value: &DbValue) -> SqlValue {
+    match value {
+        DbValue::Null => SqlValue::Null,
+        DbValue::Bool(b) => SqlValue::Integer(i64::from(*b)),
+        DbValue::Int64(s) | DbValue::Decimal(s) => s
+            .parse::<i64>()
+            .map(SqlValue::Integer)
+            .or_else(|_| s.parse::<f64>().map(SqlValue::Real))
+            .unwrap_or_else(|_| SqlValue::Text(s.clone())),
+        DbValue::Float64(f) if f.is_finite() => SqlValue::Real(*f),
+        DbValue::Float64(_) => SqlValue::Null,
+        DbValue::Text(s)
+        | DbValue::Date(s)
+        | DbValue::Time(s)
+        | DbValue::Timestamp(s)
+        | DbValue::Json(s)
+        | DbValue::Uuid(s) => SqlValue::Text(s.clone()),
+        DbValue::Bytes { base64, .. } => base64::engine::general_purpose::STANDARD
+            .decode(base64)
+            .map(SqlValue::Blob)
+            .unwrap_or_else(|_| SqlValue::Text(base64.clone())),
+        DbValue::Array(items) => {
+            let inner: Vec<String> = items
+                .iter()
+                .map(|v| SqlDialect::Sqlite.format_literal(v))
+                .collect();
+            SqlValue::Text(format!("[{}]", inner.join(", ")))
+        }
+        DbValue::Truncated { preview, .. } => SqlValue::Text(preview.clone()),
+    }
+}
+
+impl SqliteSession {
+    /// Runs `work` with the connection on a blocking thread. `cancel` interrupts it
+    /// only while it is the one using the connection: `sqlite3_interrupt` stops
+    /// whatever statement is running, which may belong to someone else as long as
+    /// this call is still waiting for its turn.
+    async fn with_conn<T, W>(&self, cancel: &CancellationToken, work: W) -> DbResult<T>
+    where
+        T: Send + 'static,
+        W: FnOnce(&Connection) -> DbResult<T> + Send + 'static,
+    {
+        let running = Arc::new(Mutex::new(false));
+        let watcher = CancelWatcher::spawn(cancel, {
+            let running = Arc::clone(&running);
+            let interrupt = Arc::clone(&self.interrupt);
+            async move {
+                // Repeated: an interrupt between two statements has no effect.
+                loop {
+                    if let Ok(running) = running.lock() {
+                        if *running {
+                            interrupt.interrupt();
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        });
+        let conn = Arc::clone(&self.conn);
+        let token = cancel.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+            let set_running = |on: bool| {
+                if let Ok(mut running) = running.lock() {
+                    *running = on;
+                }
+            };
+            if token.is_cancelled() {
+                return Err(DbError::Cancelled);
+            }
+            set_running(true);
+            let result = work(&guard);
+            set_running(false);
+            result
+        })
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?;
+        drop(watcher);
+        result
+    }
+
+    async fn run_batch_sql(&self, sql: &'static str) -> DbResult<()> {
+        self.with_conn(&CancellationToken::new(), move |conn| {
+            conn.execute_batch(sql).map_err(sqlite_err)
+        })
+        .await
+    }
+}
+
 fn run_query_sync(
     conn: &Connection,
     sql: &str,
@@ -152,21 +303,11 @@ fn run_query_sync(
     cancel: &CancellationToken,
 ) -> DbResult<QueryResult> {
     let start = Instant::now();
-    let mut stmt = conn.prepare(sql).map_err(|e| DbError::QueryFailed {
-        message: e.to_string(),
-        line: None,
-        col: None,
-        detail: None,
-    })?;
+    let mut stmt = conn.prepare(sql).map_err(sqlite_err)?;
 
     let col_count = stmt.column_count();
     if col_count == 0 {
-        let affected = stmt.execute([]).map_err(|e| DbError::QueryFailed {
-            message: e.to_string(),
-            line: None,
-            col: None,
-            detail: None,
-        })?;
+        let affected = stmt.execute([]).map_err(sqlite_err)?;
         return Ok(QueryResult {
             columns: vec![],
             rows: vec![],
@@ -184,55 +325,16 @@ fn run_query_sync(
         });
     }
 
-    let columns: Vec<ColumnMeta> = (0..col_count)
-        .map(|i| ColumnMeta {
-            name: stmt.column_name(i).unwrap_or("column").to_string(),
-            data_type: stmt
-                .columns()
-                .get(i)
-                .and_then(|c| c.decl_type())
-                .unwrap_or("TEXT")
-                .to_string(),
-            nullable: true,
-            is_primary_key: false,
-            fk_ref_table: None,
-            fk_ref_column: None,
-        })
-        .collect();
+    let columns = result_columns(&stmt);
 
     let max_rows = limits.max_rows.map(|m| m as usize);
     let grid = truncate_large && !limits.full_values;
     let mut rows_out = Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));
     let mut has_more = false;
-    let mut rows = stmt.query([]).map_err(|e| DbError::QueryFailed {
-        message: e.to_string(),
-        line: None,
-        col: None,
-        detail: None,
-    })?;
+    let mut rows = stmt.query([]).map_err(sqlite_err)?;
 
     let mut stepped = 0usize;
-    while let Some(row) = rows.next().map_err(|e| {
-        if matches!(
-            e,
-            rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error {
-                    code: rusqlite::ErrorCode::OperationInterrupted,
-                    ..
-                },
-                _
-            )
-        ) {
-            DbError::Cancelled
-        } else {
-            DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            }
-        }
-    })? {
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
         stepped += 1;
         if stepped.is_multiple_of(256) && cancel.is_cancelled() {
             return Err(DbError::Cancelled);
@@ -745,79 +847,112 @@ impl DbSession for SqliteSession {
         cancel: CancellationToken,
         limits: FetchLimits,
     ) -> DbResult<Vec<QueryResult>> {
-        let conn = Arc::clone(&self.conn);
-        let sql_owned = sql.to_string();
-
-        // Wire `sqlite3_interrupt` to the CancellationToken
-        let interrupt_handle = Arc::clone(&self.interrupt);
-        let cancel_clone = cancel.clone();
-        let cancel_watcher = tokio::spawn(async move {
-            cancel_clone.cancelled().await;
-            interrupt_handle.interrupt();
-        });
-
-        let result = tokio::task::spawn_blocking(move || {
-            let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
-            run_query_sync(&guard, &sql_owned, true, limits, &cancel)
+        let sql = sql.to_string();
+        let token = cancel.clone();
+        self.with_conn(&cancel, move |conn| {
+            run_query_sync(conn, &sql, true, limits, &token)
         })
         .await
-        .map_err(|e| DbError::Internal(e.to_string()))?;
+        .map(|r| vec![r])
+    }
 
-        cancel_watcher.abort();
-        result.map(|r| vec![r])
+    async fn stream_statement(
+        &self,
+        sql: &str,
+        cancel: CancellationToken,
+        batch_rows: usize,
+        out: mpsc::Sender<RowBatch>,
+    ) -> DbResult<()> {
+        let sql = sql.to_string();
+        self.with_conn(&cancel, move |conn| {
+            let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+            let width = stmt.column_count();
+            if width == 0 {
+                return Ok(());
+            }
+            let mut batcher = RowBatcher::new(result_columns(&stmt), batch_rows);
+            let mut rows = stmt.query([]).map_err(sqlite_err)?;
+            while let Some(row) = rows.next().map_err(sqlite_err)? {
+                let vals = (0..width)
+                    .map(|i| {
+                        sqlite_val_to_db_value(row.get_ref(i).unwrap_or(ValueRef::Null), false)
+                    })
+                    .collect();
+                if let Some(batch) = batcher.push(vals) {
+                    if out.blocking_send(batch).is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            if let Some(batch) = batcher.finish() {
+                let _ = out.blocking_send(batch);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn begin_transaction(&self) -> DbResult<bool> {
+        self.with_conn(&CancellationToken::new(), |conn| {
+            if !conn.is_autocommit() {
+                return Err(open_transaction_error());
+            }
+            conn.execute_batch("BEGIN").map_err(sqlite_err)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn commit(&self) -> DbResult<()> {
+        self.run_batch_sql("COMMIT").await
+    }
+
+    async fn rollback(&self) -> DbResult<()> {
+        self.run_batch_sql("ROLLBACK").await
     }
 
     async fn execute_checked_transaction(
         &self,
         statements: &[CheckedStatement],
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> DbResult<u64> {
         if self.read_only {
             return Err(DbError::ReadOnly);
         }
-        let conn = Arc::clone(&self.conn);
         let stmts = statements.to_vec();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
-            let tx = guard.transaction().map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })?;
-            let mut total = 0u64;
-            for (idx, stmt) in stmts.iter().enumerate() {
-                let n = tx
-                    .execute(&stmt.sql, [])
-                    .map_err(|e| DbError::QueryFailed {
-                        message: e.to_string(),
-                        line: None,
-                        col: None,
-                        detail: Some(stmt.sql.clone()),
-                    })? as u64;
-                // `changes()` excludes rows changed by triggers. Returning early
-                // drops `tx`, which rolls the whole batch back.
-                if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
-                    return Err(DbError::affected_rows_mismatch(
-                        idx,
-                        stmt.row_key.clone(),
-                        expected,
-                        n,
-                        &stmt.sql,
-                    ));
+        self.with_conn(&cancel, move |conn| {
+            atomically(conn, |conn| {
+                let mut total = 0u64;
+                for (idx, stmt) in stmts.iter().enumerate() {
+                    let n = conn
+                        .execute(&stmt.sql, [])
+                        .map_err(|e| match sqlite_err(e) {
+                            DbError::QueryFailed {
+                                message, line, col, ..
+                            } => DbError::QueryFailed {
+                                message,
+                                line,
+                                col,
+                                detail: Some(stmt.sql.clone()),
+                            },
+                            other => other,
+                        })? as u64;
+                    // `changes()` excludes rows changed by triggers.
+                    if let Some(expected) = stmt.expected_rows.filter(|e| *e != n) {
+                        return Err(DbError::affected_rows_mismatch(
+                            idx,
+                            stmt.row_key.clone(),
+                            expected,
+                            n,
+                            &stmt.sql,
+                        ));
+                    }
+                    total += n;
                 }
-                total += n;
-            }
-            tx.commit().map_err(|e| DbError::QueryFailed {
-                message: e.to_string(),
-                line: None,
-                col: None,
-                detail: None,
-            })?;
-            Ok(total)
+                Ok(total)
+            })
         })
         .await
-        .map_err(|e| DbError::Internal(e.to_string()))?
     }
 
     async fn bulk_import_rows(
@@ -827,7 +962,7 @@ impl DbSession for SqliteSession {
         columns: &[String],
         rows: &[Vec<DbValue>],
         use_transaction: bool,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> DbResult<u64> {
         if self.read_only {
             return Err(DbError::ReadOnly);
@@ -836,42 +971,36 @@ impl DbSession for SqliteSession {
             return Ok(0);
         }
         let dialect = SqlDialect::Sqlite;
-        let target = dialect.quote_table(schema, table);
         let cols: Vec<String> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
-        let prefix = format!("INSERT INTO {target} ({}) VALUES ", cols.join(", "));
-        let mut statements = Vec::new();
-        for chunk in rows.chunks(500) {
-            let tuples: Vec<String> = chunk
-                .iter()
-                .map(|r| {
-                    let vals: Vec<String> = r.iter().map(|v| dialect.format_literal(v)).collect();
-                    format!("({})", vals.join(", "))
-                })
-                .collect();
-            statements.push(format!("{prefix}{}", tuples.join(", ")));
-        }
-        if use_transaction {
-            self.execute_transaction(&statements, CancellationToken::new())
-                .await
-        } else {
-            let conn = Arc::clone(&self.conn);
-            tokio::task::spawn_blocking(move || {
-                let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
-                let mut total = 0u64;
-                for sql in &statements {
-                    let n = guard.execute(sql, []).map_err(|e| DbError::QueryFailed {
-                        message: e.to_string(),
-                        line: None,
-                        col: None,
-                        detail: None,
-                    })?;
-                    total += n as u64;
-                }
-                Ok(total)
-            })
-            .await
-            .map_err(|e| DbError::Internal(e.to_string()))?
-        }
+        // One statement parsed once and run per row: far cheaper than parsing the
+        // values as SQL text.
+        let sql = format!(
+            "INSERT INTO {} ({}) VALUES ({})",
+            dialect.quote_table(schema, table),
+            cols.join(", "),
+            vec!["?"; cols.len()].join(", ")
+        );
+        let rows = rows.to_vec();
+        self.with_conn(&cancel, move |conn| {
+            // Without a transaction each block of rows still commits together: a
+            // commit per row would sync the disk for every single one.
+            let block = if use_transaction { rows.len() } else { 500 };
+            let mut total = 0u64;
+            for chunk in rows.chunks(block) {
+                total += atomically(conn, |conn| {
+                    let mut stmt = conn.prepare_cached(&sql).map_err(sqlite_err)?;
+                    let mut inserted = 0u64;
+                    for row in chunk {
+                        inserted += stmt
+                            .execute(rusqlite::params_from_iter(row.iter().map(bind_value)))
+                            .map_err(sqlite_err)? as u64;
+                    }
+                    Ok(inserted)
+                })?;
+            }
+            Ok(total)
+        })
+        .await
     }
 
     async fn query_table_page(
