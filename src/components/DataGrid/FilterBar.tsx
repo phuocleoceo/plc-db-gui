@@ -1,15 +1,18 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { AlertCircle, Filter, HelpCircle, X } from "lucide-react";
-import { useMemo } from "react";
+import { AlertCircle, ChevronDown, Filter, HelpCircle, Search, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { ColumnFilter, ColumnMeta } from "../../lib/bindings";
 import { cn } from "../../lib/cn";
-import { Button, Input } from "../ui/primitives";
+import { Button } from "../ui/primitives";
 
 interface FilterBarProps {
   columns: ColumnMeta[];
   filters: ColumnFilter[];
+  /** Filters currently applied to the table query; used to auto-refresh when removing an active filter. */
+  appliedFilters?: ColumnFilter[];
   onChange: (filters: ColumnFilter[]) => void;
-  onApply: () => void;
+  onApply: (overrideFilters?: ColumnFilter[]) => void;
 }
 
 interface FilterError {
@@ -128,11 +131,79 @@ export function validateFilterClient(input: string): FilterError | null {
   return null;
 }
 
-export function FilterBar({ columns, filters, onChange, onApply }: FilterBarProps) {
+function hasValidationErrors(list: ColumnFilter[]): boolean {
+  return list.some((f) => validateFilterClient(f.expression) !== null);
+}
+
+export function FilterBar({
+  columns,
+  filters,
+  appliedFilters,
+  onChange,
+  onApply,
+}: FilterBarProps) {
+  // Tracks columns explicitly added via the select box (including ones whose input is still empty)
+  const [selectedColumns, setSelectedColumns] = useState<string[]>(() =>
+    filters.map((f) => f.column),
+  );
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerSearch, setPickerSearch] = useState("");
+  const [highlightedIdx, setHighlightedIdx] = useState(0);
+  const [focusedColumn, setFocusedColumn] = useState<string | null>(null);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number; width: number } | null>(null);
+
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const inputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
+  const pendingFocusColRef = useRef<string | null>(null);
+
+  const columnByName = useMemo(() => new Map(columns.map((c) => [c.name, c])), [columns]);
+
   const filterMap = useMemo(
     () => new Map(filters.map((f) => [f.column, f.expression])),
     [filters],
   );
+
+  // Merge explicitly selected columns with any externally set filters (e.g. FK jump)
+  const displayedColumns = useMemo(() => {
+    const seen = new Set<string>();
+    const list: ColumnMeta[] = [];
+    for (const name of selectedColumns) {
+      const col = columnByName.get(name);
+      if (col && !seen.has(name)) {
+        seen.add(name);
+        list.push(col);
+      }
+    }
+    for (const f of filters) {
+      const col = columnByName.get(f.column);
+      if (col && !seen.has(f.column)) {
+        seen.add(f.column);
+        list.push(col);
+      }
+    }
+    return list;
+  }, [selectedColumns, filters, columnByName]);
+
+  const displayedNameSet = useMemo(
+    () => new Set(displayedColumns.map((c) => c.name)),
+    [displayedColumns],
+  );
+
+  const availableColumns = useMemo(
+    () => columns.filter((c) => !displayedNameSet.has(c.name)),
+    [columns, displayedNameSet],
+  );
+
+  const filteredAvailableColumns = useMemo(() => {
+    const needle = pickerSearch.trim().toLowerCase();
+    if (!needle) return availableColumns;
+    return availableColumns.filter(
+      (c) =>
+        c.name.toLowerCase().includes(needle) || c.dataType.toLowerCase().includes(needle),
+    );
+  }, [availableColumns, pickerSearch]);
 
   const errorsByCol = useMemo(() => {
     const map = new Map<string, FilterError>();
@@ -149,7 +220,69 @@ export function FilterBar({ columns, filters, onChange, onApply }: FilterBarProp
     return first.done ? null : first.value;
   }, [errorsByCol]);
 
+  // Focus newly added column filter input after render
+  useEffect(() => {
+    const target = pendingFocusColRef.current;
+    if (!target) return;
+    const input = inputRefs.current.get(target);
+    if (input) {
+      pendingFocusColRef.current = null;
+      input.focus();
+    }
+  }, [displayedColumns]);
+
+  // Position & lifecycle for the portal column select dropdown
+  const updateMenuPosition = useCallback(() => {
+    const btn = triggerRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    const width = Math.max(rect.width, 224);
+    const maxLeft = Math.max(8, window.innerWidth - width - 8);
+    setMenuPos({
+      top: rect.bottom + 4,
+      left: Math.min(rect.left, maxLeft),
+      width,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!pickerOpen) return;
+    updateMenuPosition();
+    setHighlightedIdx(0);
+    const raf = requestAnimationFrame(() => searchInputRef.current?.focus());
+
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) {
+        return;
+      }
+      setPickerOpen(false);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPickerOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("resize", updateMenuPosition);
+    window.addEventListener("scroll", updateMenuPosition, true);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("resize", updateMenuPosition);
+      window.removeEventListener("scroll", updateMenuPosition, true);
+    };
+  }, [pickerOpen, updateMenuPosition]);
+
+  useEffect(() => {
+    setHighlightedIdx(0);
+  }, [pickerSearch]);
+
   const updateFilter = (column: string, expression: string) => {
+    setSelectedColumns((prev) => (prev.includes(column) ? prev : [...prev, column]));
     const next = filters.filter((f) => f.column !== column);
     if (expression.trim() !== "") {
       next.push({ column, expression });
@@ -157,15 +290,66 @@ export function FilterBar({ columns, filters, onChange, onApply }: FilterBarProp
     onChange(next);
   };
 
+  const addColumnFilter = (columnName: string) => {
+    setSelectedColumns((prev) => (prev.includes(columnName) ? prev : [...prev, columnName]));
+    setPickerOpen(false);
+    setPickerSearch("");
+    setFocusedColumn(columnName);
+    pendingFocusColRef.current = columnName;
+  };
+
+  const removeColumnFilter = (columnName: string) => {
+    setSelectedColumns((prev) => prev.filter((c) => c !== columnName));
+    if (focusedColumn === columnName) setFocusedColumn(null);
+    const nextFilters = filters.filter((f) => f.column !== columnName);
+    onChange(nextFilters);
+
+    const wasApplied = appliedFilters
+      ? appliedFilters.some((f) => f.column === columnName && f.expression.trim() !== "")
+      : filters.some((f) => f.column === columnName && f.expression.trim() !== "");
+    if (wasApplied && !hasValidationErrors(nextFilters)) {
+      onApply(nextFilters);
+    }
+  };
+
+  const clearAllFilters = () => {
+    const hadApplied = appliedFilters
+      ? appliedFilters.some((f) => f.expression.trim() !== "")
+      : filters.some((f) => f.expression.trim() !== "");
+    setSelectedColumns([]);
+    setFocusedColumn(null);
+    onChange([]);
+    if (hadApplied) {
+      onApply([]);
+    }
+  };
+
   const tryApply = () => {
     // U-24: Never apply malformed filters
     if (hasErrors) return;
-    onApply();
+    onApply(filters);
   };
+
+  const applySyntaxTemplate = (template: string) => {
+    const targetCol =
+      (focusedColumn && displayedNameSet.has(focusedColumn) ? focusedColumn : null) ??
+      displayedColumns[displayedColumns.length - 1]?.name ??
+      columns[0]?.name;
+    if (!targetCol) return;
+    if (!displayedNameSet.has(targetCol)) {
+      setSelectedColumns((prev) => (prev.includes(targetCol) ? prev : [...prev, targetCol]));
+    }
+    updateFilter(targetCol, template);
+    setFocusedColumn(targetCol);
+    pendingFocusColRef.current = targetCol;
+  };
+
+  const activeFilterCount = filters.length;
+  const hasAnyRendered = displayedColumns.length > 0 || activeFilterCount > 0;
 
   return (
     <div className="border-b border-border bg-surface">
-      <div className="flex items-center gap-2 overflow-x-auto px-2.5 py-1.5">
+      <div className="flex flex-wrap items-center gap-2 px-2.5 py-1.5">
         <div className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-muted">
           <Filter className="h-3.5 w-3.5" />
           <span>Filters</span>
@@ -183,15 +367,12 @@ export function FilterBar({ columns, filters, onChange, onApply }: FilterBarProp
             <DropdownMenu.Portal>
               <DropdownMenu.Content className="z-50 min-w-52 rounded-md border border-border bg-surface p-1 text-xs shadow-lg">
                 <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
-                  Filter Syntax (applies to first column)
+                  Filter Syntax (click to insert)
                 </div>
                 {SYNTAX_TEMPLATES.map((item) => (
                   <DropdownMenu.Item
                     key={item.label}
-                    onSelect={() => {
-                      const targetCol = columns[0]?.name;
-                      if (targetCol) updateFilter(targetCol, item.template);
-                    }}
+                    onSelect={() => applySyntaxTemplate(item.template)}
                     className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-[11px] hover:bg-surface-muted focus:outline-none"
                   >
                     <span className="font-sans text-foreground">{item.label}</span>
@@ -203,53 +384,185 @@ export function FilterBar({ columns, filters, onChange, onApply }: FilterBarProp
           </DropdownMenu.Root>
         </div>
 
-        <div className="flex flex-1 items-center gap-1.5 overflow-x-auto">
-          {columns.slice(0, 12).map((col) => {
-            const val = filterMap.get(col.name) ?? "";
-            const err = errorsByCol.get(col.name);
-            return (
-              <div key={col.name} className="relative flex w-36 shrink-0 items-center">
-                <Input
-                  value={val}
-                  onChange={(e) => updateFilter(col.name, e.target.value)}
+        {/* Column Select Box (supports all table columns with search) */}
+        <button
+          ref={triggerRef}
+          type="button"
+          role="combobox"
+          aria-expanded={pickerOpen}
+          aria-haspopup="listbox"
+          aria-label="Select column to filter"
+          disabled={availableColumns.length === 0}
+          onClick={() => {
+            setPickerOpen((open) => !open);
+            setPickerSearch("");
+          }}
+          className={cn(
+            "inline-flex h-6 min-w-44 max-w-56 shrink-0 items-center justify-between gap-1.5 rounded border border-border bg-input px-2 text-left text-[11px] transition-colors",
+            "hover:border-muted/60 focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary/40",
+            "disabled:cursor-not-allowed disabled:opacity-50",
+            availableColumns.length > 0 ? "cursor-pointer text-foreground" : "text-muted",
+          )}
+        >
+          <span className="truncate text-muted">
+            {availableColumns.length === 0
+              ? "All columns selected"
+              : `Select column (${availableColumns.length})...`}
+          </span>
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" />
+        </button>
+
+        {pickerOpen &&
+          menuPos &&
+          createPortal(
+            <div
+              ref={menuRef}
+              style={{
+                position: "fixed",
+                top: menuPos.top,
+                left: menuPos.left,
+                width: menuPos.width,
+              }}
+              className="z-[60] flex flex-col overflow-hidden rounded-md border border-border bg-surface text-xs text-foreground shadow-xl"
+            >
+              <div className="relative border-b border-border p-1.5">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3 w-3 -translate-y-1/2 text-muted" />
+                <input
+                  ref={searchInputRef}
+                  value={pickerSearch}
+                  onChange={(e) => setPickerSearch(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") tryApply();
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setHighlightedIdx((i) =>
+                        filteredAvailableColumns.length === 0
+                          ? 0
+                          : (i + 1) % filteredAvailableColumns.length,
+                      );
+                    } else if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setHighlightedIdx((i) =>
+                        filteredAvailableColumns.length === 0
+                          ? 0
+                          : (i - 1 + filteredAvailableColumns.length) %
+                            filteredAvailableColumns.length,
+                      );
+                    } else if (e.key === "Enter") {
+                      e.preventDefault();
+                      const picked = filteredAvailableColumns[highlightedIdx];
+                      if (picked) addColumnFilter(picked.name);
+                    }
                   }}
-                  aria-label={`Filter column ${col.name}`}
-                  aria-invalid={Boolean(err)}
-                  title={err ? `Error at char ${err.position}: ${err.message}` : `Filter ${col.name}`}
-                  placeholder={`${col.name} (=, ~, >)`}
-                  className={cn(
-                    "h-6 pr-5 text-[11px]",
-                    err && "border-danger bg-danger/10 text-danger focus:border-danger focus:ring-danger/40",
-                  )}
+                  aria-label="Search filter columns"
+                  placeholder="Search columns..."
+                  className="h-6 w-full rounded border border-border bg-input pl-6 pr-2 text-[11px] text-foreground placeholder:text-muted focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary/40"
                 />
-                {val && (
+              </div>
+              <div role="listbox" className="max-h-64 overflow-y-auto p-1">
+                {filteredAvailableColumns.length === 0 ? (
+                  <div className="px-2 py-3 text-center text-[11px] text-muted">
+                    No matching columns
+                  </div>
+                ) : (
+                  filteredAvailableColumns.map((col, idx) => (
+                    <button
+                      key={col.name}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === highlightedIdx}
+                      onMouseEnter={() => setHighlightedIdx(idx)}
+                      onClick={() => addColumnFilter(col.name)}
+                      className={cn(
+                        "flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-left text-[11px] transition-colors",
+                        idx === highlightedIdx
+                          ? "bg-surface-muted text-foreground"
+                          : "text-foreground hover:bg-surface-muted",
+                      )}
+                    >
+                      <span className="truncate font-medium" title={col.name}>
+                        {col.name}
+                      </span>
+                      <span className="shrink-0 text-[10px] text-muted">
+                        {col.isPrimaryKey ? `PK · ${col.dataType}` : col.dataType}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>,
+            document.body,
+          )}
+
+        {/* Active Column Filter Inputs */}
+        {displayedColumns.length > 0 && (
+          <div className="flex flex-1 flex-wrap items-center gap-1.5">
+            {displayedColumns.map((col) => {
+              const val = filterMap.get(col.name) ?? "";
+              const err = errorsByCol.get(col.name);
+              return (
+                <div
+                  key={col.name}
+                  className={cn(
+                    "flex h-6 items-center overflow-hidden rounded border bg-input transition-colors focus-within:ring-1",
+                    err
+                      ? "border-danger bg-danger/10 focus-within:border-danger focus-within:ring-danger/40"
+                      : "border-border hover:border-muted/60 focus-within:border-primary focus-within:ring-primary/40",
+                  )}
+                >
+                  <span
+                    title={`${col.name} (${col.dataType})`}
+                    className={cn(
+                      "flex h-full max-w-36 shrink-0 items-center border-r px-1.5 text-[11px] font-medium",
+                      err
+                        ? "border-danger/40 bg-danger/15 text-danger"
+                        : "border-border bg-surface-muted/80 text-foreground",
+                    )}
+                  >
+                    <span className="truncate">{col.name}</span>
+                  </span>
+                  <input
+                    ref={(el) => {
+                      if (el) inputRefs.current.set(col.name, el);
+                      else inputRefs.current.delete(col.name);
+                    }}
+                    value={val}
+                    onFocus={() => setFocusedColumn(col.name)}
+                    onChange={(e) => updateFilter(col.name, e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") tryApply();
+                    }}
+                    aria-label={`Filter column ${col.name}`}
+                    aria-invalid={Boolean(err)}
+                    title={
+                      err
+                        ? `Error at char ${err.position}: ${err.message}`
+                        : `Filter ${col.name} (=, ~, >, NULL, IN, BETWEEN)`
+                    }
+                    placeholder="=, ~, >, NULL..."
+                    className={cn(
+                      "h-full w-32 bg-transparent px-1.5 text-[11px] text-foreground placeholder:text-muted focus:outline-none",
+                      err && "text-danger",
+                    )}
+                  />
                   <button
                     type="button"
-                    aria-label={`Clear filter for ${col.name}`}
-                    onClick={() => updateFilter(col.name, "")}
-                    className="absolute right-1 text-muted hover:text-foreground"
+                    aria-label={`Remove filter for ${col.name}`}
+                    title={`Remove ${col.name} filter`}
+                    onClick={() => removeColumnFilter(col.name)}
+                    className="flex h-full shrink-0 cursor-pointer items-center px-1 text-muted hover:bg-surface-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/50"
                   >
                     <X className="h-3 w-3" />
                   </button>
-                )}
-              </div>
-            );
-          })}
-        </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
 
-        <div className="flex shrink-0 items-center gap-1">
-          {filters.length > 0 && (
-            <Button
-              variant="ghost"
-              size="xs"
-              onClick={() => {
-                onChange([]);
-                setTimeout(onApply, 0);
-              }}
-            >
-              Clear ({filters.length})
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {hasAnyRendered && (
+            <Button variant="ghost" size="xs" onClick={clearAllFilters}>
+              Clear{activeFilterCount > 0 ? ` (${activeFilterCount})` : ""}
             </Button>
           )}
           <Button

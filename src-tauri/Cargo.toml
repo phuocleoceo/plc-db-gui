@@ -12,6 +12,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build.workspace = true
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
 futures.workspace = true
 plc-db-core.workspace = true

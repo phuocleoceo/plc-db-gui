@@ -8,11 +8,13 @@ use duckdb::{types::ValueRef, AccessMode, Config, Connection, InterruptHandle};
 use plc_db_core::{
     CachedColumnMeta, CellInspectorPayload, CheckedStatement, ColumnDef, ColumnMeta,
     ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
-    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, HiddenRowIdKind,
-    PrimaryKeyDef, QueryResult, RowLocator, SchemaCache, SchemaInfo, TableCountResult,
-    TableDataRequest, TableKind, TableStructure, TableSummary, UniqueConstraintDef,
+    DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
+    HiddenRowIdKind, PrimaryKeyDef, QueryResult, RowLocator, SchemaCache, SchemaInfo,
+    TableCountResult, TableDataRequest, TableKind, TableRef, TableStructure, TableSummary,
+    UniqueConstraintDef,
 };
 use plc_db_sql::{build_count_sql, build_select_page_sql_with_keyset, SqlDialect};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -31,6 +33,74 @@ pub struct DuckDbSession {
 fn may_change_structure(sql: &str) -> bool {
     let head = sql.trim_start().get(..6).unwrap_or("").to_ascii_uppercase();
     !(head.starts_with("SELECT") || head.starts_with("WITH") || head.starts_with("FROM"))
+}
+
+fn strip_ident_quotes(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Parses DuckDB's `FOREIGN KEY (c1, c2) REFERENCES [schema.]parent(r1, r2)` constraint text.
+fn parse_duckdb_fk(
+    table: &str,
+    default_schema: &str,
+    idx: i64,
+    text: &str,
+) -> Option<ForeignKeyDef> {
+    let upper = text.to_ascii_uppercase();
+    let ref_pos = upper.find("REFERENCES")?;
+    let lhs = &text[..ref_pos];
+    let rhs = text[ref_pos + "REFERENCES".len()..].trim();
+
+    let l_open = lhs.find('(')?;
+    let l_close = lhs.rfind(')')?;
+    if l_close <= l_open {
+        return None;
+    }
+    let columns: Vec<String> = lhs[l_open + 1..l_close]
+        .split(',')
+        .map(strip_ident_quotes)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if columns.is_empty() {
+        return None;
+    }
+
+    let r_open = rhs.find('(')?;
+    let r_close = rhs.find(')')?;
+    if r_close <= r_open {
+        return None;
+    }
+    let target_raw = rhs[..r_open].trim();
+    let (ref_schema, ref_table) = match target_raw.rsplit_once('.') {
+        Some((s, t)) => (Some(strip_ident_quotes(s)), strip_ident_quotes(t)),
+        None => (
+            Some(default_schema.to_string()),
+            strip_ident_quotes(target_raw),
+        ),
+    };
+    if ref_table.is_empty() {
+        return None;
+    }
+    let ref_columns: Vec<String> = rhs[r_open + 1..r_close]
+        .split(',')
+        .map(strip_ident_quotes)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    Some(ForeignKeyDef {
+        name: format!("fk_{table}_{idx}"),
+        columns,
+        ref_schema,
+        ref_table,
+        ref_columns,
+        on_update: None,
+        on_delete: None,
+    })
 }
 
 fn query_failed(e: duckdb::Error) -> DbError {
@@ -279,6 +349,50 @@ impl DbSession for DuckDbSession {
             for col in &mut cols {
                 col.is_primary_key = pk_cols.contains(&col.name);
             }
+            // Column comments from `duckdb_columns()` (best-effort across DuckDB versions).
+            let col_comments: HashMap<String, String> = guard
+                .prepare(
+                    "SELECT column_name, comment FROM duckdb_columns() \
+                     WHERE schema_name = ? AND table_name = ? AND comment IS NOT NULL",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([&target_schema, &table_name], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect()
+                })
+                .unwrap_or_default();
+            for col in &mut cols {
+                if let Some(c) = col_comments.get(&col.name).filter(|c| !c.is_empty()) {
+                    col.comment = Some(c.clone());
+                }
+            }
+            let table_comment: Option<String> = guard
+                .query_row(
+                    "SELECT comment FROM duckdb_tables() \
+                     WHERE schema_name = ? AND table_name = ? AND comment IS NOT NULL",
+                    [&target_schema, &table_name],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .filter(|c| !c.is_empty());
+            // Foreign keys from `duckdb_constraints()` (`constraint_text` form).
+            let fk_texts: Vec<(i64, String)> = guard
+                .prepare(
+                    "SELECT constraint_index, constraint_text FROM duckdb_constraints() \
+                     WHERE constraint_type = 'FOREIGN KEY' AND schema_name = ? AND table_name = ?",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([&target_schema, &table_name], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect()
+                })
+                .unwrap_or_default();
+            let foreign_keys: Vec<ForeignKeyDef> = fk_texts
+                .into_iter()
+                .filter_map(|(idx, text)| parse_duckdb_fk(&table_name, &target_schema, idx, &text))
+                .collect();
             let primary_key = (!pk_cols.is_empty()).then(|| PrimaryKeyDef {
                 name: Some(format!("{table_name}_pkey")),
                 columns: pk_cols,
@@ -338,13 +452,67 @@ impl DbSession for DuckDbSession {
                 kind,
                 columns: cols,
                 primary_key,
-                foreign_keys: vec![],
+                foreign_keys,
                 indexes: vec![],
                 unique_constraints,
                 triggers: vec![],
-                comment: None,
+                comment: table_comment,
                 hidden_row_id,
             })
+        })
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?
+    }
+
+    async fn list_referencing_tables(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> DbResult<Vec<TableRef>> {
+        let target_schema = schema.unwrap_or("main").to_string();
+        let target_table = table.to_string();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+            let rows: Vec<(String, String, i64, String)> = guard
+                .prepare(
+                    "SELECT schema_name, table_name, constraint_index, constraint_text \
+                     FROM duckdb_constraints() \
+                     WHERE constraint_type = 'FOREIGN KEY' \
+                     ORDER BY schema_name, table_name",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?
+                    .collect()
+                })
+                .unwrap_or_default();
+            let mut out: Vec<TableRef> = Vec::new();
+            for (src_schema, src_table, idx, text) in rows {
+                let Some(fk) = parse_duckdb_fk(&src_table, &src_schema, idx, &text) else {
+                    continue;
+                };
+                let ref_schema_matches = fk
+                    .ref_schema
+                    .as_deref()
+                    .is_none_or(|s| s.eq_ignore_ascii_case(&target_schema));
+                if ref_schema_matches && fk.ref_table.eq_ignore_ascii_case(&target_table) {
+                    let candidate = TableRef {
+                        schema: Some(src_schema),
+                        name: src_table,
+                    };
+                    if !out.contains(&candidate) {
+                        out.push(candidate);
+                    }
+                }
+            }
+            Ok(out)
         })
         .await
         .map_err(|e| DbError::Internal(e.to_string()))?

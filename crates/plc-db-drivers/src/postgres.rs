@@ -12,7 +12,7 @@ use plc_db_core::{
     DbDriver, DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
     HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RoutineDef, RowBatch, RowBatcher,
     RowLocator, SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind,
-    TableStructure, TableSummary, TriggerDef, TruncatedKind,
+    TableRef, TableStructure, TableSummary, TriggerDef, TruncatedKind,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset,
@@ -791,10 +791,14 @@ const PG_PK_SQL: &str = "SELECT a.attname, ic.relname \
      ORDER BY k.ord";
 
 const PG_COLUMNS_SQL: &str =
-    "SELECT column_name, data_type, is_nullable, column_default, ordinal_position \
-     FROM information_schema.columns \
-     WHERE table_schema = $1 AND table_name = $2 \
-     ORDER BY ordinal_position";
+    "SELECT c.column_name, c.data_type, c.is_nullable, c.column_default, c.ordinal_position, \
+            pg_catalog.col_description(cls.oid, a.attnum) \
+     FROM information_schema.columns c \
+     LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema \
+     LEFT JOIN pg_catalog.pg_class cls ON cls.relnamespace = n.oid AND cls.relname = c.table_name \
+     LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = cls.oid AND a.attname = c.column_name \
+     WHERE c.table_schema = $1 AND c.table_name = $2 \
+     ORDER BY c.ordinal_position";
 
 /// One row per FK column pair, straight from `pg_constraint` (the
 /// information_schema version joins `constraint_column_usage`, which is slow on
@@ -833,11 +837,23 @@ const PG_INDEXES_SQL: &str = "SELECT ic.relname, i.indisunique, i.indisprimary, 
      WHERE n.nspname = $1 AND c.relname = $2 \
      ORDER BY ic.relname";
 
-/// Relation kind (`r`, `p`, `v`, `m`, `f`, …) of the inspected object (U2-01).
-const PG_RELKIND_SQL: &str = "SELECT c.relkind::text \
+/// Relation kind (`r`, `p`, `v`, `m`, `f`, …) and table comment of the inspected object (U2-01).
+const PG_RELKIND_SQL: &str =
+    "SELECT c.relkind::text, pg_catalog.obj_description(c.oid, 'pg_class') \
      FROM pg_catalog.pg_class c \
      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
      WHERE n.nspname = $1 AND c.relname = $2";
+
+/// Distinct tables declaring a foreign key referencing `(schema, table)`.
+const PG_REFERENCING_SQL: &str = "SELECT DISTINCT fn.nspname::text, fc.relname::text \
+     FROM pg_catalog.pg_constraint con \
+     JOIN pg_catalog.pg_class fc ON fc.oid = con.conrelid \
+     JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace \
+     WHERE con.contype = 'f' \
+       AND con.confrelid = (SELECT c.oid FROM pg_catalog.pg_class c \
+                            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                            WHERE n.nspname = $1 AND c.relname = $2) \
+     ORDER BY 1, 2";
 
 fn pg_fk_action(code: &str) -> Option<String> {
     match code {
@@ -1379,6 +1395,10 @@ impl DbSession for PostgresSession {
             .first()
             .map(|r| r.get(0))
             .unwrap_or_else(|| "v".into());
+        let table_comment: Option<String> = kind_rows
+            .first()
+            .and_then(|r| r.get::<_, Option<String>>(1))
+            .filter(|c| !c.is_empty());
 
         let mut pk_name: Option<String> = None;
         let pk_cols: Vec<String> = pk_rows
@@ -1399,6 +1419,8 @@ impl DbSession for PostgresSession {
                 let is_nullable: String = r.get(2);
                 let default_value: Option<String> = r.get(3);
                 let ord: i32 = r.get(4);
+                let comment: Option<String> =
+                    r.get::<_, Option<String>>(5).filter(|c| !c.is_empty());
                 let is_auto = default_value
                     .as_deref()
                     .is_some_and(|d| d.starts_with("nextval("));
@@ -1409,7 +1431,7 @@ impl DbSession for PostgresSession {
                     nullable: is_nullable == "YES",
                     default_value,
                     is_auto_increment: is_auto,
-                    comment: None,
+                    comment,
                     ordinal_position: ord as u32,
                 }
             })
@@ -1482,9 +1504,27 @@ impl DbSession for PostgresSession {
             indexes,
             unique_constraints: vec![],
             triggers: vec![],
-            comment: None,
+            comment: table_comment,
             hidden_row_id,
         })
+    }
+
+    async fn list_referencing_tables(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> DbResult<Vec<TableRef>> {
+        let target_schema = schema.unwrap_or("public");
+        let name_params: [(&(dyn ToSql + Sync), PgType); 2] =
+            [(&target_schema, PgType::NAME), (&table, PgType::NAME)];
+        let rows = self.catalog(PG_REFERENCING_SQL, &name_params).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| TableRef {
+                schema: Some(r.get(0)),
+                name: r.get(1),
+            })
+            .collect())
     }
 
     async fn get_ddl(

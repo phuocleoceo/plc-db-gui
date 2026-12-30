@@ -12,6 +12,7 @@ import {
   FolderOpen,
   Layers,
   Loader2,
+  Network,
   PanelLeftClose,
   Plug,
   PlugZap,
@@ -32,10 +33,12 @@ import { cn } from "../../lib/cn";
 import { errorText } from "../../lib/format";
 import { isModKey } from "../../lib/shortcuts";
 import { useConnectionStore } from "../../stores/useConnectionStore";
+import { useDiagramStore } from "../../stores/useDiagramStore";
 import { filterVisibleSchemas, useSchemaStore } from "../../stores/useSchemaStore";
 import { useTransactionStore } from "../../stores/useTransactionStore";
 import { useUiStore } from "../../stores/useUiStore";
 import { useWorkspaceStore } from "../../stores/useWorkspaceStore";
+import { DIAGRAM_TABLE_MIME, serializeDraggedTable } from "../Diagram/dragData";
 import {
   schemaNoun,
   SchemaPickerModal,
@@ -145,6 +148,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
   const openCollectionTab = useWorkspaceStore((s) => s.openCollectionTab);
   const openStructureTab = useWorkspaceStore((s) => s.openStructureTab);
   const openQueryTab = useWorkspaceStore((s) => s.openQueryTab);
+  const openDiagramTab = useWorkspaceStore((s) => s.openDiagramTab);
   const openTab = useWorkspaceStore((s) => s.openTab);
   const restoreDrafts = useWorkspaceStore((s) => s.restoreDrafts);
 
@@ -700,6 +704,20 @@ export const ObjectTree = React.memo(function ObjectTree() {
                   Choose {schemaNoun(conn, true)}...
                 </ContextMenu.Item>
               )}
+              {conn.engine !== "mongoDb" && conn.engine !== "redis" && (
+                <ContextMenu.Item
+                  onSelect={() =>
+                    openDiagramTab({
+                      sessionId: session.sessionId,
+                      connectionId: conn.id,
+                    })
+                  }
+                  className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
+                >
+                  <Network className="h-3.5 w-3.5 text-primary" />
+                  New ER Diagram
+                </ContextMenu.Item>
+              )}
               {conn.engine !== "mongoDb" && (
                 <ContextMenu.Item
                   onSelect={() =>
@@ -761,6 +779,18 @@ export const ObjectTree = React.memo(function ObjectTree() {
           </>
         );
       }
+      const wsState = useWorkspaceStore.getState();
+      const activeDiagramTab =
+        wsState.tabs.find(
+          (tb) =>
+            tb.id === wsState.activeTabId &&
+            tb.kind === "diagram" &&
+            tb.sessionId === session.sessionId,
+        ) ??
+        wsState.tabs.find(
+          (tb) => tb.kind === "diagram" && tb.sessionId === session.sessionId,
+        );
+
       return (
         <>
           <ContextMenu.Item
@@ -782,6 +812,36 @@ export const ObjectTree = React.memo(function ObjectTree() {
           >
             View / Edit Structure
           </ContextMenu.Item>
+          <ContextMenu.Item
+            onSelect={() =>
+              openDiagramTab({
+                sessionId: session.sessionId,
+                connectionId: conn.id,
+                schema: t.schema ?? null,
+                table: t.name,
+              })
+            }
+            className="flex cursor-pointer items-center gap-1.5 rounded px-2 py-1.5 hover:bg-surface-muted"
+          >
+            <Network className="h-3.5 w-3.5 text-primary" />
+            Show Diagram
+          </ContextMenu.Item>
+          {activeDiagramTab && (
+            <ContextMenu.Item
+              onSelect={() => {
+                useWorkspaceStore.getState().setActiveTab(activeDiagramTab.id);
+                void useDiagramStore
+                  .getState()
+                  .addTables(activeDiagramTab.id, session.sessionId, [
+                    { schema: t.schema ?? null, name: t.name },
+                  ]);
+              }}
+              className="flex cursor-pointer items-center gap-1.5 rounded px-2 py-1.5 hover:bg-surface-muted"
+            >
+              <Plus className="h-3.5 w-3.5 text-primary" />
+              Add to Active Diagram
+            </ContextMenu.Item>
+          )}
           <ContextMenu.Item
             onSelect={() => void handleShowDdl(session.sessionId, conn.id, t)}
             className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
@@ -1078,6 +1138,19 @@ export const ObjectTree = React.memo(function ObjectTree() {
                     >
                       <button
                         type="button"
+                        draggable={conn.engine !== "mongoDb"}
+                        onDragStart={(e) => {
+                          if (conn.engine === "mongoDb") return;
+                          e.dataTransfer.effectAllowed = "copy";
+                          e.dataTransfer.setData(
+                            DIAGRAM_TABLE_MIME,
+                            serializeDraggedTable({
+                              sessionId: session.sessionId,
+                              schema: t.schema ?? null,
+                              name: t.name,
+                            }),
+                          );
+                        }}
                         onClick={() => {
                           setFocusedId(node.id);
                           // U-41: Single-click opens as preview tab (VS Code style)

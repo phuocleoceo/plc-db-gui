@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { api, type ColumnFilter } from "../lib/bindings";
 
-export type WorkspaceTabKind = "table" | "query" | "structure" | "redis" | "mongo";
+export type WorkspaceTabKind = "table" | "query" | "structure" | "redis" | "mongo" | "diagram";
 
 export interface WorkspaceTab {
   id: string;
@@ -72,6 +72,13 @@ interface WorkspaceState {
     title?: string;
     sql?: string;
     savedScriptId?: string | null;
+  }) => string;
+  openDiagramTab: (params: {
+    sessionId: string;
+    connectionId: string;
+    title?: string;
+    schema?: string | null;
+    table?: string | null;
   }) => string;
   closeTab: (tabId: string) => void;
   closeOtherTabs: (tabId: string) => BatchCloseResult;
@@ -364,6 +371,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       connectionId,
       sql,
       savedScriptId,
+      dirty: false,
+    });
+  },
+
+  openDiagramTab: ({ sessionId, connectionId, title, schema = null, table = null }) => {
+    const diagramCount = get().tabs.filter((t) => t.kind === "diagram").length + 1;
+    const defaultTitle = table ? `Diagram: ${table}` : `Diagram ${diagramCount}`;
+    return get().openTab({
+      kind: "diagram",
+      title: title ?? defaultTitle,
+      sessionId,
+      connectionId,
+      schema,
+      table,
       dirty: false,
     });
   },

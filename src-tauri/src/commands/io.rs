@@ -1,6 +1,7 @@
 use super::guard::{check_statements, ensure_writable};
 use crate::state::{blocking, AppState};
-use plc_db_core::{EnvironmentTag, ErrorPayload};
+use base64::Engine as _;
+use plc_db_core::{DbError, EnvironmentTag, ErrorPayload};
 use plc_db_io::{
     export_streaming, import_streaming, preview_import_file, run_sql_file_streaming, ExportRequest,
     ImportFormat, ImportPreview, ImportRequest, IoProgressEvent, SqlFileRunRequest,
@@ -90,4 +91,26 @@ pub async fn run_sql_file(
     .await;
     state.unregister_execution(&request.job_id).await;
     res.map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn write_export_file(
+    output_path: String,
+    content: String,
+    is_base64: bool,
+) -> Result<(), ErrorPayload> {
+    blocking(move || {
+        let bytes = if is_base64 {
+            base64::engine::general_purpose::STANDARD
+                .decode(content.trim())
+                .map_err(|e| DbError::Internal(format!("Invalid base64 payload: {e}")))?
+        } else {
+            content.into_bytes()
+        };
+        std::fs::write(&output_path, bytes)
+            .map_err(|e| DbError::Internal(format!("Failed to write {output_path}: {e}")))
+    })
+    .await
+    .map_err(Into::into)
 }
