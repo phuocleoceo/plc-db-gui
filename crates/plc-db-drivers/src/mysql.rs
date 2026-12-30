@@ -13,7 +13,7 @@ use plc_db_core::{
     ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
     DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
     PrimaryKeyDef, QueryResult, RoutineDef, RowBatch, RowBatcher, RowLocator, SchemaCache,
-    SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind, TableStructure,
+    SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind, TableRef, TableStructure,
     TableSummary, TriggerDef,
 };
 use plc_db_sql::{
@@ -832,6 +832,15 @@ impl DbSession for MySqlSession {
             String,
             u32,
         );
+        type FkRow = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        );
         let (col_rows, fk_rows, idx_rows, type_rows) = tokio::try_join!(
             self.query_rows::<ColRow>(format!(
                 "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT, ORDINAL_POSITION \
@@ -839,11 +848,18 @@ impl DbSession for MySqlSession {
                  WHERE TABLE_SCHEMA = {schema_sql} AND TABLE_NAME = {table_sql} \
                  ORDER BY ORDINAL_POSITION"
             )),
-            self.query_rows::<(String, String, String, String, String)>(format!(
-                "SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
-                 FROM information_schema.KEY_COLUMN_USAGE \
-                 WHERE TABLE_SCHEMA = {schema_sql} AND TABLE_NAME = {table_sql} AND REFERENCED_TABLE_NAME IS NOT NULL \
-                 ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION"
+            self.query_rows::<FkRow>(format!(
+                "SELECT kcu.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_SCHEMA, \
+                        kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME, \
+                        rc.UPDATE_RULE, rc.DELETE_RULE \
+                 FROM information_schema.KEY_COLUMN_USAGE kcu \
+                 LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
+                   ON rc.CONSTRAINT_SCHEMA = kcu.TABLE_SCHEMA \
+                  AND rc.TABLE_NAME = kcu.TABLE_NAME \
+                  AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
+                 WHERE kcu.TABLE_SCHEMA = {schema_sql} AND kcu.TABLE_NAME = {table_sql} \
+                   AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
+                 ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION"
             )),
             // COLUMN_NAME is NULL for functional key parts (MySQL 8.0.13+);
             // SUB_PART is set for prefix-length key parts (U2-05).
@@ -853,18 +869,23 @@ impl DbSession for MySqlSession {
                  WHERE TABLE_SCHEMA = {schema_sql} AND TABLE_NAME = {table_sql} \
                  ORDER BY INDEX_NAME, SEQ_IN_INDEX"
             )),
-            self.query_rows::<String>(format!(
-                "SELECT TABLE_TYPE FROM information_schema.TABLES \
+            self.query_rows::<(String, Option<String>)>(format!(
+                "SELECT TABLE_TYPE, TABLE_COMMENT FROM information_schema.TABLES \
                  WHERE TABLE_SCHEMA = {schema_sql} AND TABLE_NAME = {table_sql}"
             )),
         )?;
-        let kind = match type_rows.first().map(String::as_str) {
+        let kind = match type_rows.first().map(|(t, _)| t.as_str()) {
             Some("BASE TABLE" | "SYSTEM VERSIONED") => TableKind::Table,
             Some("SYSTEM VIEW") => TableKind::SystemTable,
             // Views, sequences — and objects the catalog lookup did not find,
             // which must never be edited as tables.
             _ => TableKind::View,
         };
+        let table_comment = type_rows
+            .into_iter()
+            .next()
+            .and_then(|(_, c)| c)
+            .filter(|c| !c.is_empty());
 
         // Primary key from the PRIMARY index, in key order. COLUMN_KEY = 'PRI'
         // also marks the first UNIQUE NOT NULL index of a table WITHOUT a
@@ -900,7 +921,7 @@ impl DbSession for MySqlSession {
         // One definition per constraint (composite keys used to produce one
         // entry per column, i.e. duplicate constraint names).
         let mut foreign_keys: Vec<ForeignKeyDef> = Vec::new();
-        for (name, col, ref_schema, ref_table, ref_col) in fk_rows {
+        for (name, col, ref_schema, ref_table, ref_col, on_update, on_delete) in fk_rows {
             match foreign_keys.last_mut() {
                 Some(fk) if fk.name == name => {
                     fk.columns.push(col);
@@ -912,8 +933,10 @@ impl DbSession for MySqlSession {
                     ref_schema: Some(ref_schema),
                     ref_table,
                     ref_columns: vec![ref_col],
-                    on_update: None,
-                    on_delete: None,
+                    on_update: on_update
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NO ACTION")),
+                    on_delete: on_delete
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NO ACTION")),
                 }),
             }
         }
@@ -962,10 +985,36 @@ impl DbSession for MySqlSession {
             indexes: idx_map.into_values().collect(),
             unique_constraints: vec![],
             triggers: vec![],
-            comment: None,
+            comment: table_comment,
             // InnoDB exposes no row id: tables without a key match by value.
             hidden_row_id: None,
         })
+    }
+
+    async fn list_referencing_tables(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> DbResult<Vec<TableRef>> {
+        let db = schema.or(self.database.as_deref()).unwrap_or("");
+        let schema_sql = schema_expr(db);
+        let table_sql = SqlDialect::MySql.quote_string(table);
+        let rows: Vec<(String, String)> = self
+            .query_rows(format!(
+                "SELECT DISTINCT TABLE_SCHEMA, TABLE_NAME \
+                 FROM information_schema.KEY_COLUMN_USAGE \
+                 WHERE REFERENCED_TABLE_SCHEMA = {schema_sql} \
+                   AND REFERENCED_TABLE_NAME = {table_sql} \
+                 ORDER BY TABLE_SCHEMA, TABLE_NAME"
+            ))
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(s, name)| TableRef {
+                schema: Some(s),
+                name,
+            })
+            .collect())
     }
 
     async fn get_ddl(

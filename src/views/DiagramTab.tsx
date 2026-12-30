@@ -1,0 +1,533 @@
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { Loader2, Network, Plus } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AddTablesModal } from "../components/Diagram/AddTablesModal";
+import { CodeExportModal } from "../components/Diagram/CodeExportModal";
+import {
+  DiagramCanvas,
+  ZOOM_MAX,
+  ZOOM_MIN,
+  type NodeContextActions,
+} from "../components/Diagram/DiagramCanvas";
+import {
+  DiagramToolbar,
+  type DiagramExportFormat,
+} from "../components/Diagram/DiagramToolbar";
+import { Button } from "../components/ui/primitives";
+import { buildDiagramModel } from "../diagram/adapter";
+import { svgToPngBase64, toDbml, toMermaid, toStandaloneSvg } from "../diagram/export";
+import { buildEdges, getBounds } from "../diagram/geometry";
+import { autoLayout, buildNodes } from "../diagram/layout";
+import type { DiagramEdge, DiagramNode, Point, Positions, Viewport } from "../diagram/types";
+import { api, type TableRef, type TableStructure } from "../lib/bindings";
+import { errorText } from "../lib/format";
+import { useDiagramStore } from "../stores/useDiagramStore";
+import { useUiStore } from "../stores/useUiStore";
+import { useWorkspaceStore, type WorkspaceTab } from "../stores/useWorkspaceStore";
+
+const INITIAL_VIEWPORT: Viewport = { x: 48, y: 64, zoom: 1 };
+
+function fallbackBrowserDownload(content: string, filename: string, mime: string, isBase64 = false) {
+  let blob: Blob;
+  if (isBase64) {
+    const bin = atob(content);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    blob = new Blob([bytes], { type: mime });
+  } else {
+    blob = new Blob([content], { type: mime });
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function saveExportedContent(
+  content: string,
+  defaultName: string,
+  extension: string,
+  mime: string,
+  isBase64 = false,
+): Promise<boolean> {
+  try {
+    const chosen = await saveDialog({
+      defaultPath: defaultName,
+      filters: [{ name: extension.toUpperCase(), extensions: [extension] }],
+    });
+    if (!chosen) return false;
+    await api.writeExportFile(chosen, content, isBase64);
+    return true;
+  } catch {
+    // Fallback when running in plain Vite browser preview without Tauri runtime.
+    fallbackBrowserDownload(content, defaultName, mime, isBase64);
+    return true;
+  }
+}
+
+export function DiagramTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }) {
+  const diagramState = useDiagramStore((s) => s.byTab[tab.id]);
+  const ensureTab = useDiagramStore((s) => s.ensureTab);
+  const addTables = useDiagramStore((s) => s.addTables);
+  const addRelatedTables = useDiagramStore((s) => s.addRelatedTables);
+  const refreshTables = useDiagramStore((s) => s.refreshTables);
+  const removeTable = useDiagramStore((s) => s.removeTable);
+  const moveTable = useDiagramStore((s) => s.moveTable);
+  const selectTable = useDiagramStore((s) => s.selectTable);
+  const resetLayout = useDiagramStore((s) => s.resetLayout);
+  const setOptions = useDiagramStore((s) => s.setOptions);
+
+  const openTableTab = useWorkspaceStore((s) => s.openTableTab);
+  const openStructureTab = useWorkspaceStore((s) => s.openStructureTab);
+  const openQueryTab = useWorkspaceStore((s) => s.openQueryTab);
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  const containerRef = useRef<HTMLDivElement>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [viewport, setViewport] = useState<Viewport>(INITIAL_VIEWPORT);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [codeExport, setCodeExport] = useState<{
+    title: string;
+    code: string;
+    filename: string;
+    ext: string;
+  } | null>(null);
+
+  // Initialize tab entry & load initial table if triggered via "Show Diagram".
+  const initializedRef = useRef(false);
+  useEffect(() => {
+    ensureTab(tab.id);
+    if (initializedRef.current) return;
+    initializedRef.current = true;
+    const existing = useDiagramStore.getState().byTab[tab.id];
+    if (tab.table && (!existing || existing.tableOrder.length === 0)) {
+      void addTables(tab.id, tab.sessionId, [{ schema: tab.schema ?? null, name: tab.table }]);
+    }
+  }, [tab.id, tab.sessionId, tab.schema, tab.table, ensureTab, addTables]);
+
+  const options = diagramState?.options ?? {
+    showTypes: true,
+    showComments: true,
+    showEdgeLabels: false,
+    columnFilter: "all" as const,
+  };
+  const selectedId = diagramState?.selectedId ?? null;
+  const loadingCount = diagramState ? Object.keys(diagramState.loadingIds).length : 0;
+
+  const structuresList = useMemo<TableStructure[]>(() => {
+    if (!diagramState) return [];
+    return diagramState.tableOrder
+      .map((id) => diagramState.structures[id])
+      .filter((s): s is TableStructure => Boolean(s));
+  }, [diagramState]);
+
+  const existingIds = useMemo(
+    () => new Set(diagramState?.tableOrder ?? []),
+    [diagramState?.tableOrder],
+  );
+
+  const model = useMemo(
+    () => buildDiagramModel(structuresList, options.columnFilter),
+    [structuresList, options.columnFilter],
+  );
+
+  const autoPositions = useMemo(() => autoLayout(model), [model]);
+
+  const positions = useMemo<Positions>(() => {
+    const manual = diagramState?.manualPositions ?? {};
+    const merged: Positions = { ...autoPositions };
+    for (const table of model.tables) {
+      if (manual[table.id]) merged[table.id] = manual[table.id];
+    }
+    return merged;
+  }, [autoPositions, diagramState?.manualPositions, model.tables]);
+
+  // Preserve unchanged node/edge references across drags so React.memo skips untouched items.
+  const prevNodesRef = useRef<DiagramNode[]>([]);
+  const prevEdgesRef = useRef<DiagramEdge[]>([]);
+
+  const nodes = useMemo(() => {
+    const next = buildNodes(model, positions, prevNodesRef.current);
+    prevNodesRef.current = next;
+    return next;
+  }, [model, positions]);
+
+  const edges = useMemo(() => {
+    const next = buildEdges(model.relations, nodes, prevEdgesRef.current);
+    prevEdgesRef.current = next;
+    return next;
+  }, [model.relations, nodes]);
+
+  const highlight = useMemo(() => {
+    const tables = new Set<string>();
+    const columns = new Set<string>();
+    if (!selectedId) return { tables, columns };
+    tables.add(selectedId);
+    for (const relation of model.relations) {
+      if (relation.fromTableId !== selectedId && relation.toTableId !== selectedId) continue;
+      tables.add(relation.fromTableId);
+      tables.add(relation.toTableId);
+      for (const c of relation.fromColumns) {
+        columns.add(`${relation.fromTableId}.${c.toLowerCase()}`);
+      }
+      for (const c of relation.toColumns) {
+        columns.add(`${relation.toTableId}.${c.toLowerCase()}`);
+      }
+    }
+    return { tables, columns };
+  }, [model.relations, selectedId]);
+
+  const fitView = useCallback(() => {
+    const el = containerRef.current;
+    if (!el || nodes.length === 0) return;
+    const { clientWidth, clientHeight } = el;
+    const bounds = getBounds(nodes, 64);
+    const width = bounds.maxX - bounds.minX;
+    const height = bounds.maxY - bounds.minY;
+    if (width <= 0 || height <= 0) return;
+
+    // Cap auto-fit zoom at 1.05 so a single table doesn't stretch awkwardly huge.
+    const zoom = Math.min(
+      1.05,
+      Math.max(ZOOM_MIN, Math.min(clientWidth / width, clientHeight / height)),
+    );
+    setViewport({
+      zoom,
+      x: (clientWidth - width * zoom) / 2 - bounds.minX * zoom,
+      y: (clientHeight - height * zoom) / 2 - bounds.minY * zoom,
+    });
+  }, [nodes]);
+
+  const zoomBy = useCallback((factor: number) => {
+    const el = containerRef.current;
+    const cx = (el?.clientWidth ?? 0) / 2;
+    const cy = (el?.clientHeight ?? 0) / 2;
+    setViewport((prev) => {
+      const zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, prev.zoom * factor));
+      const ratio = zoom / prev.zoom;
+      return { zoom, x: cx - (cx - prev.x) * ratio, y: cy - (cy - prev.y) * ratio };
+    });
+  }, []);
+
+  // Fit view when first tables appear or after auto-layout reset.
+  const lastFitVersionRef = useRef(-1);
+  const fitVersion = diagramState?.fitVersion ?? 0;
+  useEffect(() => {
+    if (nodes.length === 0) return;
+    if (lastFitVersionRef.current === fitVersion) return;
+    lastFitVersionRef.current = fitVersion;
+    const frameId = requestAnimationFrame(fitView);
+    return () => cancelAnimationFrame(frameId);
+  }, [fitVersion, nodes.length, fitView]);
+
+  const handleAddTables = useCallback(
+    (refs: TableRef[], dropPoint?: Point) => {
+      void addTables(tab.id, tab.sessionId, refs, dropPoint ?? null);
+    },
+    [addTables, tab.id, tab.sessionId],
+  );
+
+  const handleAddRelated = useCallback(
+    async (tableId: string, direction: "parents" | "children" | "both") => {
+      const result = await addRelatedTables(tab.id, tab.sessionId, tableId, direction);
+      if (result.totalRelated === 0) {
+        pushToast({
+          kind: "info",
+          title: "No related tables found",
+          detail:
+            direction === "parents"
+              ? "This table does not declare any outgoing foreign keys."
+              : direction === "children"
+                ? "No other tables reference this table via a foreign key."
+                : "No foreign key relationships found for this table.",
+        });
+      } else if (result.added === 0) {
+        pushToast({
+          kind: "info",
+          title: "All related tables are already in the diagram",
+        });
+      } else {
+        pushToast({
+          kind: "success",
+          title: `Added ${result.added} related table${result.added === 1 ? "" : "s"}`,
+        });
+      }
+    },
+    [addRelatedTables, pushToast, tab.id, tab.sessionId],
+  );
+
+  const handleMoveTable = useCallback(
+    (id: string, point: Point) => moveTable(tab.id, id, point),
+    [moveTable, tab.id],
+  );
+
+  const handleSelectTable = useCallback(
+    (id: string | null) => selectTable(tab.id, id),
+    [selectTable, tab.id],
+  );
+
+  const handleDropTable = useCallback(
+    (dropped: { schema: string | null; name: string }, worldPoint: Point) => {
+      handleAddTables([dropped], worldPoint);
+    },
+    [handleAddTables],
+  );
+
+  const nodeActions = useMemo<NodeContextActions>(
+    () => ({
+      onAddRelated: (tableId, direction) => void handleAddRelated(tableId, direction),
+      onRefreshTable: (tableId) => void refreshTables(tab.id, tab.sessionId, [tableId]),
+      onOpenData: (tableId) => {
+        const st = useDiagramStore.getState().byTab[tab.id]?.structures[tableId];
+        if (!st) return;
+        openTableTab({
+          sessionId: tab.sessionId,
+          connectionId: tab.connectionId,
+          schema: st.schema ?? null,
+          table: st.name,
+        });
+      },
+      onOpenStructure: (tableId) => {
+        const st = useDiagramStore.getState().byTab[tab.id]?.structures[tableId];
+        if (!st) return;
+        openStructureTab({
+          sessionId: tab.sessionId,
+          connectionId: tab.connectionId,
+          schema: st.schema ?? null,
+          table: st.name,
+        });
+      },
+      onShowDdl: (tableId) => {
+        const st = useDiagramStore.getState().byTab[tab.id]?.structures[tableId];
+        if (!st) return;
+        void api
+          .getDdl(
+            tab.sessionId,
+            st.kind === "view" ? "view" : "table",
+            st.schema ?? null,
+            st.name,
+          )
+          .then((ddl) => {
+            openQueryTab({
+              sessionId: tab.sessionId,
+              connectionId: tab.connectionId,
+              title: `DDL: ${st.name}`,
+              sql: ddl,
+            });
+          })
+          .catch((err) => {
+            pushToast({
+              kind: "error",
+              title: `Failed to load DDL for ${st.name}`,
+              detail: errorText(err),
+            });
+          });
+      },
+      onRemoveTable: (tableId) => removeTable(tab.id, tableId),
+    }),
+    [
+      handleAddRelated,
+      refreshTables,
+      openTableTab,
+      openStructureTab,
+      openQueryTab,
+      pushToast,
+      removeTable,
+      tab.id,
+      tab.sessionId,
+      tab.connectionId,
+    ],
+  );
+
+  const handleExport = useCallback(
+    async (format: DiagramExportFormat) => {
+      if (nodes.length === 0) return;
+      const baseName = (tab.table ? `diagram-${tab.table}` : "er-diagram")
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, "-");
+
+      if (format === "mermaid") {
+        setCodeExport({
+          title: "Mermaid ER Diagram",
+          code: toMermaid(model),
+          filename: `${baseName}.mmd`,
+          ext: "mmd",
+        });
+        return;
+      }
+      if (format === "dbml") {
+        setCodeExport({
+          title: "DBML Schema",
+          code: toDbml(model),
+          filename: `${baseName}.dbml`,
+          ext: "dbml",
+        });
+        return;
+      }
+
+      const svgEl = svgRef.current;
+      if (!svgEl) return;
+      const svg = toStandaloneSvg(svgEl, nodes);
+
+      if (format === "svg") {
+        const saved = await saveExportedContent(
+          svg,
+          `${baseName}.svg`,
+          "svg",
+          "image/svg+xml;charset=utf-8",
+          false,
+        );
+        if (saved) pushToast({ kind: "success", title: "Exported SVG diagram" });
+        return;
+      }
+
+      if (format === "png") {
+        const bg = isDark ? "#0b0f17" : "#ffffff";
+        const pngBase64 = await svgToPngBase64(svg, bg, 2);
+        if (!pngBase64) {
+          pushToast({ kind: "error", title: "Failed to render PNG image" });
+          return;
+        }
+        const saved = await saveExportedContent(
+          pngBase64,
+          `${baseName}.png`,
+          "png",
+          "image/png",
+          true,
+        );
+        if (saved) pushToast({ kind: "success", title: "Exported PNG diagram" });
+      }
+    },
+    [nodes, model, tab.table, isDark, pushToast],
+  );
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape" && selectedId) {
+      e.preventDefault();
+      selectTable(tab.id, null);
+    } else if ((e.key === "Delete" || e.key === "Backspace") && selectedId) {
+      e.preventDefault();
+      removeTable(tab.id, selectedId);
+    }
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      tabIndex={0}
+      onKeyDown={handleKeyDown}
+      className="relative h-full w-full overflow-hidden bg-background focus:outline-none"
+    >
+      <DiagramToolbar
+        tableCount={nodes.length}
+        relationCount={edges.length}
+        loading={loadingCount > 0}
+        hasSelection={Boolean(selectedId)}
+        zoom={viewport.zoom}
+        options={options}
+        onAddTables={() => setPickerOpen(true)}
+        onAddRelated={(dir) => {
+          if (selectedId) void handleAddRelated(selectedId, dir);
+        }}
+        onRefresh={() => void refreshTables(tab.id, tab.sessionId)}
+        onZoomIn={() => zoomBy(1.2)}
+        onZoomOut={() => zoomBy(1 / 1.2)}
+        onFit={fitView}
+        onResetLayout={() => resetLayout(tab.id)}
+        onOptionsChange={(partial) => setOptions(tab.id, partial)}
+        onExport={(fmt) => void handleExport(fmt)}
+      />
+
+      <DiagramCanvas
+        sessionId={tab.sessionId}
+        nodes={nodes}
+        edges={edges}
+        viewport={viewport}
+        onViewportChange={setViewport}
+        selectedId={selectedId}
+        onSelect={handleSelectTable}
+        onMoveTable={handleMoveTable}
+        onDropTable={handleDropTable}
+        positions={positions}
+        highlight={highlight}
+        showTypes={options.showTypes}
+        showComments={options.showComments}
+        showEdgeLabels={options.showEdgeLabels}
+        nodeActions={nodeActions}
+        svgRef={svgRef}
+      />
+
+      {/* Empty / initial loading overlay */}
+      {nodes.length === 0 && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
+          <div className="pointer-events-auto flex max-w-sm flex-col items-center gap-3 rounded-xl border border-border bg-surface/95 p-6 text-center shadow-lg backdrop-blur-sm">
+            {loadingCount > 0 ? (
+              <>
+                <Loader2 className="h-7 w-7 animate-spin text-primary" />
+                <p className="text-xs text-muted">Loading table metadata...</p>
+              </>
+            ) : (
+              <>
+                <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                  <Network className="h-5 w-5" />
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-sm font-semibold text-foreground">Empty ER Diagram</h3>
+                  <p className="text-xs text-muted">
+                    Add tables using the picker below, or drag and drop tables straight from the
+                    Explorer sidebar.
+                  </p>
+                </div>
+                <Button variant="primary" size="sm" onClick={() => setPickerOpen(true)}>
+                  <Plus className="h-3.5 w-3.5" />
+                  Add Tables
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Subtle crow's-foot legend in bottom-left when diagram has tables */}
+      {nodes.length > 0 && (
+        <div className="pointer-events-none absolute bottom-3 left-3 hidden items-center gap-3 rounded-md border border-border/80 bg-surface/90 px-2.5 py-1 text-[10.5px] text-muted shadow-xs backdrop-blur-sm sm:flex">
+          <span>Click table to highlight</span>
+          <span>·</span>
+          <span>Hover column for details & comments</span>
+          <span>·</span>
+          <span>Right-click table for related tables</span>
+        </div>
+      )}
+
+      <AddTablesModal
+        open={pickerOpen}
+        onOpenChange={setPickerOpen}
+        sessionId={tab.sessionId}
+        connectionId={tab.connectionId}
+        existingIds={existingIds}
+        onConfirm={(refs) => handleAddTables(refs)}
+      />
+
+      {codeExport && (
+        <CodeExportModal
+          open={Boolean(codeExport)}
+          onOpenChange={(open) => {
+            if (!open) setCodeExport(null);
+          }}
+          title={codeExport.title}
+          code={codeExport.code}
+          filename={codeExport.filename}
+          onSaveFile={(code, filename) => {
+            void saveExportedContent(code, filename, codeExport.ext, "text/plain;charset=utf-8").then(
+              (saved) => {
+                if (saved) pushToast({ kind: "success", title: `Saved ${filename}` });
+              },
+            );
+          }}
+        />
+      )}
+    </div>
+  );
+}

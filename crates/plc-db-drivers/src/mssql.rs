@@ -10,7 +10,7 @@ use plc_db_core::{
     ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
     DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
     PrimaryKeyDef, QueryResult, RowBatch, RowBatcher, RowLocator, SchemaCache, SchemaInfo, SslMode,
-    TableCountResult, TableDataRequest, TableKind, TableStructure, TableSummary,
+    TableCountResult, TableDataRequest, TableKind, TableRef, TableStructure, TableSummary,
     LARGE_CELL_PREVIEW_BYTES,
 };
 use plc_db_sql::{
@@ -31,6 +31,15 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 
 pub struct MssqlDriver;
+
+fn mssql_fk_action(desc: &str) -> Option<String> {
+    match desc {
+        "CASCADE" => Some("CASCADE".into()),
+        "SET_NULL" => Some("SET NULL".into()),
+        "SET_DEFAULT" => Some("SET DEFAULT".into()),
+        _ => None,
+    }
+}
 
 type TdsClient = Client<Compat<TcpStream>>;
 
@@ -817,12 +826,38 @@ impl DbSession for MssqlSession {
         // also blocked every other operation for 4 round-trips).
         let sets = client
             .query(
-                "SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, ORDINAL_POSITION FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = @P1 AND TABLE_NAME = @P2 ORDER BY ORDINAL_POSITION; \
+                "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE, c.COLUMN_DEFAULT, c.ORDINAL_POSITION, \
+                        CAST(ep.value AS NVARCHAR(MAX)) AS COLUMN_COMMENT \
+                 FROM INFORMATION_SCHEMA.COLUMNS c \
+                 LEFT JOIN sys.schemas s ON s.name = c.TABLE_SCHEMA \
+                 LEFT JOIN sys.objects o ON o.schema_id = s.schema_id AND o.name = c.TABLE_NAME \
+                 LEFT JOIN sys.columns sc ON sc.object_id = o.object_id AND sc.name = c.COLUMN_NAME \
+                 LEFT JOIN sys.extended_properties ep \
+                   ON ep.major_id = o.object_id AND ep.minor_id = sc.column_id \
+                  AND ep.class = 1 AND ep.name = 'MS_Description' \
+                 WHERE c.TABLE_SCHEMA = @P1 AND c.TABLE_NAME = @P2 ORDER BY c.ORDINAL_POSITION; \
                  SELECT kcu.COLUMN_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' AND tc.TABLE_SCHEMA = @P1 AND tc.TABLE_NAME = @P2; \
-                 SELECT fk.name, c1.name, s2.name, t2.name, c2.name FROM sys.foreign_keys fk JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id JOIN sys.tables t1 ON fkc.parent_object_id = t1.object_id JOIN sys.schemas s1 ON t1.schema_id = s1.schema_id JOIN sys.columns c1 ON fkc.parent_object_id = c1.object_id AND fkc.parent_column_id = c1.column_id JOIN sys.tables t2 ON fkc.referenced_object_id = t2.object_id JOIN sys.schemas s2 ON t2.schema_id = s2.schema_id JOIN sys.columns c2 ON fkc.referenced_object_id = c2.object_id AND fkc.referenced_column_id = c2.column_id WHERE s1.name = @P1 AND t1.name = @P2; \
+                 SELECT fk.name, c1.name, s2.name, t2.name, c2.name, fk.update_referential_action_desc, fk.delete_referential_action_desc \
+                 FROM sys.foreign_keys fk \
+                 JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id \
+                 JOIN sys.tables t1 ON fkc.parent_object_id = t1.object_id \
+                 JOIN sys.schemas s1 ON t1.schema_id = s1.schema_id \
+                 JOIN sys.columns c1 ON fkc.parent_object_id = c1.object_id AND fkc.parent_column_id = c1.column_id \
+                 JOIN sys.tables t2 ON fkc.referenced_object_id = t2.object_id \
+                 JOIN sys.schemas s2 ON t2.schema_id = s2.schema_id \
+                 JOIN sys.columns c2 ON fkc.referenced_object_id = c2.object_id AND fkc.referenced_column_id = c2.column_id \
+                 WHERE s1.name = @P1 AND t1.name = @P2 \
+                 ORDER BY fk.name, fkc.constraint_column_id; \
                  SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc, CAST(CASE WHEN i.has_filter = 1 OR i.is_disabled = 1 OR i.is_hypothetical = 1 THEN 1 ELSE 0 END AS BIT) FROM sys.indexes i JOIN sys.tables t ON i.object_id = t.object_id JOIN sys.schemas s ON t.schema_id = s.schema_id WHERE s.name = @P1 AND t.name = @P2 AND i.name IS NOT NULL; \
                  SELECT i.name, c.name FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id JOIN sys.tables t ON i.object_id = t.object_id JOIN sys.schemas s ON t.schema_id = s.schema_id WHERE s.name = @P1 AND t.name = @P2 AND i.name IS NOT NULL AND ic.is_included_column = 0 ORDER BY i.name, ic.key_ordinal; \
-                 SELECT TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = @P1 AND TABLE_NAME = @P2",
+                 SELECT t.TABLE_TYPE, CAST(ep.value AS NVARCHAR(MAX)) \
+                 FROM INFORMATION_SCHEMA.TABLES t \
+                 LEFT JOIN sys.schemas s ON s.name = t.TABLE_SCHEMA \
+                 LEFT JOIN sys.objects o ON o.schema_id = s.schema_id AND o.name = t.TABLE_NAME \
+                 LEFT JOIN sys.extended_properties ep \
+                   ON ep.major_id = o.object_id AND ep.minor_id = 0 \
+                  AND ep.class = 1 AND ep.name = 'MS_Description' \
+                 WHERE t.TABLE_SCHEMA = @P1 AND t.TABLE_NAME = @P2",
                 &[&target_schema, &table],
             )
             .await
@@ -845,6 +880,10 @@ impl DbSession for MssqlSession {
                 let nullable = r.get::<&str, _>(2).unwrap_or("YES") == "YES";
                 let default_value = r.get::<&str, _>(3).map(ToString::to_string);
                 let pos = r.get::<i32, _>(4).unwrap_or(1) as u32;
+                let comment = r
+                    .get::<&str, _>(5)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 ColumnDef {
                     is_primary_key: pk_cols.contains(&name),
                     name,
@@ -852,7 +891,7 @@ impl DbSession for MssqlSession {
                     nullable,
                     default_value,
                     is_auto_increment: false,
-                    comment: None,
+                    comment,
                     ordinal_position: pos,
                 }
             })
@@ -860,18 +899,27 @@ impl DbSession for MssqlSession {
 
         let fk_rows = sets.next().unwrap_or_default();
 
-        let foreign_keys: Vec<ForeignKeyDef> = fk_rows
-            .into_iter()
-            .map(|r| ForeignKeyDef {
-                name: r.get::<&str, _>(0).unwrap_or_default().to_string(),
-                columns: vec![r.get::<&str, _>(1).unwrap_or_default().to_string()],
-                ref_schema: r.get::<&str, _>(2).map(ToString::to_string),
-                ref_table: r.get::<&str, _>(3).unwrap_or_default().to_string(),
-                ref_columns: vec![r.get::<&str, _>(4).unwrap_or_default().to_string()],
-                on_update: None,
-                on_delete: None,
-            })
-            .collect();
+        let mut foreign_keys: Vec<ForeignKeyDef> = Vec::new();
+        for r in fk_rows {
+            let name = r.get::<&str, _>(0).unwrap_or_default().to_string();
+            let col = r.get::<&str, _>(1).unwrap_or_default().to_string();
+            let ref_col = r.get::<&str, _>(4).unwrap_or_default().to_string();
+            match foreign_keys.last_mut() {
+                Some(fk) if fk.name == name => {
+                    fk.columns.push(col);
+                    fk.ref_columns.push(ref_col);
+                }
+                _ => foreign_keys.push(ForeignKeyDef {
+                    name,
+                    columns: vec![col],
+                    ref_schema: r.get::<&str, _>(2).map(ToString::to_string),
+                    ref_table: r.get::<&str, _>(3).unwrap_or_default().to_string(),
+                    ref_columns: vec![ref_col],
+                    on_update: r.get::<&str, _>(5).and_then(mssql_fk_action),
+                    on_delete: r.get::<&str, _>(6).and_then(mssql_fk_action),
+                }),
+            }
+        }
 
         let idx_rows = sets.next().unwrap_or_default();
         let idx_col_rows = sets.next().unwrap_or_default();
@@ -908,6 +956,11 @@ impl DbSession for MssqlSession {
             Some("BASE TABLE") => TableKind::Table,
             _ => TableKind::View,
         };
+        let table_comment = type_rows
+            .first()
+            .and_then(|r| r.get::<&str, _>(1))
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         let primary_key = if pk_cols.is_empty() {
             None
@@ -928,10 +981,48 @@ impl DbSession for MssqlSession {
             indexes,
             unique_constraints: vec![],
             triggers: vec![],
-            comment: None,
+            comment: table_comment,
             // `%%physloc%%` is undocumented: tables without a key match by value.
             hidden_row_id: None,
         })
+    }
+
+    async fn list_referencing_tables(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> DbResult<Vec<TableRef>> {
+        let target_schema = schema.unwrap_or("dbo");
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
+        let rows = client
+            .query(
+                "SELECT DISTINCT s1.name, t1.name \
+                 FROM sys.foreign_keys fk \
+                 JOIN sys.tables t1 ON fk.parent_object_id = t1.object_id \
+                 JOIN sys.schemas s1 ON t1.schema_id = s1.schema_id \
+                 JOIN sys.tables t2 ON fk.referenced_object_id = t2.object_id \
+                 JOIN sys.schemas s2 ON t2.schema_id = s2.schema_id \
+                 WHERE s2.name = @P1 AND t2.name = @P2 \
+                 ORDER BY s1.name, t1.name",
+                &[&target_schema, &table],
+            )
+            .await
+            .map_err(map_tds_err)?
+            .into_first_result()
+            .await
+            .map_err(map_tds_err)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| {
+                let s = r.get::<&str, _>(0)?;
+                let name = r.get::<&str, _>(1)?;
+                Some(TableRef {
+                    schema: Some(s.to_string()),
+                    name: name.to_string(),
+                })
+            })
+            .collect())
     }
 
     async fn get_ddl(

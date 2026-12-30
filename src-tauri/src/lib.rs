@@ -53,6 +53,7 @@ pub fn build_specta() -> Builder<tauri::Wry> {
         commands::metadata::list_triggers,
         commands::metadata::list_routines,
         commands::metadata::get_table_structure,
+        commands::metadata::list_referencing_tables,
         commands::metadata::get_ddl,
         commands::metadata::get_schema_cache,
         commands::metadata::redis_scan_key_tree,
@@ -96,6 +97,7 @@ pub fn build_specta() -> Builder<tauri::Wry> {
         commands::io::preview_import,
         commands::io::import_data,
         commands::io::run_sql_file,
+        commands::io::write_export_file,
         // History, Saved Scripts & Auto-Saved Drafts
         commands::history::list_query_history,
         commands::history::clear_query_history,

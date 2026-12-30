@@ -40,7 +40,7 @@ use plc_db_core::{
     ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
     DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
     HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RowBatch, RowBatcher, RowLocator,
-    SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind,
+    SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind, TableRef,
     TableStructure, TableSummary, TransactionState, TruncatedKind, UniqueConstraintDef,
 };
 use plc_db_sql::{
@@ -165,13 +165,19 @@ async fn open_connection(config: &ConnectionConfig) -> DbResult<Connection> {
     Ok(conn)
 }
 
-const USER_COLUMNS_SQL: &str = "SELECT COLUMN_NAME, DATA_TYPE, CHAR_LENGTH, DATA_LENGTH, \
-     DATA_PRECISION, DATA_SCALE, NULLABLE, COLUMN_ID \
-     FROM USER_TAB_COLUMNS WHERE TABLE_NAME = :1 ORDER BY COLUMN_ID";
+const USER_COLUMNS_SQL: &str = "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.CHAR_LENGTH, c.DATA_LENGTH, \
+     c.DATA_PRECISION, c.DATA_SCALE, c.NULLABLE, c.COLUMN_ID, cc.COMMENTS \
+     FROM USER_TAB_COLUMNS c \
+     LEFT JOIN USER_COL_COMMENTS cc \
+       ON cc.TABLE_NAME = c.TABLE_NAME AND cc.COLUMN_NAME = c.COLUMN_NAME \
+     WHERE c.TABLE_NAME = :1 ORDER BY c.COLUMN_ID";
 
-const ALL_COLUMNS_SQL: &str = "SELECT COLUMN_NAME, DATA_TYPE, CHAR_LENGTH, DATA_LENGTH, \
-     DATA_PRECISION, DATA_SCALE, NULLABLE, COLUMN_ID \
-     FROM ALL_TAB_COLUMNS WHERE OWNER = :1 AND TABLE_NAME = :2 ORDER BY COLUMN_ID";
+const ALL_COLUMNS_SQL: &str = "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.CHAR_LENGTH, c.DATA_LENGTH, \
+     c.DATA_PRECISION, c.DATA_SCALE, c.NULLABLE, c.COLUMN_ID, cc.COMMENTS \
+     FROM ALL_TAB_COLUMNS c \
+     LEFT JOIN ALL_COL_COMMENTS cc \
+       ON cc.OWNER = c.OWNER AND cc.TABLE_NAME = c.TABLE_NAME AND cc.COLUMN_NAME = c.COLUMN_NAME \
+     WHERE c.OWNER = :1 AND c.TABLE_NAME = :2 ORDER BY c.COLUMN_ID";
 
 /// PK / FK / UNIQUE columns ('C' rows), index columns ('I' rows) and object types
 /// ('O' rows) of a table owned by the login user, in one round-trip. The types tell
@@ -201,6 +207,10 @@ const USER_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, c
      SELECT 'O', OBJECT_TYPE, NULL, NULL, NULL, NULL, NULL, NULL, 0 \
      FROM USER_OBJECTS \
      WHERE OBJECT_NAME = :3 AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') \
+     UNION ALL \
+     SELECT 'T', COMMENTS, NULL, NULL, NULL, NULL, NULL, NULL, 0 \
+     FROM USER_TAB_COMMENTS \
+     WHERE TABLE_NAME = :4 AND COMMENTS IS NOT NULL \
      ORDER BY 1, 2, 9";
 
 const ALL_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, cc.COLUMN_NAME, \
@@ -228,7 +238,19 @@ const ALL_KEYS_SQL: &str = "SELECT 'C', c.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, cc
      FROM ALL_OBJECTS \
      WHERE OWNER = :5 AND OBJECT_NAME = :6 \
        AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') \
+     UNION ALL \
+     SELECT 'T', COMMENTS, NULL, NULL, NULL, NULL, NULL, NULL, 0 \
+     FROM ALL_TAB_COMMENTS \
+     WHERE OWNER = :7 AND TABLE_NAME = :8 AND COMMENTS IS NOT NULL \
      ORDER BY 1, 2, 9";
+
+const ALL_REFERENCING_SQL: &str = "SELECT DISTINCT c.OWNER, c.TABLE_NAME \
+     FROM ALL_CONSTRAINTS c \
+     JOIN ALL_CONSTRAINTS r \
+       ON r.OWNER = c.R_OWNER AND r.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME \
+     WHERE c.CONSTRAINT_TYPE = 'R' \
+       AND r.OWNER = :1 AND r.TABLE_NAME = :2 \
+     ORDER BY 1, 2";
 
 const USER_TABLES_SQL: &str = "SELECT TABLE_NAME, 'T', NUM_ROWS FROM USER_TABLES \
      WHERE NESTED = 'NO' AND SECONDARY = 'N' AND DROPPED = 'NO' \
@@ -1379,7 +1401,7 @@ impl DbSession for OracleSession {
                 USER_COLUMNS_SQL,
                 USER_KEYS_SQL,
                 vec![param(table)],
-                vec![param(table), param(table), param(table)],
+                vec![param(table), param(table), param(table), param(table)],
             )
         } else {
             (
@@ -1387,6 +1409,8 @@ impl DbSession for OracleSession {
                 ALL_KEYS_SQL,
                 vec![param(&owner), param(table)],
                 vec![
+                    param(&owner),
+                    param(table),
                     param(&owner),
                     param(table),
                     param(&owner),
@@ -1406,9 +1430,15 @@ impl DbSession for OracleSession {
         let mut types: Vec<String> = Vec::new();
         let mut idx_rows: Vec<Row> = Vec::new();
         let mut cons_rows: Vec<Row> = Vec::new();
+        let mut table_comment: Option<String> = None;
         for r in keys.rows {
             match str_at(&r, 0).as_str() {
                 "O" => types.push(str_at(&r, 1)),
+                "T" => {
+                    if table_comment.is_none() {
+                        table_comment = opt_str_at(&r, 1).filter(|s| !s.is_empty());
+                    }
+                }
                 "I" => idx_rows.push(r),
                 _ => cons_rows.push(r),
             }
@@ -1483,7 +1513,7 @@ impl DbSession for OracleSession {
                     // DATA_DEFAULT is a LONG column, which the thin driver cannot read.
                     default_value: None,
                     is_auto_increment: false,
-                    comment: None,
+                    comment: opt_str_at(r, 8).filter(|s| !s.is_empty()),
                     ordinal_position: int_at(r, 7).unwrap_or(0) as u32,
                     name,
                 }
@@ -1520,10 +1550,34 @@ impl DbSession for OracleSession {
             indexes: indexes.into_values().collect(),
             unique_constraints: uniques.into_values().collect(),
             triggers: vec![],
-            comment: None,
+            comment: table_comment,
             // Materialized views have a ROWID too, but stay read-only.
             hidden_row_id: (kind == TableKind::Table).then_some(HiddenRowIdKind::OracleRowid),
         })
+    }
+
+    async fn list_referencing_tables(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> DbResult<Vec<TableRef>> {
+        self.maybe_recycle().await?;
+        let owner = self.resolve_schema(schema);
+        let conn = self.live_conn().await?;
+        let binds = vec![param(&owner), param(table)];
+        let res = self
+            .fetch_session_rows(&conn, ALL_REFERENCING_SQL, &binds, None, None)
+            .await?;
+        drop(conn);
+        Ok(res
+            .rows
+            .iter()
+            .map(|r| TableRef {
+                schema: opt_str_at(r, 0),
+                name: str_at(r, 1),
+            })
+            .filter(|t| !t.name.is_empty())
+            .collect())
     }
 
     async fn get_ddl(

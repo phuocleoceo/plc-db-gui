@@ -219,6 +219,11 @@ export interface TableSummary {
   comment?: string | null;
 }
 
+export interface TableRef {
+  schema?: string | null;
+  name: string;
+}
+
 export interface ColumnDef {
   name: string;
   dataType: string;
@@ -738,6 +743,8 @@ export const api = {
     }),
   getTableStructure: (sessionId: string, schema: string | null, table: string) =>
     invoke<TableStructure>("get_table_structure", { sessionId, schema, table }),
+  listReferencingTables: (sessionId: string, schema: string | null, table: string) =>
+    invoke<TableRef[]>("list_referencing_tables", { sessionId, schema, table }),
   getDdl: (sessionId: string, objectType: string, schema: string | null, name: string) =>
     invoke<string>("get_ddl", { sessionId, objectType, schema, name }),
   getSchemaCache: (sessionId: string, database?: string | null, forceRefresh = false) =>
@@ -859,6 +866,8 @@ export const api = {
     channel.onmessage = onProgress;
     return invoke<IoProgressEvent>("run_sql_file", { request, onProgress: channel });
   },
+  writeExportFile: (outputPath: string, content: string, isBase64 = false) =>
+    invoke<void>("write_export_file", { outputPath, content, isBase64 }),
 
   // Redis & MongoDB
   redisScanKeyTree: (sessionId: string, pattern = "*", count = 500) =>

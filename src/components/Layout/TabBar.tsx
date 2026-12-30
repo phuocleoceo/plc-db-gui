@@ -8,6 +8,7 @@ import {
   Database,
   FileCode2,
   Layers,
+  Network,
   Pin,
   PinOff,
   Plus,
@@ -24,6 +25,7 @@ import { cn } from "../../lib/cn";
 import { formatShortcut } from "../../lib/shortcuts";
 import { useChangesetStore } from "../../stores/useChangesetStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
+import { useDiagramStore } from "../../stores/useDiagramStore";
 import { useUiStore } from "../../stores/useUiStore";
 import {
   useWorkspaceStore,
@@ -53,6 +55,8 @@ function getTabIcon(kind: WorkspaceTab["kind"]) {
     case "redis":
     case "mongo":
       return <Database className="h-3 w-3 shrink-0 text-sky-500" />;
+    case "diagram":
+      return <Network className="h-3 w-3 shrink-0 text-violet-500" />;
   }
 }
 
@@ -83,6 +87,7 @@ export const TabBar = memo(function TabBar({ onRequestCloseTab }: TabBarProps) {
   const connections = useConnectionStore((s) => s.connections);
 
   const discardChangesetTab = useChangesetStore((s) => s.discardTab);
+  const discardDiagramTab = useDiagramStore((s) => s.discardTab);
   const pushToast = useUiStore((s) => s.pushToast);
 
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -107,6 +112,7 @@ export const TabBar = memo(function TabBar({ onRequestCloseTab }: TabBarProps) {
     (result: BatchCloseResult) => {
       for (const id of result.closedIds) {
         discardChangesetTab(id);
+        discardDiagramTab(id);
       }
       if (result.skippedDirtyCount > 0) {
         pushToast({
@@ -116,7 +122,7 @@ export const TabBar = memo(function TabBar({ onRequestCloseTab }: TabBarProps) {
         });
       }
     },
-    [discardChangesetTab, pushToast],
+    [discardChangesetTab, discardDiagramTab, pushToast],
   );
 
   useEffect(() => {

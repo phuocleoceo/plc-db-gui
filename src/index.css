@@ -41,6 +41,18 @@
   --json-null: #64748b;
   --json-ext: #be185d;
   --json-punct: #64748b;
+  /* ER Diagram surface & cardinality tokens */
+  --diagram-grid: #cbd5e1;
+  --diagram-node-bg: #ffffff;
+  --diagram-node-border: #cbd5e1;
+  --diagram-node-header: #f1f5f9;
+  --diagram-row-alt: rgba(241, 245, 249, 0.75);
+  --diagram-highlight-row: rgba(29, 78, 216, 0.12);
+  --diagram-edge: #94a3b8;
+  --diagram-edge-halo: #ffffff;
+  --diagram-pk: #d97706;
+  --diagram-fk: #0284c7;
+  --diagram-uk: #7c3aed;
   color-scheme: light;
 }
 
@@ -64,6 +76,18 @@
   --json-null: #94a3b8;
   --json-ext: #f9a8d4;
   --json-punct: #94a3b8;
+  /* ER Diagram surface & cardinality tokens */
+  --diagram-grid: #334155;
+  --diagram-node-bg: #111827;
+  --diagram-node-border: #334155;
+  --diagram-node-header: #1e293b;
+  --diagram-row-alt: rgba(30, 41, 59, 0.5);
+  --diagram-highlight-row: rgba(59, 130, 246, 0.2);
+  --diagram-edge: #64748b;
+  --diagram-edge-halo: #0b0f17;
+  --diagram-pk: #fbbf24;
+  --diagram-fk: #38bdf8;
+  --diagram-uk: #a78bfa;
   color-scheme: dark;
 }
 

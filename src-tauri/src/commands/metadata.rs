@@ -2,8 +2,8 @@ use crate::state::AppState;
 use futures::StreamExt;
 use plc_db_core::{
     CachedColumnMeta, CachedTableMeta, DatabaseInfo, ErrorPayload, MongoCollectionInfo,
-    RedisKeyDetail, RedisKeyTreeNode, RoutineDef, SchemaCache, SchemaInfo, TableStructure,
-    TableSummary, TriggerDef,
+    RedisKeyDetail, RedisKeyTreeNode, RoutineDef, SchemaCache, SchemaInfo, TableRef,
+    TableStructure, TableSummary, TriggerDef,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -114,6 +114,24 @@ pub async fn get_table_structure(
         .map_err(ErrorPayload::from)?;
     session
         .get_table_structure(schema.as_deref(), &table)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_referencing_tables(
+    state: State<'_, AppState>,
+    session_id: String,
+    schema: Option<String>,
+    table: String,
+) -> Result<Vec<TableRef>, ErrorPayload> {
+    let session = state
+        .get_meta_session(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?;
+    session
+        .list_referencing_tables(schema.as_deref(), &table)
         .await
         .map_err(Into::into)
 }

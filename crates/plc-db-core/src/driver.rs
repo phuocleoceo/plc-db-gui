@@ -9,7 +9,7 @@ use crate::{
     schema::{
         retain_fingerprints, DatabaseInfo, MongoCollectionInfo, MongoDocumentsPage,
         MongoQueryRequest, RedisKeyDetail, RedisKeyInfo, RedisValuePayload, RoutineDef,
-        SchemaCache, SchemaInfo, TableStructure, TableSummary, TriggerDef,
+        SchemaCache, SchemaInfo, TableRef, TableStructure, TableSummary, TriggerDef,
     },
     value::{CellInspectorPayload, DbValue},
 };
@@ -127,6 +127,15 @@ pub trait DbSession: Send + Sync {
         schema: Option<&str>,
         table: &str,
     ) -> DbResult<TableStructure>;
+
+    /// Tables that declare a foreign key referencing `(schema, table)`.
+    async fn list_referencing_tables(
+        &self,
+        _schema: Option<&str>,
+        _table: &str,
+    ) -> DbResult<Vec<TableRef>> {
+        Ok(vec![])
+    }
 
     async fn get_ddl(
         &self,

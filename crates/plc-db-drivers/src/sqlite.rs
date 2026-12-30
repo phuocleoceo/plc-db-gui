@@ -10,8 +10,8 @@ use plc_db_core::{
     ColumnMeta, ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo,
     DbDriver, DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
     HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RowBatch, RowBatcher, RowLocator,
-    SchemaCache, SchemaInfo, TableCountResult, TableDataRequest, TableKind, TableStructure,
-    TableSummary, TriggerDef,
+    SchemaCache, SchemaInfo, TableCountResult, TableDataRequest, TableKind, TableRef,
+    TableStructure, TableSummary, TriggerDef,
 };
 use plc_db_sql::{
     build_count_sql, build_select_page_sql_with_keyset, sqlite_rowid_alias, SqlDialect,
@@ -20,7 +20,7 @@ use rusqlite::{
     types::{Value as SqlValue, ValueRef},
     Connection, InterruptHandle, OpenFlags,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -558,8 +558,16 @@ impl DbSession for SqliteSession {
                 })
             };
 
-            // Foreign keys
-            let mut foreign_keys = Vec::new();
+            // Foreign keys (group composite FKs by `id`, ordered by `seq`).
+            struct FkPart {
+                seq: i32,
+                ref_table: String,
+                from_col: String,
+                to_col: String,
+                on_update: Option<String>,
+                on_delete: Option<String>,
+            }
+            let mut fk_groups: BTreeMap<i32, Vec<FkPart>> = BTreeMap::new();
             {
                 let mut stmt = guard
                     .prepare(&format!("PRAGMA foreign_key_list(\"{escaped}\")"))
@@ -567,27 +575,49 @@ impl DbSession for SqliteSession {
                 let rows = stmt
                     .query_map([], |r| {
                         let id: i32 = r.get(0)?;
+                        let seq: i32 = r.get(1)?;
                         let ref_table: String = r.get(2)?;
                         let from_col: String = r.get(3)?;
-                        let to_col: String = r.get(4)?;
+                        let to_col: Option<String> = r.get(4)?;
                         let on_update: Option<String> = r.get(5)?;
                         let on_delete: Option<String> = r.get(6)?;
-                        Ok((id, ref_table, from_col, to_col, on_update, on_delete))
+                        Ok((
+                            id,
+                            FkPart {
+                                seq,
+                                ref_table,
+                                from_col,
+                                to_col: to_col.unwrap_or_default(),
+                                on_update: on_update
+                                    .filter(|s| !s.eq_ignore_ascii_case("NO ACTION")),
+                                on_delete: on_delete
+                                    .filter(|s| !s.eq_ignore_ascii_case("NO ACTION")),
+                            },
+                        ))
                     })
                     .map_err(|e| DbError::Internal(e.to_string()))?;
                 for row in rows {
-                    let (id, ref_table, from_col, to_col, on_update, on_delete) =
-                        row.map_err(|e| DbError::Internal(e.to_string()))?;
-                    foreign_keys.push(ForeignKeyDef {
-                        name: format!("fk_{table_name}_{id}"),
-                        columns: vec![from_col],
-                        ref_schema: Some("main".into()),
-                        ref_table,
-                        ref_columns: vec![to_col],
-                        on_update,
-                        on_delete,
-                    });
+                    let (id, part) = row.map_err(|e| DbError::Internal(e.to_string()))?;
+                    fk_groups.entry(id).or_default().push(part);
                 }
+            }
+            let mut foreign_keys = Vec::with_capacity(fk_groups.len());
+            for (id, mut parts) in fk_groups {
+                parts.sort_by_key(|p| p.seq);
+                let ref_table = parts[0].ref_table.clone();
+                let on_update = parts[0].on_update.clone();
+                let on_delete = parts[0].on_delete.clone();
+                let columns = parts.iter().map(|p| p.from_col.clone()).collect();
+                let ref_columns = parts.iter().map(|p| p.to_col.clone()).collect();
+                foreign_keys.push(ForeignKeyDef {
+                    name: format!("fk_{table_name}_{id}"),
+                    columns,
+                    ref_schema: Some("main".into()),
+                    ref_table,
+                    ref_columns,
+                    on_update,
+                    on_delete,
+                });
             }
 
             // Indexes
@@ -693,6 +723,57 @@ impl DbSession for SqliteSession {
                 comment: None,
                 hidden_row_id,
             })
+        })
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?
+    }
+
+    async fn list_referencing_tables(
+        &self,
+        _schema: Option<&str>,
+        table: &str,
+    ) -> DbResult<Vec<TableRef>> {
+        let conn = Arc::clone(&self.conn);
+        let target = table.to_string();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+            let table_names: Vec<String> = {
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT name FROM sqlite_master \
+                         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                    )
+                    .map_err(|e| DbError::Internal(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| DbError::Internal(e.to_string()))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| DbError::Internal(e.to_string()))?
+            };
+
+            let mut out = Vec::new();
+            for candidate in table_names {
+                let escaped = candidate.replace('"', "\"\"");
+                let Ok(mut stmt) =
+                    guard.prepare(&format!("PRAGMA foreign_key_list(\"{escaped}\")"))
+                else {
+                    continue;
+                };
+                let matches = stmt
+                    .query_map([], |r| r.get::<_, String>(2))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .any(|ref_tbl| ref_tbl.eq_ignore_ascii_case(&target));
+                if matches {
+                    out.push(TableRef {
+                        schema: Some("main".into()),
+                        name: candidate,
+                    });
+                }
+            }
+            Ok(out)
         })
         .await
         .map_err(|e| DbError::Internal(e.to_string()))?

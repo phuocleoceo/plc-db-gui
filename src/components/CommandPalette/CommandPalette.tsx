@@ -5,6 +5,7 @@ import {
   FileUp,
   Keyboard,
   Moon,
+  Network,
   PanelLeft,
   Plus,
   RotateCcw,
@@ -51,6 +52,7 @@ export function CommandPalette() {
   const tabs = useWorkspaceStore((s) => s.tabs);
   const openTableTab = useWorkspaceStore((s) => s.openTableTab);
   const openQueryTab = useWorkspaceStore((s) => s.openQueryTab);
+  const openDiagramTab = useWorkspaceStore((s) => s.openDiagramTab);
   const closedTabs = useWorkspaceStore((s) => s.closedTabs);
   const reopenLastClosedTab = useWorkspaceStore((s) => s.reopenLastClosedTab);
   const closeAllTabs = useWorkspaceStore((s) => s.closeAllTabs);
@@ -132,6 +134,21 @@ export function CommandPalette() {
                     <FileCode2 className="h-3.5 w-3.5 text-primary" />
                     New SQL Query Tab ({activeSession.connectionName})
                   </Command.Item>
+                  {activeSession.engine !== "redis" && activeSession.engine !== "mongoDb" && (
+                    <Command.Item
+                      onSelect={() => {
+                        setOpen(false);
+                        openDiagramTab({
+                          sessionId: activeSession.sessionId,
+                          connectionId: activeSession.connectionId,
+                        });
+                      }}
+                      className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+                    >
+                      <Network className="h-3.5 w-3.5 text-violet-500" />
+                      New ER Diagram ({activeSession.connectionName})
+                    </Command.Item>
+                  )}
                   <Command.Item
                     onSelect={() => {
                       setOpen(false);

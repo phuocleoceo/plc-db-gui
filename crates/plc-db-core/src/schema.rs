@@ -36,6 +36,14 @@ pub struct TableSummary {
     pub comment: Option<String>,
 }
 
+/// Lightweight `(schema, name)` table identifier (used for incoming FK lookup).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TableRef {
+    pub schema: Option<String>,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ColumnDef {

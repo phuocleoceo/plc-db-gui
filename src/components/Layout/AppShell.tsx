@@ -19,6 +19,7 @@ import { cn } from "../../lib/cn";
 import { formatShortcut, modKeyLabel } from "../../lib/shortcuts";
 import { useChangesetStore } from "../../stores/useChangesetStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
+import { useDiagramStore } from "../../stores/useDiagramStore";
 import { useSchemaStore } from "../../stores/useSchemaStore";
 import { useUiStore } from "../../stores/useUiStore";
 import {
@@ -45,6 +46,9 @@ const RedisView = lazy(() =>
 );
 const MongoView = lazy(() =>
   import("../../views/MongoView").then((m) => ({ default: m.MongoView })),
+);
+const DiagramTab = lazy(() =>
+  import("../../views/DiagramTab").then((m) => ({ default: m.DiagramTab })),
 );
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -82,6 +86,12 @@ function renderTabBody(tab: WorkspaceTab, isDark: boolean) {
         <Suspense fallback={<div className="p-4 text-xs text-muted">Loading MongoDB view...</div>}>
           {/* Keyed: split panes swap tabs in place, and a filter belongs to one collection. */}
           <MongoView key={tab.id} tab={tab} isDark={isDark} />
+        </Suspense>
+      );
+    case "diagram":
+      return (
+        <Suspense fallback={<div className="p-4 text-xs text-muted">Loading ER diagram...</div>}>
+          <DiagramTab key={tab.id} tab={tab} isDark={isDark} />
         </Suspense>
       );
   }
@@ -124,6 +134,7 @@ export function AppShell({ isDark }: { isDark: boolean }) {
 
   const discardChangesetTab = useChangesetStore((s) => s.discardTab);
   const toTableChangeSet = useChangesetStore((s) => s.toTableChangeSet);
+  const discardDiagramTab = useDiagramStore((s) => s.discardTab);
 
   const setTheme = useUiStore((s) => s.setTheme);
   const density = useUiStore((s) => s.density);
@@ -156,6 +167,7 @@ export function AppShell({ isDark }: { isDark: boolean }) {
 
       if (!target.dirty) {
         discardChangesetTab(tabId);
+        discardDiagramTab(tabId);
         closeTab(tabId);
         return;
       }
@@ -204,9 +216,10 @@ export function AppShell({ isDark }: { isDark: boolean }) {
         return;
       }
 
+      discardDiagramTab(tabId);
       closeTab(tabId);
     },
-    [closeTab, discardChangesetTab, requestCloseTabPrompt, toTableChangeSet],
+    [closeTab, discardChangesetTab, discardDiagramTab, requestCloseTabPrompt, toTableChangeSet],
   );
 
   // Global IDE keyboard shortcuts & UI Zoom (keyboard + Cmd/Ctrl wheel)
