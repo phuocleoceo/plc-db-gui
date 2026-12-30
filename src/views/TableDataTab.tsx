@@ -809,12 +809,14 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
         <FilterBar
           columns={result.columns}
           filters={filters}
+          appliedFilters={appliedFilters}
           onChange={setFilters}
-          onApply={() => {
+          onApply={(overrideFilters) => {
+            const nextFilters = overrideFilters ?? filters;
             guardUnsavedChanges("Applying filters", () => {
               keysetCursorsRef.current.clear();
               setPageIndex(0);
-              setAppliedFilters(filters);
+              setAppliedFilters(nextFilters);
             });
           }}
         />
