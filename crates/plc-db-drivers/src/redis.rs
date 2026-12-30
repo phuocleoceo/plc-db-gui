@@ -297,6 +297,7 @@ impl RedisSession {
                 is_primary_key: false,
                 fk_ref_table: None,
                 fk_ref_column: None,
+                comment: None,
             }],
             rows: vec![vec![DbValue::Text(formatted)]],
             rows_affected: None,

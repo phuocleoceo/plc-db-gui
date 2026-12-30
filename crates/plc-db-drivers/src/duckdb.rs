@@ -531,6 +531,7 @@ impl DbSession for DuckDbSession {
             columns: structure.columns,
             foreign_keys: vec![],
             indexes: vec![],
+            comment: structure.comment,
         };
         Ok(plc_db_sql::build_create_table_sql(&spec, SqlDialect::DuckDb).join(";\n") + ";")
     }
@@ -633,6 +634,7 @@ impl DbSession for DuckDbSession {
                     is_primary_key: false,
                     fk_ref_table: None,
                     fk_ref_column: None,
+                    comment: None,
                 })
                 .collect();
             let mut out_rows = Vec::with_capacity(max_rows.unwrap_or(256).min(10_000));

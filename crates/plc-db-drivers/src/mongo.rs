@@ -156,6 +156,7 @@ fn field_columns(names: &[String]) -> Vec<ColumnMeta> {
             nullable: true,
             fk_ref_table: None,
             fk_ref_column: None,
+            comment: None,
         })
         .collect()
 }
@@ -453,6 +454,7 @@ impl DbSession for MongoSession {
                 is_primary_key: false,
                 fk_ref_table: None,
                 fk_ref_column: None,
+                comment: None,
             }],
             rows: vec![vec![DbValue::Json(pretty)]],
             rows_affected: None,

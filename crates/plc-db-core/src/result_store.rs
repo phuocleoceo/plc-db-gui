@@ -776,6 +776,7 @@ mod tests {
             is_primary_key: true,
             fk_ref_table: None,
             fk_ref_column: None,
+            comment: None,
         }];
         let rows: Vec<Vec<DbValue>> = (0..15).map(|i| vec![DbValue::int64(i)]).collect();
         let id = store
@@ -817,6 +818,7 @@ mod tests {
             is_primary_key: true,
             fk_ref_table: None,
             fk_ref_column: None,
+            comment: None,
         }]
     }
 

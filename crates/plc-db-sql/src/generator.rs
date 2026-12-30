@@ -1081,10 +1081,19 @@ pub fn build_create_table_sql(spec: &CreateTableSpec, dialect: SqlDialect) -> Ve
         parts.push(fk_sql);
     }
 
-    let mut statements = vec![format!(
-        "CREATE TABLE {target} (\n  {}\n)",
-        parts.join(",\n  ")
-    )];
+    let mut create_sql = format!("CREATE TABLE {target} (\n  {}\n)", parts.join(",\n  "));
+    if let Some(comment) = spec.comment.as_deref().filter(|c| !c.is_empty()) {
+        match dialect {
+            SqlDialect::MySql => {
+                create_sql.push_str(&format!(" COMMENT = {}", dialect.quote_string(comment)));
+            }
+            SqlDialect::ClickHouse => {
+                create_sql.push_str(&format!(" COMMENT {}", dialect.quote_string(comment)));
+            }
+            _ => {}
+        }
+    }
+    let mut statements = vec![create_sql];
 
     for idx in &spec.indexes {
         if idx.is_primary {
@@ -1097,6 +1106,34 @@ pub fn build_create_table_sql(spec: &CreateTableSpec, dialect: SqlDialect) -> Ve
             dialect.quote_ident(&idx.name),
             cols.join(", ")
         ));
+    }
+
+    if !matches!(
+        dialect,
+        SqlDialect::MySql | SqlDialect::ClickHouse | SqlDialect::Sqlite
+    ) {
+        if let Some(comment) = spec.comment.as_deref().filter(|c| !c.is_empty()) {
+            statements.push(build_table_comment_sql(
+                spec.schema.as_deref(),
+                &spec.name,
+                Some(comment),
+                true,
+                dialect,
+            ));
+        }
+        for col in &spec.columns {
+            if let Some(comment) = col.comment.as_deref().filter(|c| !c.is_empty()) {
+                statements.push(build_column_comment_sql(
+                    spec.schema.as_deref(),
+                    &spec.name,
+                    &col.name,
+                    Some(comment),
+                    None,
+                    true,
+                    dialect,
+                ));
+            }
+        }
     }
 
     statements
@@ -1134,6 +1171,19 @@ pub fn build_alter_table_sql(spec: &TableAlterSpec, dialect: SqlDialect) -> Vec<
                     "ALTER TABLE {target} {kw} {}",
                     format_column_def(column, dialect)
                 ));
+                if !matches!(dialect, SqlDialect::MySql | SqlDialect::ClickHouse) {
+                    if let Some(comment) = column.comment.as_deref().filter(|c| !c.is_empty()) {
+                        statements.push(build_column_comment_sql(
+                            spec.schema.as_deref(),
+                            &spec.table,
+                            &column.name,
+                            Some(comment),
+                            Some(column),
+                            true,
+                            dialect,
+                        ));
+                    }
+                }
             }
             TableAlterOp::DropColumn { name } => {
                 statements.push(format!(
@@ -1177,6 +1227,17 @@ pub fn build_alter_table_sql(spec: &TableAlterSpec, dialect: SqlDialect) -> Vec<
                             "ALTER TABLE {target} ALTER COLUMN {col} SET DEFAULT {def}"
                         ));
                     }
+                    if column.comment.is_some() {
+                        statements.push(build_column_comment_sql(
+                            spec.schema.as_deref(),
+                            &spec.table,
+                            &column.name,
+                            column.comment.as_deref(),
+                            Some(column),
+                            false,
+                            dialect,
+                        ));
+                    }
                 }
                 SqlDialect::MySql => {
                     statements.push(format!(
@@ -1191,12 +1252,34 @@ pub fn build_alter_table_sql(spec: &TableAlterSpec, dialect: SqlDialect) -> Vec<
                         dialect.quote_ident(&column.name),
                         column.data_type
                     ));
+                    if column.comment.is_some() {
+                        statements.push(build_column_comment_sql(
+                            spec.schema.as_deref(),
+                            &spec.table,
+                            &column.name,
+                            column.comment.as_deref(),
+                            Some(column),
+                            false,
+                            dialect,
+                        ));
+                    }
                 }
                 SqlDialect::Oracle => {
                     statements.push(format!(
                         "ALTER TABLE {target} MODIFY ({})",
                         format_column_def(column, dialect)
                     ));
+                    if column.comment.is_some() {
+                        statements.push(build_column_comment_sql(
+                            spec.schema.as_deref(),
+                            &spec.table,
+                            &column.name,
+                            column.comment.as_deref(),
+                            Some(column),
+                            false,
+                            dialect,
+                        ));
+                    }
                 }
                 _ => {
                     statements.push(format!(
@@ -1205,6 +1288,30 @@ pub fn build_alter_table_sql(spec: &TableAlterSpec, dialect: SqlDialect) -> Vec<
                     ));
                 }
             },
+            TableAlterOp::SetColumnComment {
+                name,
+                comment,
+                column,
+            } => {
+                statements.push(build_column_comment_sql(
+                    spec.schema.as_deref(),
+                    &spec.table,
+                    name,
+                    comment.as_deref(),
+                    column.as_ref(),
+                    false,
+                    dialect,
+                ));
+            }
+            TableAlterOp::SetTableComment { comment } => {
+                statements.push(build_table_comment_sql(
+                    spec.schema.as_deref(),
+                    &spec.table,
+                    comment.as_deref(),
+                    false,
+                    dialect,
+                ));
+            }
             TableAlterOp::AddIndex { index } => {
                 let unique = if index.is_unique { "UNIQUE " } else { "" };
                 let cols: Vec<String> = index
@@ -1264,6 +1371,227 @@ pub fn build_alter_table_sql(spec: &TableAlterSpec, dialect: SqlDialect) -> Vec<
     statements
 }
 
+fn mssql_nstr(s: &str) -> String {
+    format!("N{}", SqlDialect::Mssql.quote_string(s))
+}
+
+/// Generates a dialect-accurate DDL statement to set or clear a table comment.
+/// When `is_new` is `true` (e.g. immediately after `CREATE TABLE`), SQL Server
+/// uses `sp_addextendedproperty` directly instead of an `IF EXISTS` upsert.
+pub fn build_table_comment_sql(
+    schema: Option<&str>,
+    table: &str,
+    comment: Option<&str>,
+    is_new: bool,
+    dialect: SqlDialect,
+) -> String {
+    let clean = comment.filter(|c| !c.is_empty());
+    let target = dialect.quote_table(schema, table);
+    match dialect {
+        SqlDialect::Postgres | SqlDialect::DuckDb => match clean {
+            Some(c) => format!("COMMENT ON TABLE {target} IS {}", dialect.quote_string(c)),
+            None => format!("COMMENT ON TABLE {target} IS NULL"),
+        },
+        SqlDialect::Oracle => {
+            // Oracle rejects `IS NULL` on COMMENT ON with ORA-01780; `''` clears it.
+            format!(
+                "COMMENT ON TABLE {target} IS {}",
+                dialect.quote_string(clean.unwrap_or(""))
+            )
+        }
+        SqlDialect::MySql => format!(
+            "ALTER TABLE {target} COMMENT = {}",
+            dialect.quote_string(clean.unwrap_or(""))
+        ),
+        SqlDialect::ClickHouse => format!(
+            "ALTER TABLE {target} MODIFY COMMENT {}",
+            dialect.quote_string(clean.unwrap_or(""))
+        ),
+        SqlDialect::Mssql => {
+            let sch = mssql_nstr(schema.filter(|s| !s.is_empty()).unwrap_or("dbo"));
+            let tbl = mssql_nstr(table);
+            match clean {
+                Some(c) => {
+                    let val = mssql_nstr(c);
+                    if is_new {
+                        format!(
+                            "EXEC sp_addextendedproperty @name = N'MS_Description', @value = {val}, \
+                             @level0type = N'SCHEMA', @level0name = {sch}, \
+                             @level1type = N'TABLE', @level1name = {tbl}"
+                        )
+                    } else {
+                        format!(
+                            "IF EXISTS (SELECT 1 FROM fn_listextendedproperty(\
+                             N'MS_Description', N'SCHEMA', {sch}, N'TABLE', {tbl}, NULL, NULL)) \
+                             EXEC sp_updateextendedproperty @name = N'MS_Description', @value = {val}, \
+                             @level0type = N'SCHEMA', @level0name = {sch}, \
+                             @level1type = N'TABLE', @level1name = {tbl} \
+                             ELSE \
+                             EXEC sp_addextendedproperty @name = N'MS_Description', @value = {val}, \
+                             @level0type = N'SCHEMA', @level0name = {sch}, \
+                             @level1type = N'TABLE', @level1name = {tbl}"
+                        )
+                    }
+                }
+                None => format!(
+                    "IF EXISTS (SELECT 1 FROM fn_listextendedproperty(\
+                     N'MS_Description', N'SCHEMA', {sch}, N'TABLE', {tbl}, NULL, NULL)) \
+                     EXEC sp_dropextendedproperty @name = N'MS_Description', \
+                     @level0type = N'SCHEMA', @level0name = {sch}, \
+                     @level1type = N'TABLE', @level1name = {tbl}"
+                ),
+            }
+        }
+        SqlDialect::Sqlite => {
+            format!("-- SQLite does not natively support table comments (skipped for '{table}')")
+        }
+    }
+}
+
+/// Generates a dialect-accurate DDL statement to set or clear a column comment.
+/// `column_def` is required for MySQL (`ALTER TABLE ... MODIFY COLUMN ... COMMENT '...'`).
+/// When `is_new` is `true` (e.g. `CREATE TABLE` or `ADD COLUMN`), SQL Server uses
+/// `sp_addextendedproperty` directly instead of an `IF EXISTS` upsert.
+pub fn build_column_comment_sql(
+    schema: Option<&str>,
+    table: &str,
+    column: &str,
+    comment: Option<&str>,
+    column_def: Option<&ColumnDef>,
+    is_new: bool,
+    dialect: SqlDialect,
+) -> String {
+    let clean = comment.filter(|c| !c.is_empty());
+    let target = dialect.quote_table(schema, table);
+    let col_ident = dialect.quote_ident(column);
+    match dialect {
+        SqlDialect::Postgres | SqlDialect::DuckDb => match clean {
+            Some(c) => format!(
+                "COMMENT ON COLUMN {target}.{col_ident} IS {}",
+                dialect.quote_string(c)
+            ),
+            None => format!("COMMENT ON COLUMN {target}.{col_ident} IS NULL"),
+        },
+        SqlDialect::Oracle => {
+            // Oracle rejects `IS NULL` on COMMENT ON with ORA-01780; `''` clears it.
+            format!(
+                "COMMENT ON COLUMN {target}.{col_ident} IS {}",
+                dialect.quote_string(clean.unwrap_or(""))
+            )
+        }
+        SqlDialect::MySql => match column_def {
+            Some(def) => {
+                let mut updated = def.clone();
+                updated.name = column.to_string();
+                updated.comment = None;
+                let base = format_column_def(&updated, dialect);
+                format!(
+                    "ALTER TABLE {target} MODIFY COLUMN {base} COMMENT {}",
+                    dialect.quote_string(clean.unwrap_or(""))
+                )
+            }
+            None => format!(
+                "-- MySQL requires the full column definition (ALTER TABLE {target} MODIFY COLUMN ...) \
+                 to update comment on {col_ident}"
+            ),
+        },
+        SqlDialect::ClickHouse => format!(
+            "ALTER TABLE {target} COMMENT COLUMN {col_ident} {}",
+            dialect.quote_string(clean.unwrap_or(""))
+        ),
+        SqlDialect::Mssql => {
+            let sch = mssql_nstr(schema.filter(|s| !s.is_empty()).unwrap_or("dbo"));
+            let tbl = mssql_nstr(table);
+            let col = mssql_nstr(column);
+            match clean {
+                Some(c) => {
+                    let val = mssql_nstr(c);
+                    if is_new {
+                        format!(
+                            "EXEC sp_addextendedproperty @name = N'MS_Description', @value = {val}, \
+                             @level0type = N'SCHEMA', @level0name = {sch}, \
+                             @level1type = N'TABLE', @level1name = {tbl}, \
+                             @level2type = N'COLUMN', @level2name = {col}"
+                        )
+                    } else {
+                        format!(
+                            "IF EXISTS (SELECT 1 FROM fn_listextendedproperty(\
+                             N'MS_Description', N'SCHEMA', {sch}, N'TABLE', {tbl}, N'COLUMN', {col})) \
+                             EXEC sp_updateextendedproperty @name = N'MS_Description', @value = {val}, \
+                             @level0type = N'SCHEMA', @level0name = {sch}, \
+                             @level1type = N'TABLE', @level1name = {tbl}, \
+                             @level2type = N'COLUMN', @level2name = {col} \
+                             ELSE \
+                             EXEC sp_addextendedproperty @name = N'MS_Description', @value = {val}, \
+                             @level0type = N'SCHEMA', @level0name = {sch}, \
+                             @level1type = N'TABLE', @level1name = {tbl}, \
+                             @level2type = N'COLUMN', @level2name = {col}"
+                        )
+                    }
+                }
+                None => format!(
+                    "IF EXISTS (SELECT 1 FROM fn_listextendedproperty(\
+                     N'MS_Description', N'SCHEMA', {sch}, N'TABLE', {tbl}, N'COLUMN', {col})) \
+                     EXEC sp_dropextendedproperty @name = N'MS_Description', \
+                     @level0type = N'SCHEMA', @level0name = {sch}, \
+                     @level1type = N'TABLE', @level1name = {tbl}, \
+                     @level2type = N'COLUMN', @level2name = {col}"
+                ),
+            }
+        }
+        SqlDialect::Sqlite => {
+            format!("-- SQLite does not natively support column comments (skipped for '{column}')")
+        }
+    }
+}
+
+fn format_mysql_default(data_type: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return SqlDialect::MySql.quote_string(trimmed);
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if trimmed.starts_with('\'')
+        || trimmed.starts_with('(')
+        || upper == "NULL"
+        || upper.starts_with("CURRENT_TIMESTAMP")
+        || upper.starts_with("NOW(")
+        || upper.starts_with("UUID(")
+        || trimmed.starts_with("b'")
+        || trimmed.starts_with("B'")
+        || trimmed.starts_with("0x")
+        || trimmed.starts_with("0X")
+    {
+        return trimmed.to_string();
+    }
+    let base = base_type_name(data_type);
+    let is_numeric_type = matches!(
+        base.as_str(),
+        "tinyint"
+            | "smallint"
+            | "mediumint"
+            | "int"
+            | "integer"
+            | "bigint"
+            | "decimal"
+            | "numeric"
+            | "float"
+            | "double"
+            | "real"
+            | "bit"
+            | "bool"
+            | "boolean"
+            | "year"
+    );
+    let looks_numeric = trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'));
+    if is_numeric_type && looks_numeric {
+        return trimmed.to_string();
+    }
+    SqlDialect::MySql.quote_string(trimmed)
+}
+
 fn format_column_def(col: &ColumnDef, dialect: SqlDialect) -> String {
     let mut parts = vec![dialect.quote_ident(&col.name), col.data_type.clone()];
     if dialect == SqlDialect::Oracle {
@@ -1287,7 +1615,16 @@ fn format_column_def(col: &ColumnDef, dialect: SqlDialect) -> String {
         }
     }
     if let Some(def) = col.default_value.as_deref().filter(|d| !d.is_empty()) {
-        parts.push(format!("DEFAULT {def}"));
+        if dialect == SqlDialect::MySql {
+            parts.push(format!("DEFAULT {}", format_mysql_default(&col.data_type, def)));
+        } else {
+            parts.push(format!("DEFAULT {def}"));
+        }
+    }
+    if matches!(dialect, SqlDialect::MySql | SqlDialect::ClickHouse) {
+        if let Some(comment) = col.comment.as_deref().filter(|c| !c.is_empty()) {
+            parts.push(format!("COMMENT {}", dialect.quote_string(comment)));
+        }
     }
     parts.join(" ")
 }
@@ -1910,5 +2247,228 @@ mod changeset_tests {
             alias: "1; DROP TABLE t".into(),
         };
         assert!(select_page_with_row_id(&sql, None, "t", &bad_alias).is_none());
+    }
+}
+
+#[cfg(test)]
+mod comment_ddl_tests {
+    use super::*;
+
+    fn col(name: &str, data_type: &str, comment: Option<&str>) -> ColumnDef {
+        ColumnDef {
+            name: name.into(),
+            data_type: data_type.into(),
+            nullable: false,
+            default_value: None,
+            is_primary_key: false,
+            is_auto_increment: false,
+            comment: comment.map(ToString::to_string),
+            ordinal_position: 1,
+        }
+    }
+
+    #[test]
+    fn postgres_create_and_alter_comments() {
+        let spec = CreateTableSpec {
+            schema: Some("public".into()),
+            name: "users".into(),
+            columns: vec![col("email", "text", Some("User's login email"))],
+            foreign_keys: vec![],
+            indexes: vec![],
+            comment: Some("App users".into()),
+        };
+        let stmts = build_create_table_sql(&spec, SqlDialect::Postgres);
+        assert_eq!(stmts.len(), 3);
+        assert_eq!(
+            stmts[1],
+            "COMMENT ON TABLE \"public\".\"users\" IS 'App users'"
+        );
+        assert_eq!(
+            stmts[2],
+            "COMMENT ON COLUMN \"public\".\"users\".\"email\" IS 'User''s login email'"
+        );
+
+        let alter = TableAlterSpec {
+            schema: Some("public".into()),
+            table: "users".into(),
+            operations: vec![
+                TableAlterOp::AddColumn {
+                    column: col("bio", "text", Some("Short bio")),
+                },
+                TableAlterOp::SetColumnComment {
+                    name: "email".into(),
+                    comment: None,
+                    column: None,
+                },
+                TableAlterOp::SetTableComment {
+                    comment: Some("Updated table note".into()),
+                },
+            ],
+        };
+        let alter_stmts = build_alter_table_sql(&alter, SqlDialect::Postgres);
+        assert_eq!(
+            alter_stmts,
+            vec![
+                "ALTER TABLE \"public\".\"users\" ADD COLUMN \"bio\" text NOT NULL",
+                "COMMENT ON COLUMN \"public\".\"users\".\"bio\" IS 'Short bio'",
+                "COMMENT ON COLUMN \"public\".\"users\".\"email\" IS NULL",
+                "COMMENT ON TABLE \"public\".\"users\" IS 'Updated table note'",
+            ]
+        );
+    }
+
+    #[test]
+    fn oracle_clears_comments_with_empty_string_not_null() {
+        let alter = TableAlterSpec {
+            schema: Some("HR".into()),
+            table: "EMP".into(),
+            operations: vec![
+                TableAlterOp::AddColumn {
+                    column: col("NOTE", "VARCHAR2(200)", Some("Ghi chú nhân viên")),
+                },
+                TableAlterOp::SetColumnComment {
+                    name: "NOTE".into(),
+                    comment: None,
+                    column: None,
+                },
+                TableAlterOp::SetTableComment { comment: None },
+            ],
+        };
+        assert_eq!(
+            build_alter_table_sql(&alter, SqlDialect::Oracle),
+            vec![
+                "ALTER TABLE \"HR\".\"EMP\" ADD \"NOTE\" VARCHAR2(200) NOT NULL",
+                "COMMENT ON COLUMN \"HR\".\"EMP\".\"NOTE\" IS 'Ghi chú nhân viên'",
+                "COMMENT ON COLUMN \"HR\".\"EMP\".\"NOTE\" IS ''",
+                "COMMENT ON TABLE \"HR\".\"EMP\" IS ''",
+            ]
+        );
+    }
+
+    #[test]
+    fn mysql_inlines_column_and_table_comments() {
+        let mut status_col = col("status", "varchar(20)", Some("Order status"));
+        status_col.default_value = Some("pending".into());
+        let spec = CreateTableSpec {
+            schema: Some("shop".into()),
+            name: "orders".into(),
+            columns: vec![status_col.clone()],
+            foreign_keys: vec![],
+            indexes: vec![],
+            comment: Some("Customer orders".into()),
+        };
+        let stmts = build_create_table_sql(&spec, SqlDialect::MySql);
+        assert_eq!(stmts.len(), 1);
+        let col_sql = "`status` varchar(20) NOT NULL DEFAULT 'pending' COMMENT 'Order status'";
+        assert!(stmts[0].contains(col_sql));
+        assert!(stmts[0].ends_with("COMMENT = 'Customer orders'"));
+
+        let alter = TableAlterSpec {
+            schema: Some("shop".into()),
+            table: "orders".into(),
+            operations: vec![
+                TableAlterOp::SetColumnComment {
+                    name: "status".into(),
+                    comment: Some("Trạng thái đơn".into()),
+                    column: Some(status_col.clone()),
+                },
+                TableAlterOp::SetColumnComment {
+                    name: "status".into(),
+                    comment: None,
+                    column: Some(status_col),
+                },
+                TableAlterOp::SetTableComment {
+                    comment: Some("Bảng đơn hàng".into()),
+                },
+            ],
+        };
+        assert_eq!(
+            build_alter_table_sql(&alter, SqlDialect::MySql),
+            vec![
+                "ALTER TABLE `shop`.`orders` MODIFY COLUMN `status` varchar(20) NOT NULL DEFAULT 'pending' COMMENT 'Trạng thái đơn'",
+                "ALTER TABLE `shop`.`orders` MODIFY COLUMN `status` varchar(20) NOT NULL DEFAULT 'pending' COMMENT ''",
+                "ALTER TABLE `shop`.`orders` COMMENT = 'Bảng đơn hàng'",
+            ]
+        );
+    }
+
+    #[test]
+    fn mssql_uses_extended_properties_with_unicode_literals() {
+        let alter = TableAlterSpec {
+            schema: None,
+            table: "users".into(),
+            operations: vec![
+                TableAlterOp::AddColumn {
+                    column: col("full_name", "nvarchar(100)", Some("Họ tên")),
+                },
+                TableAlterOp::SetColumnComment {
+                    name: "full_name".into(),
+                    comment: Some("Tên đầy đủ".into()),
+                    column: None,
+                },
+                TableAlterOp::SetColumnComment {
+                    name: "full_name".into(),
+                    comment: None,
+                    column: None,
+                },
+            ],
+        };
+        let stmts = build_alter_table_sql(&alter, SqlDialect::Mssql);
+        assert_eq!(stmts.len(), 4);
+        assert_eq!(
+            stmts[0],
+            "ALTER TABLE [users] ADD [full_name] nvarchar(100) NOT NULL"
+        );
+        let prefix = "EXEC sp_addextendedproperty @name = N'MS_Description', @value = N'Họ tên'";
+        assert!(stmts[1].starts_with(prefix));
+        assert!(stmts[1].contains("@level0name = N'dbo'"));
+        assert!(stmts[2].contains("sp_updateextendedproperty"));
+        assert!(stmts[2].contains("sp_addextendedproperty"));
+        assert!(stmts[2].contains("@value = N'Tên đầy đủ'"));
+        assert!(stmts[3].contains("sp_dropextendedproperty"));
+    }
+
+    #[test]
+    fn duckdb_clickhouse_and_sqlite_comments() {
+        let set_col = TableAlterOp::SetColumnComment {
+            name: "amount".into(),
+            comment: Some("Total in VND".into()),
+            column: None,
+        };
+        let duck = build_alter_table_sql(
+            &TableAlterSpec {
+                schema: Some("main".into()),
+                table: "sales".into(),
+                operations: vec![set_col.clone()],
+            },
+            SqlDialect::DuckDb,
+        );
+        assert_eq!(
+            duck,
+            vec!["COMMENT ON COLUMN \"main\".\"sales\".\"amount\" IS 'Total in VND'"]
+        );
+
+        let ch = build_alter_table_sql(
+            &TableAlterSpec {
+                schema: None,
+                table: "events".into(),
+                operations: vec![set_col.clone()],
+            },
+            SqlDialect::ClickHouse,
+        );
+        assert_eq!(
+            ch,
+            vec!["ALTER TABLE \"events\" COMMENT COLUMN \"amount\" 'Total in VND'"]
+        );
+
+        let sqlite = build_alter_table_sql(
+            &TableAlterSpec {
+                schema: None,
+                table: "items".into(),
+                operations: vec![set_col],
+            },
+            SqlDialect::Sqlite,
+        );
+        assert!(sqlite[0].starts_with("-- SQLite does not natively support column comments"));
     }
 }

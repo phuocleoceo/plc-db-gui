@@ -230,6 +230,8 @@ pub struct CreateTableSpec {
     pub columns: Vec<ColumnDef>,
     pub foreign_keys: Vec<ForeignKeyDef>,
     pub indexes: Vec<IndexDef>,
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 /// Specification for `ALTER TABLE` preview & execution.
@@ -249,6 +251,17 @@ pub enum TableAlterOp {
     DropColumn { name: String },
     RenameColumn { old_name: String, new_name: String },
     AlterColumn { column: ColumnDef },
+    /// Adds, updates, or clears a column comment (`None` or empty string clears it).
+    /// `column` carries the full column definition needed by engines like MySQL
+    /// that update comments via `ALTER TABLE ... MODIFY COLUMN`.
+    SetColumnComment {
+        name: String,
+        comment: Option<String>,
+        #[serde(default)]
+        column: Option<ColumnDef>,
+    },
+    /// Adds, updates, or clears a table comment (`None` or empty string clears it).
+    SetTableComment { comment: Option<String> },
     AddIndex { index: IndexDef },
     DropIndex { name: String },
     AddForeignKey { fk: ForeignKeyDef },

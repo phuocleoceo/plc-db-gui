@@ -44,8 +44,8 @@ use plc_db_core::{
     TableStructure, TableSummary, TransactionState, TruncatedKind, UniqueConstraintDef,
 };
 use plc_db_sql::{
-    build_count_sql, build_oracle_select_page_sql_bound, build_select_page_sql_with_keyset,
-    is_oracle_plsql_block, SqlDialect,
+    build_column_comment_sql, build_count_sql, build_oracle_select_page_sql_bound,
+    build_select_page_sql_with_keyset, build_table_comment_sql, is_oracle_plsql_block, SqlDialect,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -497,6 +497,7 @@ fn column_meta(col: &ColumnInfo) -> ColumnMeta {
         is_primary_key: false,
         fk_ref_table: None,
         fk_ref_column: None,
+        comment: None,
     }
 }
 
@@ -1592,26 +1593,68 @@ impl DbSession for OracleSession {
         } else {
             "TABLE"
         };
-        let conn = self.live_conn().await?;
-        let fetched = self
-            .fetch_session_rows(
-                &conn,
-                "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM DUAL",
-                &[param(kind), param(name), param(&owner)],
-                Some(1),
-                None,
-            )
-            .await?;
-        let (Some(row), Some(col)) = (fetched.rows.first(), fetched.columns.first()) else {
-            return Ok("-- DDL unavailable".into());
+        let mut ddl = {
+            let conn = self.live_conn().await?;
+            let fetched = self
+                .fetch_session_rows(
+                    &conn,
+                    "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM DUAL",
+                    &[param(kind), param(name), param(&owner)],
+                    Some(1),
+                    None,
+                )
+                .await?;
+            let (Some(row), Some(col)) = (fetched.rows.first(), fetched.columns.first()) else {
+                return Ok("-- DDL unavailable".into());
+            };
+            let val = row.get(0).cloned().unwrap_or(Value::Null);
+            self.read_lob_value(&conn, &val, col)
+                .await?
+                .to_display_string()
+                .trim()
+                .to_string()
         };
-        let val = row.get(0).cloned().unwrap_or(Value::Null);
-        Ok(self
-            .read_lob_value(&conn, &val, col)
-            .await?
-            .to_display_string()
-            .trim()
-            .to_string())
+        if kind == "TABLE" {
+            if let Ok(structure) = self.get_table_structure(Some(owner.as_str()), name).await {
+                let mut comment_stmts = Vec::new();
+                if let Some(comment) = structure.comment.as_deref().filter(|c| !c.is_empty()) {
+                    comment_stmts.push(format!(
+                        "{};",
+                        build_table_comment_sql(
+                            Some(owner.as_str()),
+                            name,
+                            Some(comment),
+                            true,
+                            SqlDialect::Oracle,
+                        )
+                    ));
+                }
+                for col in &structure.columns {
+                    if let Some(comment) = col.comment.as_deref().filter(|c| !c.is_empty()) {
+                        comment_stmts.push(format!(
+                            "{};",
+                            build_column_comment_sql(
+                                Some(owner.as_str()),
+                                name,
+                                &col.name,
+                                Some(comment),
+                                None,
+                                true,
+                                SqlDialect::Oracle,
+                            )
+                        ));
+                    }
+                }
+                if !comment_stmts.is_empty() {
+                    if !ddl.ends_with(';') {
+                        ddl.push(';');
+                    }
+                    ddl.push('\n');
+                    ddl.push_str(&comment_stmts.join("\n"));
+                }
+            }
+        }
+        Ok(ddl)
     }
 
     async fn build_schema_cache(&self, database: Option<&str>) -> DbResult<SchemaCache> {
@@ -1758,6 +1801,7 @@ impl DbSession for OracleSession {
         if self.read_only {
             return Err(DbError::ReadOnly);
         }
+        self.structure_cache.clear();
         self.maybe_recycle().await?;
         let conn = self.live_conn().await?;
         let fail = conn_err(&conn);

@@ -1202,6 +1202,7 @@ fn pg_column_metas(stmt: &tokio_postgres::Statement) -> Vec<ColumnMeta> {
             is_primary_key: false,
             fk_ref_table: None,
             fk_ref_column: None,
+            comment: None,
         })
         .collect()
 }
@@ -1557,6 +1558,7 @@ impl DbSession for PostgresSession {
                     columns: structure.columns,
                     foreign_keys: structure.foreign_keys,
                     indexes: structure.indexes,
+                    comment: structure.comment,
                 };
                 Ok(
                     plc_db_sql::build_create_table_sql(&spec, SqlDialect::Postgres).join(";\n")

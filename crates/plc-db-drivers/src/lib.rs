@@ -136,6 +136,7 @@ pub(crate) fn annotate_columns(
             }
             col_meta.nullable = def.nullable;
             col_meta.is_primary_key = def.is_primary_key;
+            col_meta.comment = def.comment.clone();
         }
         // Composite FKs are one entry per constraint: map the column to the
         // referenced column at the same position, not always the first one.

@@ -323,6 +323,7 @@ export interface CreateTableSpec {
   columns: ColumnDef[];
   foreignKeys: ForeignKeyDef[];
   indexes: IndexDef[];
+  comment?: string | null;
 }
 
 export type TableAlterOp =
@@ -331,6 +332,8 @@ export type TableAlterOp =
   | { op: "dropColumn"; name: string }
   | { op: "renameColumn"; old_name: string; new_name: string }
   | { op: "alterColumn"; column: ColumnDef }
+  | { op: "setColumnComment"; name: string; comment?: string | null; column?: ColumnDef | null }
+  | { op: "setTableComment"; comment?: string | null }
   | { op: "addIndex"; index: IndexDef }
   | { op: "dropIndex"; name: string }
   | { op: "addForeignKey"; fk: ForeignKeyDef }
@@ -349,6 +352,7 @@ export interface ColumnMeta {
   isPrimaryKey: boolean;
   fkRefTable?: string | null;
   fkRefColumn?: string | null;
+  comment?: string | null;
 }
 
 export interface QueryResult {

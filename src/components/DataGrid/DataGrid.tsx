@@ -7,6 +7,7 @@ import {
   Copy,
   ExternalLink,
   KeyRound,
+  MessageSquareText,
   PanelRight,
   RotateCcw,
   Trash2,
@@ -969,13 +970,23 @@ export const DataGrid = React.memo(function DataGrid({
                           }
                         }}
                         className="flex w-full items-center justify-between gap-1 text-left focus-visible:ring-2 focus-visible:ring-primary/50 rounded"
-                        title={`${col.name} (${col.dataType}) — click to sort, Alt+click to select column`}
+                        title={
+                          col.comment
+                            ? `${col.name} (${col.dataType})\n${col.comment}\nClick to sort, Alt+click to select column`
+                            : `${col.name} (${col.dataType}) — click to sort, Alt+click to select column`
+                        }
                       >
                         <span className="flex items-center gap-1 truncate font-semibold">
                           {col.isPrimaryKey && (
                             <KeyRound className="h-3 w-3 shrink-0 text-amber-500" />
                           )}
                           <span className="truncate">{col.name}</span>
+                          {col.comment && (
+                            <MessageSquareText
+                              className="h-3 w-3 shrink-0 text-primary/70"
+                              aria-label="Has column comment"
+                            />
+                          )}
                         </span>
                         <span className="flex shrink-0 items-center gap-0.5 text-[10px] text-muted">
                           {sortEntry?.direction === "asc" && (

@@ -13,6 +13,9 @@ pub struct ColumnMeta {
     /// Optional foreign key reference so the DataGrid can render FK jump icons.
     pub fk_ref_table: Option<String>,
     pub fk_ref_column: Option<String>,
+    /// Optional column comment populated from table metadata for grid header tooltips.
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]

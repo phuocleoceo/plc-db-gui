@@ -1681,6 +1681,7 @@ fn column_metas(columns: &[mysql_async::Column]) -> Vec<ColumnMeta> {
             is_primary_key: false,
             fk_ref_table: None,
             fk_ref_column: None,
+            comment: None,
         })
         .collect()
 }

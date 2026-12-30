@@ -1161,6 +1161,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
                           // U-41: Double-click pins the tab
                           openTableNode(conn, session, t, false);
                         }}
+                        title={t.comment ? `${t.name} — ${t.comment}` : t.name}
                         className={cn(
                           "flex h-full w-full items-center gap-1.5 rounded px-1.5 text-left text-foreground/90 hover:bg-surface-muted focus-visible:ring-2 focus-visible:ring-primary/50",
                           isFocused && "bg-primary/15 text-foreground font-medium",
