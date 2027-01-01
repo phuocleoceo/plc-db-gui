@@ -23,11 +23,13 @@ import {
 } from "@codemirror/view";
 import { memo, useEffect, useImperativeHandle, useRef } from "react";
 import type { DatabaseEngine, SchemaCache } from "../../lib/bindings";
+import { useUiStore } from "../../stores/useUiStore";
 import {
   buildSchemaCompletionSource,
   compileCompletionIndex,
   type PrecomputedCompletions,
 } from "./sqlCompletion";
+import { buildSqlHoverExtension } from "./sqlHover";
 
 export interface SqlErrorDiagnostic {
   line: number;
@@ -47,6 +49,8 @@ export interface SqlEditorHandle {
   flashRange: (from: number, to: number) => void;
   focus: () => void;
   goToLine: (line: number, col?: number) => void;
+  insertText: (text: string) => void;
+  appendText: (text: string) => void;
 }
 
 interface SqlEditorProps {
@@ -55,6 +59,7 @@ interface SqlEditorProps {
   engine: DatabaseEngine;
   schemaCache: SchemaCache | null;
   isDark: boolean;
+  fontSize?: number;
   accentColor?: string | null;
   errors?: SqlErrorDiagnostic[];
   /** Mod-Enter: runs selection or statement at cursor (U-04). */
@@ -118,6 +123,7 @@ export const SqlEditor = memo(function SqlEditor({
   engine,
   schemaCache,
   isDark,
+  fontSize = 13,
   accentColor,
   errors = [],
   onRunCurrent,
@@ -128,14 +134,18 @@ export const SqlEditor = memo(function SqlEditor({
 }: SqlEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const customSnippets = useUiStore((s) => s.customSnippets);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const themeCompartment = useRef(new Compartment());
   const schemaCompartment = useRef(new Compartment());
+  const fontCompartment = useRef(new Compartment());
   const completionIndexRef = useRef<PrecomputedCompletions | null>(null);
   /** Inputs the current completion index was compiled for (avoids compiling twice on mount). */
-  const compiledForRef = useRef<{ cache: SchemaCache | null; engine: DatabaseEngine } | null>(
-    null,
-  );
+  const compiledForRef = useRef<{
+    cache: SchemaCache | null;
+    engine: DatabaseEngine;
+    snippetsCount: number;
+  } | null>(null);
   /** Last text emitted through `onChange`, so echoing it back as `value` is a no-op. */
   const lastEmittedRef = useRef<string>(value);
 
@@ -188,13 +198,36 @@ export const SqlEditor = memo(function SqlEditor({
       });
       view.focus();
     },
+    insertText: (text: string) => {
+      const view = viewRef.current;
+      if (!view) return;
+      const sel = view.state.selection.main;
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert: text },
+        selection: { anchor: sel.from + text.length },
+      });
+      view.focus();
+    },
+    appendText: (text: string) => {
+      const view = viewRef.current;
+      if (!view) return;
+      const docLen = view.state.doc.length;
+      const prefix = docLen > 0 && !view.state.doc.toString().endsWith("\n") ? "\n\n" : "";
+      const insert = `${prefix}${text}`;
+      view.dispatch({
+        changes: { from: docLen, to: docLen, insert },
+        selection: { anchor: docLen + insert.length },
+        effects: EditorView.scrollIntoView(docLen + insert.length, { y: "center" }),
+      });
+      view.focus();
+    },
   }));
 
   useEffect(() => {
     if (!containerRef.current) return;
 
     completionIndexRef.current = compileCompletionIndex(schemaCache, engine);
-    compiledForRef.current = { cache: schemaCache, engine };
+    compiledForRef.current = { cache: schemaCache, engine, snippetsCount: customSnippets.length };
     lastEmittedRef.current = value;
 
     const customKeymap = keymap.of([
@@ -247,11 +280,12 @@ export const SqlEditor = memo(function SqlEditor({
           dialect: dialectForEngine(engine),
           upperCaseKeywords: true,
         }),
-        schemaCompartment.current.of(
+        schemaCompartment.current.of([
           autocompletion({
-            override: [buildSchemaCompletionSource(completionIndexRef.current, engine)],
+            override: [buildSchemaCompletionSource(completionIndexRef.current, engine, customSnippets)],
           }),
-        ),
+          buildSqlHoverExtension(schemaCache, engine),
+        ]),
         themeCompartment.current.of(isDark ? oneDark : []),
         customKeymap,
         keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
@@ -263,7 +297,7 @@ export const SqlEditor = memo(function SqlEditor({
           }
         }),
         EditorView.theme({
-          "&": { height: "100%", fontSize: "13px" },
+          "&": { height: "100%" },
           ".cm-scroller": { overflow: "auto", fontFamily: "var(--font-mono)" },
           ".cm-exec-flash": {
             backgroundColor: "color-mix(in srgb, var(--primary) 28%, transparent)",
@@ -271,6 +305,11 @@ export const SqlEditor = memo(function SqlEditor({
             transition: "background-color 250ms ease-out",
           },
         }),
+        fontCompartment.current.of(
+          EditorView.theme({
+            "&": { fontSize: `${fontSize}px` },
+          }),
+        ),
       ],
     });
 
@@ -310,22 +349,43 @@ export const SqlEditor = memo(function SqlEditor({
     });
   }, [isDark]);
 
-  // U-10: Recompute completion index ONLY when schemaCache version/reference changes
+  // Sync editor font size dynamically from Settings
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: fontCompartment.current.reconfigure(
+        EditorView.theme({
+          "&": { fontSize: `${fontSize}px` },
+        }),
+      ),
+    });
+  }, [fontSize]);
+
+  // U-10: Recompute completion index & hover extension ONLY when schemaCache/engine/snippets change
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     const compiled = compiledForRef.current;
-    if (compiled && compiled.cache === schemaCache && compiled.engine === engine) return;
+    if (
+      compiled &&
+      compiled.cache === schemaCache &&
+      compiled.engine === engine &&
+      compiled.snippetsCount === customSnippets.length
+    ) {
+      return;
+    }
     completionIndexRef.current = compileCompletionIndex(schemaCache, engine);
-    compiledForRef.current = { cache: schemaCache, engine };
+    compiledForRef.current = { cache: schemaCache, engine, snippetsCount: customSnippets.length };
     view.dispatch({
-      effects: schemaCompartment.current.reconfigure(
+      effects: schemaCompartment.current.reconfigure([
         autocompletion({
-          override: [buildSchemaCompletionSource(completionIndexRef.current, engine)],
+          override: [buildSchemaCompletionSource(completionIndexRef.current, engine, customSnippets)],
         }),
-      ),
+        buildSqlHoverExtension(schemaCache, engine),
+      ]),
     });
-  }, [schemaCache, engine]);
+  }, [schemaCache, engine, customSnippets]);
 
   // U-25: Push SQL error squiggles into CodeMirror `@codemirror/lint` at exact `line:col`
   useEffect(() => {

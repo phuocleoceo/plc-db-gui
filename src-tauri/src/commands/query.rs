@@ -361,6 +361,23 @@ pub async fn copy_result_range(
         .map_err(Into::into)
 }
 
+fn combine_where_clauses(
+    filter_where: Option<String>,
+    raw_where: Option<&str>,
+    dialect: SqlDialect,
+) -> Result<Option<String>, ErrorPayload> {
+    let raw = raw_where.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(r) = raw {
+        plc_db_sql::validate_raw_where(r, dialect).map_err(ErrorPayload::from)?;
+    }
+    Ok(match (filter_where, raw) {
+        (Some(f), Some(r)) => Some(format!("({f}) AND ({r})")),
+        (Some(f), None) => Some(f),
+        (None, Some(r)) => Some(r.to_string()),
+        (None, None) => None,
+    })
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn query_table_page(
@@ -374,7 +391,8 @@ pub async fn query_table_page(
         .await
         .map_err(ErrorPayload::from)?;
     let dialect = SqlDialect::from(session.engine());
-    let where_clause = build_where_clause(&request.filters, dialect).map_err(ErrorPayload::from)?;
+    let filter_where = build_where_clause(&request.filters, dialect).map_err(ErrorPayload::from)?;
+    let where_clause = combine_where_clauses(filter_where, request.raw_where.as_deref(), dialect)?;
     // Catalog estimates cannot honour a WHERE clause, so drivers used to fall
     // back to an exact COUNT(*) (up to its timeout) before returning the page.
     // The page comes back without a total; the UI then asks `count_table_rows`
@@ -399,6 +417,7 @@ pub async fn query_table_page(
 
 #[tauri::command]
 #[specta::specta]
+#[allow(clippy::too_many_arguments)]
 pub async fn count_table_rows(
     state: State<'_, AppState>,
     session_id: String,
@@ -407,6 +426,7 @@ pub async fn count_table_rows(
     filters: Vec<ColumnFilter>,
     exact: bool,
     timeout_ms: Option<u64>,
+    raw_where: Option<String>,
 ) -> Result<TableCountResult, ErrorPayload> {
     // Route background counts through meta_session when available so grid navigation stays snappy
     let session = state
@@ -414,7 +434,8 @@ pub async fn count_table_rows(
         .await
         .map_err(ErrorPayload::from)?;
     let dialect = SqlDialect::from(session.engine());
-    let where_clause = build_where_clause(&filters, dialect).map_err(ErrorPayload::from)?;
+    let filter_where = build_where_clause(&filters, dialect).map_err(ErrorPayload::from)?;
+    let where_clause = combine_where_clauses(filter_where, raw_where.as_deref(), dialect)?;
     session
         .count_table_rows(
             schema.as_deref(),
@@ -544,6 +565,19 @@ pub async fn redis_delete_key(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn redis_select_db(
+    state: State<'_, AppState>,
+    session_id: String,
+    db_index: i64,
+) -> Result<(), ErrorPayload> {
+    state
+        .switch_redis_db(&session_id, db_index)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn mongo_find_documents(
     state: State<'_, AppState>,
     session_id: String,
@@ -618,4 +652,330 @@ pub async fn mongo_delete_document(
         .mongo_delete_document(&database, &collection, &id_json)
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn mongo_run_command(
+    state: State<'_, AppState>,
+    session_id: String,
+    database: String,
+    command_json: String,
+) -> Result<String, ErrorPayload> {
+    if state
+        .is_session_read_only(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?
+        && !plc_db_sql::is_read_only_mongo_command(&command_json)
+    {
+        return Err(ErrorPayload::from(plc_db_core::DbError::ReadOnly));
+    }
+    let session = state
+        .get_session(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?;
+    session
+        .mongo_run_command(&database, &command_json)
+        .await
+        .map_err(Into::into)
+}
+
+#[derive(Debug, Clone, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalDataSearchRequest {
+    pub session_id: String,
+    pub execution_id: String,
+    pub schema: Option<String>,
+    pub query: String,
+    pub max_tables: Option<u32>,
+    pub max_hits_per_table: Option<u32>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalDataSearchHit {
+    pub schema: Option<String>,
+    pub table: String,
+    pub column: String,
+    pub matched_value: String,
+    pub match_count: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+#[serde(tag = "event", content = "data", rename_all = "camelCase")]
+pub enum GlobalSearchEvent {
+    Progress {
+        scanned: u32,
+        total: u32,
+        table: String,
+    },
+    Hit(GlobalDataSearchHit),
+    Done {
+        scanned: u32,
+        hits: u32,
+        cancelled: bool,
+    },
+}
+
+fn is_numeric_type_name(lower: &str) -> bool {
+    [
+        "int",
+        "bigint",
+        "smallint",
+        "tinyint",
+        "number",
+        "numeric",
+        "decimal",
+        "float",
+        "double",
+        "real",
+        "serial",
+        "bigserial",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn is_searchable_skip_type(lower: &str) -> bool {
+    [
+        "bytea",
+        "blob",
+        "binary",
+        "varbinary",
+        "image",
+        "raw",
+        "bfile",
+        "geometry",
+        "geography",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+fn build_table_search_predicate(
+    dialect: SqlDialect,
+    col_name: &str,
+    data_type: &str,
+    needle: &str,
+    numeric_needle: Option<&str>,
+) -> Option<String> {
+    let lower = data_type.to_lowercase();
+    if is_searchable_skip_type(&lower) {
+        return None;
+    }
+    let q_col = dialect.quote_ident(col_name);
+    if is_numeric_type_name(&lower) {
+        let num = numeric_needle?;
+        return Some(format!("{q_col} = {num}"));
+    }
+    let escaped = needle.replace('\'', "''");
+    let pattern = format!("'%{escaped}%'");
+    match dialect {
+        SqlDialect::Postgres => Some(format!("CAST({q_col} AS TEXT) ILIKE {pattern}")),
+        SqlDialect::MySql => Some(format!(
+            "LOWER(CAST({q_col} AS CHAR)) LIKE LOWER({pattern})"
+        )),
+        SqlDialect::Mssql => Some(format!(
+            "LOWER(CAST({q_col} AS NVARCHAR(MAX))) LIKE LOWER({pattern})"
+        )),
+        SqlDialect::Oracle => Some(format!("LOWER(TO_CHAR({q_col})) LIKE LOWER({pattern})")),
+        SqlDialect::Sqlite | SqlDialect::DuckDb | SqlDialect::ClickHouse => Some(format!(
+            "LOWER(CAST({q_col} AS TEXT)) LIKE LOWER({pattern})"
+        )),
+    }
+}
+
+fn format_db_value_short(v: &plc_db_core::DbValue) -> String {
+    match v {
+        plc_db_core::DbValue::Null => "NULL".into(),
+        plc_db_core::DbValue::Bool(b) => b.to_string(),
+        plc_db_core::DbValue::Int64(n) => n.to_string(),
+        plc_db_core::DbValue::Float64(n) => n.to_string(),
+        plc_db_core::DbValue::Decimal(s)
+        | plc_db_core::DbValue::Text(s)
+        | plc_db_core::DbValue::Json(s)
+        | plc_db_core::DbValue::Date(s)
+        | plc_db_core::DbValue::Time(s)
+        | plc_db_core::DbValue::Timestamp(s)
+        | plc_db_core::DbValue::Uuid(s) => s.clone(),
+        plc_db_core::DbValue::Array(items) => {
+            let inner: Vec<String> = items.iter().map(format_db_value_short).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        plc_db_core::DbValue::Truncated { preview, .. } => preview.clone(),
+        plc_db_core::DbValue::Bytes { byte_len, .. } => format!("<{byte_len} bytes>"),
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn search_database_data(
+    state: State<'_, AppState>,
+    request: GlobalDataSearchRequest,
+    on_event: tauri::ipc::Channel<GlobalSearchEvent>,
+) -> Result<(), ErrorPayload> {
+    let needle = request.query.trim().to_string();
+    if needle.is_empty() {
+        let _ = on_event.send(GlobalSearchEvent::Done {
+            scanned: 0,
+            hits: 0,
+            cancelled: false,
+        });
+        return Ok(());
+    }
+
+    let session = state
+        .get_meta_session(&request.session_id)
+        .await
+        .map_err(ErrorPayload::from)?;
+    let dialect = SqlDialect::from(session.engine());
+    let cancel = state
+        .register_execution(&request.session_id, &request.execution_id)
+        .await;
+
+    let cached_tables = {
+        let guard = state.sessions.read().await;
+        guard
+            .get(&request.session_id)
+            .and_then(|e| e.schema_cache.as_ref())
+            .map(|c| c.tables.clone())
+    };
+    let tables = match cached_tables {
+        Some(t) => t,
+        None => match session.build_schema_cache(None).await {
+            Ok(cache) => cache.tables,
+            Err(err) => {
+                state.unregister_execution(&request.execution_id).await;
+                return Err(err.into());
+            }
+        },
+    };
+
+    let max_tables = request.max_tables.unwrap_or(50).clamp(1, 200) as usize;
+    let max_rows = request.max_hits_per_table.unwrap_or(10).clamp(1, 50) as u64;
+    let schema_filter = request.schema.as_deref().filter(|s| !s.trim().is_empty());
+
+    let candidates: Vec<_> = tables
+        .into_iter()
+        .filter(|t| {
+            t.kind == plc_db_core::TableKind::Table
+                && schema_filter.is_none_or(|sf| t.schema.as_deref() == Some(sf))
+        })
+        .take(max_tables)
+        .collect();
+
+    let total = candidates.len() as u32;
+    let needle_lower = needle.to_lowercase();
+    let numeric_needle = needle
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .map(|_| needle.as_str());
+
+    let mut scanned: u32 = 0;
+    let mut total_hits: u32 = 0;
+
+    for tbl in candidates {
+        if cancel.is_cancelled() {
+            break;
+        }
+        scanned += 1;
+        let _ = on_event.send(GlobalSearchEvent::Progress {
+            scanned,
+            total,
+            table: tbl.name.clone(),
+        });
+
+        let mut searchable_cols: Vec<&plc_db_core::CachedColumnMeta> = Vec::new();
+        let mut predicates: Vec<String> = Vec::new();
+        for col in tbl.columns.iter().take(16) {
+            if let Some(pred) = build_table_search_predicate(
+                dialect,
+                &col.name,
+                &col.data_type,
+                &needle,
+                numeric_needle,
+            ) {
+                searchable_cols.push(col);
+                predicates.push(pred);
+            }
+        }
+        if predicates.is_empty() {
+            continue;
+        }
+
+        let col_list = searchable_cols
+            .iter()
+            .map(|c| dialect.quote_ident(&c.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let table_ref = dialect.quote_table(tbl.schema.as_deref(), &tbl.name);
+        let where_sql = predicates.join(" OR ");
+        let sql = match dialect {
+            SqlDialect::Mssql => {
+                format!("SELECT TOP {max_rows} {col_list} FROM {table_ref} WHERE {where_sql}")
+            }
+            SqlDialect::Oracle => format!(
+                "SELECT {col_list} FROM {table_ref} WHERE ({where_sql}) FETCH FIRST {max_rows} ROWS ONLY"
+            ),
+            _ => format!("SELECT {col_list} FROM {table_ref} WHERE {where_sql} LIMIT {max_rows}"),
+        };
+
+        let limits = plc_db_core::FetchLimits {
+            max_rows: Some(max_rows as u32),
+            ..Default::default()
+        };
+        let results = match session
+            .execute_statement(&sql, cancel.clone(), limits)
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let Some(res) = results.into_iter().next() else {
+            continue;
+        };
+
+        if res.rows.is_empty() {
+            continue;
+        }
+
+        for (ci, col) in searchable_cols.iter().enumerate() {
+            let mut count: u32 = 0;
+            let mut sample: Option<String> = None;
+            for row in &res.rows {
+                if let Some(val) = row.get(ci) {
+                    if matches!(val, plc_db_core::DbValue::Null) {
+                        continue;
+                    }
+                    let txt = format_db_value_short(val);
+                    if txt.to_lowercase().contains(&needle_lower) {
+                        count += 1;
+                        if sample.is_none() {
+                            sample = Some(txt.chars().take(120).collect());
+                        }
+                    }
+                }
+            }
+            if count > 0 {
+                total_hits += 1;
+                let _ = on_event.send(GlobalSearchEvent::Hit(GlobalDataSearchHit {
+                    schema: tbl.schema.clone(),
+                    table: tbl.name.clone(),
+                    column: col.name.clone(),
+                    matched_value: sample.unwrap_or_default(),
+                    match_count: count,
+                }));
+            }
+        }
+    }
+
+    let cancelled = cancel.is_cancelled();
+    state.unregister_execution(&request.execution_id).await;
+    let _ = on_event.send(GlobalSearchEvent::Done {
+        scanned,
+        hits: total_hits,
+        cancelled,
+    });
+    Ok(())
 }

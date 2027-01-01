@@ -460,4 +460,13 @@ pub trait DbSession: Send + Sync {
             operation: "mongo_delete_document".into(),
         })
     }
+
+    /// Runs an arbitrary MongoDB database command JSON against a specific database
+    /// (e.g. `create`, `drop`, `listIndexes`, `createIndexes`, `aggregate`, `collStats`).
+    async fn mongo_run_command(&self, _database: &str, _command_json: &str) -> DbResult<String> {
+        Err(DbError::Unsupported {
+            engine: self.engine().display_name().into(),
+            operation: "mongo_run_command".into(),
+        })
+    }
 }

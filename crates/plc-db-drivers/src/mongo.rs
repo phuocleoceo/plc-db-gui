@@ -643,11 +643,18 @@ impl DbSession for MongoSession {
             .filter(|s| !s.trim().is_empty())
             .map(|s| parse_json_doc(Some(s)))
             .transpose()?;
+        let projection = req
+            .projection_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| parse_json_doc(Some(s)))
+            .transpose()?;
 
         let opts = FindOptions::builder()
             .limit(req.limit as i64)
             .skip(req.skip)
             .sort(sort)
+            .projection(projection)
             .build();
 
         let find_fut = async {
@@ -763,6 +770,28 @@ impl DbSession for MongoSession {
             .collection::<Document>(collection);
         let res = coll.delete_one(filter).await.map_err(mongo_err)?;
         Ok(res.deleted_count)
+    }
+
+    async fn mongo_run_command(&self, database: &str, command_json: &str) -> DbResult<String> {
+        if self.read_only && !is_read_only_mongo_command(command_json) {
+            return Err(DbError::ReadOnly);
+        }
+        let cmd_doc = parse_json_doc(Some(command_json))?;
+        let target_db = if database.trim().is_empty() {
+            &self.default_db
+        } else {
+            database
+        };
+        let res_doc = self
+            .client
+            .database(target_db)
+            .run_command(cmd_doc)
+            .await
+            .map_err(mongo_err)?;
+        Ok(
+            serde_json::to_string_pretty(&Bson::Document(res_doc).into_relaxed_extjson())
+                .unwrap_or_default(),
+        )
     }
 }
 

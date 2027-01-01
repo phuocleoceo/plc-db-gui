@@ -125,5 +125,13 @@ export function describeAlterOp(op: TableAlterOp): string {
       return `Add FK "${op.fk.name}"`;
     case "dropForeignKey":
       return `Drop FK "${op.name}"`;
+    case "setPrimaryKey":
+      return `Set Primary Key (${op.columns.join(", ")})`;
+    case "dropPrimaryKey":
+      return op.name ? `Drop Primary Key "${op.name}"` : "Drop Primary Key";
+    case "addUniqueConstraint":
+      return `Add Unique "${op.constraint.name}" (${op.constraint.columns.join(", ")})`;
+    case "dropUniqueConstraint":
+      return `Drop Unique "${op.name}"`;
   }
 }

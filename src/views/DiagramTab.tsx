@@ -1,5 +1,5 @@
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { Loader2, Network, Plus } from "lucide-react";
+import { Link2, Loader2, Network, Plus, Save } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AddTablesModal } from "../components/Diagram/AddTablesModal";
 import { CodeExportModal } from "../components/Diagram/CodeExportModal";
@@ -13,7 +13,7 @@ import {
   DiagramToolbar,
   type DiagramExportFormat,
 } from "../components/Diagram/DiagramToolbar";
-import { Button } from "../components/ui/primitives";
+import { Button, Input, ModalDialog, Select } from "../components/ui/primitives";
 import { buildDiagramModel } from "../diagram/adapter";
 import { svgToPngBase64, toDbml, toMermaid, toStandaloneSvg } from "../diagram/export";
 import { buildEdges, getBounds } from "../diagram/geometry";
@@ -21,6 +21,8 @@ import { autoLayout, buildNodes } from "../diagram/layout";
 import type { DiagramEdge, DiagramNode, Point, Positions, Viewport } from "../diagram/types";
 import { api, type TableRef, type TableStructure } from "../lib/bindings";
 import { errorText } from "../lib/format";
+import { useAuditStore } from "../stores/useAuditStore";
+import { useConnectionStore } from "../stores/useConnectionStore";
 import { useDiagramStore } from "../stores/useDiagramStore";
 import { useUiStore } from "../stores/useUiStore";
 import { useWorkspaceStore, type WorkspaceTab } from "../stores/useWorkspaceStore";
@@ -69,6 +71,7 @@ async function saveExportedContent(
 
 export function DiagramTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }) {
   const diagramState = useDiagramStore((s) => s.byTab[tab.id]);
+  const allSavedDiagrams = useDiagramStore((s) => s.savedDiagrams);
   const ensureTab = useDiagramStore((s) => s.ensureTab);
   const addTables = useDiagramStore((s) => s.addTables);
   const addRelatedTables = useDiagramStore((s) => s.addRelatedTables);
@@ -78,6 +81,17 @@ export function DiagramTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean
   const selectTable = useDiagramStore((s) => s.selectTable);
   const resetLayout = useDiagramStore((s) => s.resetLayout);
   const setOptions = useDiagramStore((s) => s.setOptions);
+  const saveDiagram = useDiagramStore((s) => s.saveDiagram);
+  const loadSavedDiagram = useDiagramStore((s) => s.loadSavedDiagram);
+  const deleteSavedDiagram = useDiagramStore((s) => s.deleteSavedDiagram);
+
+  const session = useConnectionStore((s) => s.activeSessions[tab.sessionId]);
+  const connection = useConnectionStore((s) =>
+    s.connections.find((c) => c.id === tab.connectionId),
+  );
+  const readOnly = session?.readOnly ?? connection?.readOnly ?? false;
+  const connName = session?.connectionName ?? connection?.name ?? "Connection";
+  const environment = session?.environment ?? connection?.environment ?? "dev";
 
   const openTableTab = useWorkspaceStore((s) => s.openTableTab);
   const openStructureTab = useWorkspaceStore((s) => s.openStructureTab);
@@ -88,12 +102,30 @@ export function DiagramTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [viewport, setViewport] = useState<Viewport>(INITIAL_VIEWPORT);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
+  const [saveName, setSaveName] = useState("");
+  const [fkModalOpen, setFkModalOpen] = useState(false);
+  const [fkFromTableId, setFkFromTableId] = useState("");
+  const [fkFromCol, setFkFromCol] = useState("");
+  const [fkToTableId, setFkToTableId] = useState("");
+  const [fkToCol, setFkToCol] = useState("");
+  const [fkName, setFkName] = useState("");
+  const [fkOnDelete, setFkOnDelete] = useState("NO ACTION");
+  const [fkOnUpdate, setFkOnUpdate] = useState("NO ACTION");
+  const [fkPreviewSql, setFkPreviewSql] = useState<string>("");
+  const [fkBusy, setFkBusy] = useState(false);
+  const [fkError, setFkError] = useState<string | null>(null);
   const [codeExport, setCodeExport] = useState<{
     title: string;
     code: string;
     filename: string;
     ext: string;
   } | null>(null);
+
+  const savedDiagramsForConn = useMemo(
+    () => allSavedDiagrams.filter((d) => d.connectionId === tab.connectionId),
+    [allSavedDiagrams, tab.connectionId],
+  );
 
   // Initialize tab entry & load initial table if triggered via "Show Diagram".
   const initializedRef = useRef(false);
@@ -403,6 +435,90 @@ export function DiagramTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean
     [nodes, model, tab.table, isDark, pushToast],
   );
 
+  const handleOpenAddFk = () => {
+    if (structuresList.length < 2) return;
+    const fromStruct =
+      (selectedId && diagramState?.structures[selectedId]) || structuresList[0];
+    const toStruct =
+      structuresList.find((s) => s !== fromStruct) ?? structuresList[1];
+    const fromId = diagramState?.tableOrder.find((id) => diagramState.structures[id] === fromStruct) ?? "";
+    const toId = diagramState?.tableOrder.find((id) => diagramState.structures[id] === toStruct) ?? "";
+    const defaultFromCol = fromStruct.columns[0]?.name ?? "";
+    const defaultToCol =
+      toStruct.primaryKey?.columns[0] ?? toStruct.columns[0]?.name ?? "";
+    setFkFromTableId(fromId);
+    setFkFromCol(defaultFromCol);
+    setFkToTableId(toId);
+    setFkToCol(defaultToCol);
+    setFkName(`fk_${fromStruct.name}_${defaultFromCol}`);
+    setFkOnDelete("NO ACTION");
+    setFkOnUpdate("NO ACTION");
+    setFkPreviewSql("");
+    setFkError(null);
+    setFkModalOpen(true);
+  };
+
+  const fkFromStruct = fkFromTableId ? diagramState?.structures[fkFromTableId] : undefined;
+  const fkToStruct = fkToTableId ? diagramState?.structures[fkToTableId] : undefined;
+
+  const buildFkPreview = async () => {
+    if (!fkFromStruct || !fkToStruct || !fkFromCol || !fkToCol) return null;
+    setFkError(null);
+    try {
+      const statements = await api.previewAlterTable(tab.sessionId, {
+        schema: fkFromStruct.schema ?? null,
+        table: fkFromStruct.name,
+        operations: [
+          {
+            op: "addForeignKey",
+            fk: {
+              name: fkName.trim() || `fk_${fkFromStruct.name}_${fkFromCol}`,
+              columns: [fkFromCol],
+              refSchema: fkToStruct.schema ?? null,
+              refTable: fkToStruct.name,
+              refColumns: [fkToCol],
+              onDelete: fkOnDelete === "NO ACTION" ? null : fkOnDelete,
+              onUpdate: fkOnUpdate === "NO ACTION" ? null : fkOnUpdate,
+            },
+          },
+        ],
+      });
+      setFkPreviewSql(statements.join(";\n"));
+      return statements;
+    } catch (err) {
+      setFkError(errorText(err));
+      return null;
+    }
+  };
+
+  const handleApplyAddFk = async () => {
+    setFkBusy(true);
+    try {
+      const stmts = await buildFkPreview();
+      if (!stmts || stmts.length === 0) return;
+      await api.applyDdlStatements(tab.sessionId, stmts);
+      useAuditStore.getState().record({
+        connectionName: connName,
+        environment,
+        action: "DDL",
+        summary: `Added FK ${fkName || "fk"} on ${fkFromStruct?.name}.${fkFromCol} → ${fkToStruct?.name}.${fkToCol}`,
+        sqlPreview: stmts.join(";\n"),
+        status: "success",
+      });
+      setFkModalOpen(false);
+      await refreshTables(tab.id, tab.sessionId, [fkFromTableId, fkToTableId]);
+      pushToast({
+        kind: "success",
+        title: "Foreign key created",
+        detail: `${fkFromStruct?.name}.${fkFromCol} → ${fkToStruct?.name}.${fkToCol}`,
+      });
+    } catch (err) {
+      setFkError(errorText(err));
+    } finally {
+      setFkBusy(false);
+    }
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "Escape" && selectedId) {
       e.preventDefault();
@@ -426,10 +542,26 @@ export function DiagramTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean
         loading={loadingCount > 0}
         hasSelection={Boolean(selectedId)}
         zoom={viewport.zoom}
+        readOnly={readOnly}
+        savedDiagrams={savedDiagramsForConn}
         options={options}
         onAddTables={() => setPickerOpen(true)}
         onAddRelated={(dir) => {
           if (selectedId) void handleAddRelated(selectedId, dir);
+        }}
+        onAddForeignKey={handleOpenAddFk}
+        onSaveDiagram={() => {
+          setSaveName(tab.table ? `${tab.table} Diagram` : "ER Diagram");
+          setSaveModalOpen(true);
+        }}
+        onLoadDiagram={(savedId) => {
+          void loadSavedDiagram(tab.id, tab.sessionId, savedId).then(() => {
+            pushToast({ kind: "success", title: "Loaded saved diagram" });
+          });
+        }}
+        onDeleteSavedDiagram={(savedId) => {
+          deleteSavedDiagram(savedId);
+          pushToast({ kind: "info", title: "Deleted saved diagram" });
         }}
         onRefresh={() => void refreshTables(tab.id, tab.sessionId)}
         onZoomIn={() => zoomBy(1.2)}
@@ -509,6 +641,194 @@ export function DiagramTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean
         existingIds={existingIds}
         onConfirm={(refs) => handleAddTables(refs)}
       />
+
+      {/* Save Diagram Modal */}
+      <ModalDialog
+        open={saveModalOpen}
+        onOpenChange={setSaveModalOpen}
+        title="Save ER Diagram"
+        description="Saves the selected tables, custom positions, and display options for this connection."
+        className="max-w-sm"
+      >
+        <div className="space-y-3 text-xs">
+          <div>
+            <label className="mb-1 block text-[11px] font-medium text-muted">Diagram Name</label>
+            <Input
+              autoFocus
+              value={saveName}
+              onChange={(e) => setSaveName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && saveName.trim()) {
+                  saveDiagram(tab.id, tab.connectionId, saveName);
+                  setSaveModalOpen(false);
+                  pushToast({ kind: "success", title: `Saved diagram "${saveName.trim()}"` });
+                }
+              }}
+              placeholder="e.g. Core Billing Schema"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setSaveModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              disabled={!saveName.trim()}
+              onClick={() => {
+                saveDiagram(tab.id, tab.connectionId, saveName);
+                setSaveModalOpen(false);
+                pushToast({ kind: "success", title: `Saved diagram "${saveName.trim()}"` });
+              }}
+            >
+              <Save className="h-3.5 w-3.5" />
+              Save Diagram
+            </Button>
+          </div>
+        </div>
+      </ModalDialog>
+
+      {/* Visual Add Foreign Key Modal */}
+      <ModalDialog
+        open={fkModalOpen}
+        onOpenChange={setFkModalOpen}
+        title="Add Foreign Key Relationship"
+        description="Create a foreign key constraint between two tables on this diagram."
+        className="max-w-lg"
+      >
+        <div className="space-y-3 text-xs">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-muted">
+                Child Table (Source)
+              </label>
+              <Select
+                value={fkFromTableId}
+                onValueChange={(id) => {
+                  setFkFromTableId(id);
+                  const st = diagramState?.structures[id];
+                  const col = st?.columns[0]?.name ?? "";
+                  setFkFromCol(col);
+                  if (st) setFkName(`fk_${st.name}_${col}`);
+                  setFkPreviewSql("");
+                }}
+                options={(diagramState?.tableOrder ?? []).map((id) => {
+                  const st = diagramState?.structures[id];
+                  return { value: id, label: st ? (st.schema ? `${st.schema}.${st.name}` : st.name) : id };
+                })}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-muted">Child Column</label>
+              <Select
+                value={fkFromCol}
+                onValueChange={(col) => {
+                  setFkFromCol(col);
+                  if (fkFromStruct) setFkName(`fk_${fkFromStruct.name}_${col}`);
+                  setFkPreviewSql("");
+                }}
+                options={(fkFromStruct?.columns ?? []).map((c) => ({
+                  value: c.name,
+                  label: `${c.name} (${c.dataType})`,
+                }))}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-muted">
+                Parent Table (Referenced)
+              </label>
+              <Select
+                value={fkToTableId}
+                onValueChange={(id) => {
+                  setFkToTableId(id);
+                  const st = diagramState?.structures[id];
+                  setFkToCol(st?.primaryKey?.columns[0] ?? st?.columns[0]?.name ?? "");
+                  setFkPreviewSql("");
+                }}
+                options={(diagramState?.tableOrder ?? []).map((id) => {
+                  const st = diagramState?.structures[id];
+                  return { value: id, label: st ? (st.schema ? `${st.schema}.${st.name}` : st.name) : id };
+                })}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-muted">Parent Column</label>
+              <Select
+                value={fkToCol}
+                onValueChange={(col) => {
+                  setFkToCol(col);
+                  setFkPreviewSql("");
+                }}
+                options={(fkToStruct?.columns ?? []).map((c) => ({
+                  value: c.name,
+                  label: `${c.name} (${c.dataType})`,
+                }))}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-muted">Constraint Name</label>
+              <Input value={fkName} onChange={(e) => setFkName(e.target.value)} />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-muted">ON DELETE</label>
+              <Select
+                value={fkOnDelete}
+                onValueChange={setFkOnDelete}
+                options={["NO ACTION", "CASCADE", "SET NULL", "RESTRICT"].map((v) => ({
+                  value: v,
+                  label: v,
+                }))}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-muted">ON UPDATE</label>
+              <Select
+                value={fkOnUpdate}
+                onValueChange={setFkOnUpdate}
+                options={["NO ACTION", "CASCADE", "SET NULL", "RESTRICT"].map((v) => ({
+                  value: v,
+                  label: v,
+                }))}
+              />
+            </div>
+          </div>
+
+          {fkPreviewSql && (
+            <pre className="max-h-32 overflow-auto rounded border border-border bg-surface p-2 font-mono text-[11px] text-foreground">
+              {fkPreviewSql}
+            </pre>
+          )}
+          {fkError && (
+            <div className="rounded border border-danger/40 bg-danger/10 p-2 text-danger">
+              {fkError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between pt-1">
+            <Button variant="outline" size="xs" onClick={() => void buildFkPreview()}>
+              Preview SQL
+            </Button>
+            <div className="flex gap-2">
+              <Button variant="ghost" onClick={() => setFkModalOpen(false)}>
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                disabled={fkBusy || !fkFromCol || !fkToCol}
+                onClick={() => void handleApplyAddFk()}
+              >
+                {fkBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2 className="h-3.5 w-3.5" />}
+                Create Foreign Key
+              </Button>
+            </div>
+          </div>
+        </div>
+      </ModalDialog>
 
       {codeExport && (
         <CodeExportModal

@@ -2,7 +2,7 @@ use crate::dialect::SqlDialect;
 use plc_db_core::{
     ChangesetPlan, ChangesetPreview, CheckedStatement, ColumnDef, ColumnSort, CreateTableSpec,
     DbError, DbResult, DbValue, HiddenRowIdKind, KeysetCursor, RowIdentityMode, RowLocator,
-    SortDirection, TableAlterOp, TableAlterSpec, TableChangeSet,
+    SortDirection, TableAlterOp, TableAlterSpec, TableChangeSet, TableStructure,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -1365,6 +1365,98 @@ pub fn build_alter_table_sql(spec: &TableAlterSpec, dialect: SqlDialect) -> Vec<
                     ));
                 }
             },
+            TableAlterOp::SetPrimaryKey { name, columns } => {
+                if columns.is_empty() {
+                    continue;
+                }
+                if dialect == SqlDialect::Sqlite {
+                    statements.push(format!(
+                        "-- SQLite requires table recreation to change PRIMARY KEY on '{}'; review before applying",
+                        spec.table
+                    ));
+                    continue;
+                }
+                let cols: Vec<String> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
+                match dialect {
+                    SqlDialect::MySql => {
+                        statements.push(format!(
+                            "ALTER TABLE {target} ADD PRIMARY KEY ({})",
+                            cols.join(", ")
+                        ));
+                    }
+                    _ => {
+                        let pk_name = name
+                            .as_deref()
+                            .filter(|n| !n.trim().is_empty())
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| format!("{}_pkey", spec.table));
+                        statements.push(format!(
+                            "ALTER TABLE {target} ADD CONSTRAINT {} PRIMARY KEY ({})",
+                            dialect.quote_ident(&pk_name),
+                            cols.join(", ")
+                        ));
+                    }
+                }
+            }
+            TableAlterOp::DropPrimaryKey { name } => match dialect {
+                SqlDialect::MySql => {
+                    statements.push(format!("ALTER TABLE {target} DROP PRIMARY KEY"));
+                }
+                SqlDialect::Sqlite => {
+                    statements.push(format!(
+                        "-- SQLite requires table recreation to drop PRIMARY KEY on '{}'; review before applying",
+                        spec.table
+                    ));
+                }
+                _ => {
+                    let pk_name = name
+                        .as_deref()
+                        .filter(|n| !n.trim().is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("{}_pkey", spec.table));
+                    statements.push(format!(
+                        "ALTER TABLE {target} DROP CONSTRAINT {}",
+                        dialect.quote_ident(&pk_name)
+                    ));
+                }
+            },
+            TableAlterOp::AddUniqueConstraint { constraint } => {
+                let cols: Vec<String> = constraint
+                    .columns
+                    .iter()
+                    .map(|c| dialect.quote_ident(c))
+                    .collect();
+                if dialect == SqlDialect::Sqlite {
+                    statements.push(format!(
+                        "CREATE UNIQUE INDEX {} ON {target} ({})",
+                        dialect.quote_ident(&constraint.name),
+                        cols.join(", ")
+                    ));
+                } else {
+                    statements.push(format!(
+                        "ALTER TABLE {target} ADD CONSTRAINT {} UNIQUE ({})",
+                        dialect.quote_ident(&constraint.name),
+                        cols.join(", ")
+                    ));
+                }
+            }
+            TableAlterOp::DropUniqueConstraint { name } => match dialect {
+                SqlDialect::MySql => {
+                    statements.push(format!(
+                        "ALTER TABLE {target} DROP INDEX {}",
+                        dialect.quote_ident(name)
+                    ));
+                }
+                SqlDialect::Sqlite => {
+                    statements.push(format!("DROP INDEX {}", dialect.quote_ident(name)));
+                }
+                _ => {
+                    statements.push(format!(
+                        "ALTER TABLE {target} DROP CONSTRAINT {}",
+                        dialect.quote_ident(name)
+                    ));
+                }
+            },
         }
     }
 
@@ -1616,7 +1708,10 @@ fn format_column_def(col: &ColumnDef, dialect: SqlDialect) -> String {
     }
     if let Some(def) = col.default_value.as_deref().filter(|d| !d.is_empty()) {
         if dialect == SqlDialect::MySql {
-            parts.push(format!("DEFAULT {}", format_mysql_default(&col.data_type, def)));
+            parts.push(format!(
+                "DEFAULT {}",
+                format_mysql_default(&col.data_type, def)
+            ));
         } else {
             parts.push(format!("DEFAULT {def}"));
         }
@@ -1655,6 +1750,237 @@ pub fn build_transactional_truncate_sql(
 pub fn build_drop_table_sql(schema: Option<&str>, table: &str, dialect: SqlDialect) -> String {
     let target = dialect.quote_table(schema, table);
     format!("DROP TABLE {target}")
+}
+
+pub fn build_drop_view_sql(
+    schema: Option<&str>,
+    view: &str,
+    materialized: bool,
+    dialect: SqlDialect,
+) -> String {
+    let target = dialect.quote_table(schema, view);
+    if materialized && matches!(dialect, SqlDialect::Postgres | SqlDialect::Oracle) {
+        format!("DROP MATERIALIZED VIEW {target}")
+    } else {
+        format!("DROP VIEW {target}")
+    }
+}
+
+pub fn build_create_schema_sql(schema: &str, dialect: SqlDialect) -> String {
+    let ident = dialect.quote_ident(schema);
+    match dialect {
+        SqlDialect::MySql => format!("CREATE DATABASE {ident}"),
+        SqlDialect::Oracle => format!("CREATE USER {ident} IDENTIFIED BY \"change_me\""),
+        _ => format!("CREATE SCHEMA {ident}"),
+    }
+}
+
+pub fn build_drop_schema_sql(schema: &str, dialect: SqlDialect) -> String {
+    let ident = dialect.quote_ident(schema);
+    match dialect {
+        SqlDialect::MySql => format!("DROP DATABASE {ident}"),
+        SqlDialect::Oracle => format!("DROP USER {ident} CASCADE"),
+        SqlDialect::Postgres => format!("DROP SCHEMA {ident} CASCADE"),
+        _ => format!("DROP SCHEMA {ident}"),
+    }
+}
+
+pub fn build_create_database_sql(database: &str, dialect: SqlDialect) -> String {
+    let ident = dialect.quote_ident(database);
+    format!("CREATE DATABASE {ident}")
+}
+
+pub fn build_drop_database_sql(database: &str, dialect: SqlDialect) -> String {
+    let ident = dialect.quote_ident(database);
+    format!("DROP DATABASE {ident}")
+}
+
+pub fn build_duplicate_table_sql(
+    schema: Option<&str>,
+    source_table: &str,
+    target_table: &str,
+    include_data: bool,
+    dialect: SqlDialect,
+) -> String {
+    let src = dialect.quote_table(schema, source_table);
+    let dst = dialect.quote_table(schema, target_table);
+    match dialect {
+        SqlDialect::Mssql => {
+            if include_data {
+                format!("SELECT * INTO {dst} FROM {src}")
+            } else {
+                format!("SELECT * INTO {dst} FROM {src} WHERE 1 = 0")
+            }
+        }
+        _ => {
+            if include_data {
+                format!("CREATE TABLE {dst} AS SELECT * FROM {src}")
+            } else {
+                format!("CREATE TABLE {dst} AS SELECT * FROM {src} WHERE 1 = 0")
+            }
+        }
+    }
+}
+
+/// Generates a full SQLite table-recreation migration sequence when `ops` include
+/// operations SQLite cannot execute in-place (`AlterColumn`, `SetPrimaryKey`, `DropPrimaryKey`).
+pub fn build_sqlite_recreate_table_sql(
+    current: &TableStructure,
+    ops: &[TableAlterOp],
+) -> Vec<String> {
+    let dialect = SqlDialect::Sqlite;
+    let schema = current.schema.as_deref();
+    let old_table_name = current.name.clone();
+    let mut final_table_name = old_table_name.clone();
+
+    // Track (original_col_name_if_existing, current_column_def)
+    let mut cols: Vec<(Option<String>, ColumnDef)> = current
+        .columns
+        .iter()
+        .cloned()
+        .map(|c| (Some(c.name.clone()), c))
+        .collect();
+    let mut indexes = current.indexes.clone();
+    let mut foreign_keys = current.foreign_keys.clone();
+
+    for op in ops {
+        match op {
+            TableAlterOp::RenameTable { new_name } => {
+                final_table_name = new_name.clone();
+            }
+            TableAlterOp::AddColumn { column } => {
+                cols.push((None, column.clone()));
+            }
+            TableAlterOp::DropColumn { name } => {
+                cols.retain(|(_, c)| c.name != *name);
+            }
+            TableAlterOp::RenameColumn { old_name, new_name } => {
+                for (_, c) in &mut cols {
+                    if c.name == *old_name {
+                        c.name = new_name.clone();
+                    }
+                }
+                for idx in &mut indexes {
+                    for col in &mut idx.columns {
+                        if col == old_name {
+                            *col = new_name.clone();
+                        }
+                    }
+                }
+            }
+            TableAlterOp::AlterColumn { column } => {
+                for (_, c) in &mut cols {
+                    if c.name == column.name {
+                        let keep_pk = c.is_primary_key;
+                        *c = column.clone();
+                        c.is_primary_key = keep_pk;
+                    }
+                }
+            }
+            TableAlterOp::DropPrimaryKey { .. } => {
+                for (_, c) in &mut cols {
+                    c.is_primary_key = false;
+                }
+            }
+            TableAlterOp::SetPrimaryKey { columns, .. } => {
+                for (_, c) in &mut cols {
+                    c.is_primary_key = columns.iter().any(|pk| pk == &c.name);
+                    if c.is_primary_key {
+                        c.nullable = false;
+                    }
+                }
+            }
+            TableAlterOp::AddIndex { index } => {
+                indexes.push(index.clone());
+            }
+            TableAlterOp::DropIndex { name } => {
+                indexes.retain(|i| i.name != *name);
+            }
+            TableAlterOp::AddForeignKey { fk } => {
+                foreign_keys.push(fk.clone());
+            }
+            TableAlterOp::DropForeignKey { name } => {
+                foreign_keys.retain(|f| f.name != *name);
+            }
+            TableAlterOp::AddUniqueConstraint { constraint } => {
+                indexes.push(plc_db_core::IndexDef {
+                    name: constraint.name.clone(),
+                    columns: constraint.columns.clone(),
+                    is_unique: true,
+                    is_primary: false,
+                    index_type: None,
+                    is_partial: false,
+                });
+            }
+            TableAlterOp::DropUniqueConstraint { name } => {
+                indexes.retain(|i| i.name != *name);
+            }
+            TableAlterOp::SetColumnComment { .. } | TableAlterOp::SetTableComment { .. } => {}
+        }
+    }
+
+    let tmp_name = format!("__plc_tmp_{old_table_name}");
+    let tmp_spec = CreateTableSpec {
+        schema: current.schema.clone(),
+        name: tmp_name.clone(),
+        columns: cols.iter().map(|(_, c)| c.clone()).collect(),
+        foreign_keys,
+        indexes: vec![],
+        comment: None,
+    };
+
+    let mut stmts = vec!["PRAGMA foreign_keys = OFF".to_string()];
+    stmts.extend(build_create_table_sql(&tmp_spec, dialect));
+
+    let copy_pairs: Vec<(String, String)> = cols
+        .iter()
+        .filter_map(|(orig, c)| orig.as_ref().map(|o| (o.clone(), c.name.clone())))
+        .collect();
+    let old_target = dialect.quote_table(schema, &old_table_name);
+    let tmp_target = dialect.quote_table(schema, &tmp_name);
+
+    if !copy_pairs.is_empty() {
+        let dst_cols: Vec<String> = copy_pairs
+            .iter()
+            .map(|(_, dst)| dialect.quote_ident(dst))
+            .collect();
+        let src_cols: Vec<String> = copy_pairs
+            .iter()
+            .map(|(src, _)| dialect.quote_ident(src))
+            .collect();
+        stmts.push(format!(
+            "INSERT INTO {tmp_target} ({}) SELECT {} FROM {old_target}",
+            dst_cols.join(", "),
+            src_cols.join(", ")
+        ));
+    }
+
+    stmts.push(format!("DROP TABLE {old_target}"));
+    stmts.push(format!(
+        "ALTER TABLE {tmp_target} RENAME TO {}",
+        dialect.quote_ident(&final_table_name)
+    ));
+
+    let final_target = dialect.quote_table(schema, &final_table_name);
+    let col_names: BTreeSet<&str> = cols.iter().map(|(_, c)| c.name.as_str()).collect();
+    for idx in &indexes {
+        if idx.is_primary || idx.name.starts_with("sqlite_autoindex_") {
+            continue;
+        }
+        if idx.columns.is_empty() || !idx.columns.iter().all(|c| col_names.contains(c.as_str())) {
+            continue;
+        }
+        let unique = if idx.is_unique { "UNIQUE " } else { "" };
+        let idx_cols: Vec<String> = idx.columns.iter().map(|c| dialect.quote_ident(c)).collect();
+        stmts.push(format!(
+            "CREATE {unique}INDEX {} ON {final_target} ({})",
+            dialect.quote_ident(&idx.name),
+            idx_cols.join(", ")
+        ));
+    }
+
+    stmts.push("PRAGMA foreign_keys = ON".to_string());
+    stmts
 }
 
 #[cfg(test)]

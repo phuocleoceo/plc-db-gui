@@ -4,13 +4,21 @@ import {
   ArrowDown,
   ArrowUp,
   Ban,
+  ChevronDown,
+  ChevronUp,
   Copy,
+  CopyPlus,
   ExternalLink,
+  Filter,
   KeyRound,
+  Link2,
+  List,
   MessageSquareText,
   PanelRight,
   RotateCcw,
+  Search,
   Trash2,
+  X,
 } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -101,6 +109,18 @@ interface DataGridProps {
   /** Called when the user explicitly asks to inspect a cell (e.g. context menu "Inspect Cell"). */
   onOpenInspector?: (target: InspectedCellTarget) => void;
   onForeignKeyJump?: (refTable: string, refColumn: string, value: DbValue) => void;
+  /** Optional column names hidden from display (kept internally for PK row identity). */
+  hiddenColumns?: ReadonlySet<string>;
+  /** Optional column names pinned to the left edge in display order. */
+  pinnedColumns?: string[];
+  /** Quick filter from a cell context menu (e.g. `=value`, `!=value`, `NULL`). */
+  onQuickFilter?: (column: string, expression: string) => void;
+  /** Duplicate an existing row into a new inserted row draft. */
+  onDuplicateRow?: (values: Record<string, DbValue>) => void;
+  /** Open Record View for the clicked row. */
+  onOpenRecordView?: (displayRowIndex: number) => void;
+  /** Show child rows referencing this row via reverse foreign keys. */
+  onShowReferencingRows?: (rowCells: DbValue[]) => void;
 }
 
 /** Row identity of a table page (UPGRADE-2): mode, key columns and physical row ids. */
@@ -124,9 +144,11 @@ interface GridCellProps {
   width: number;
   left: number;
   value: DbValue | undefined;
+  dataType: string;
   isSelected: boolean;
   isFocused: boolean;
   isModified: boolean;
+  isFindMatch: boolean;
   isEditing: boolean;
   editDraft: string;
   fkRefTable?: string | null;
@@ -138,19 +160,17 @@ interface GridCellProps {
   onForeignKeyJump?: (refTable: string, refColumn: string, value: DbValue) => void;
 }
 
-/**
- * Memoized grid cell avoiding per-cell closure allocation; click/mousedown/dblclick
- * are delegated on the container via `data-row` / `data-col` attributes (U-08).
- */
 const GridCell = React.memo(function GridCell({
   rowIdx,
   colIdx,
   width,
   left,
   value,
+  dataType,
   isSelected,
   isFocused,
   isModified,
+  isFindMatch,
   isEditing,
   editDraft,
   fkRefTable,
@@ -162,6 +182,14 @@ const GridCell = React.memo(function GridCell({
 }: GridCellProps) {
   const isNull = !value || value.type === "null";
   const isEmptyString = !isNull && value.type === "text" && value.value === "";
+  const lowerType = dataType.toLowerCase();
+  const isBoolCol =
+    value?.type === "bool" ||
+    lowerType === "bool" ||
+    lowerType === "boolean" ||
+    lowerType === "bit" ||
+    lowerType === "tinyint(1)";
+  const isDateCol = value?.type === "date" || lowerType === "date";
 
   return (
     <div
@@ -179,29 +207,55 @@ const GridCell = React.memo(function GridCell({
       }}
       className={cn(
         "border-r border-border/60",
+        isFindMatch && "bg-yellow-400/25",
         isModified && "bg-amber-500/20",
         isSelected && "bg-primary/15",
         isFocused && "ring-2 ring-inset ring-primary",
       )}
     >
       {isEditing ? (
-        <input
-          autoFocus
-          value={editDraft}
-          onChange={(e) => onDraftChange?.(e.target.value)}
-          onBlur={onCommitEdit}
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === "Enter") {
-              e.preventDefault();
-              onCommitEdit?.();
-            } else if (e.key === "Escape") {
-              e.preventDefault();
-              onCancelEdit?.();
-            }
-          }}
-          className="h-full w-full bg-background px-1.5 tabular-nums text-xs text-foreground outline-2 outline-primary"
-        />
+        isBoolCol ? (
+          <select
+            autoFocus
+            value={editDraft.toLowerCase() === "true" || editDraft === "1" ? "true" : editDraft.toLowerCase() === "false" || editDraft === "0" ? "false" : ""}
+            onChange={(e) => onDraftChange?.(e.target.value)}
+            onBlur={onCommitEdit}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter") {
+                e.preventDefault();
+                onCommitEdit?.();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                onCancelEdit?.();
+              }
+            }}
+            className="h-full w-full bg-background px-1 text-xs text-foreground outline-2 outline-primary"
+          >
+            <option value="">NULL</option>
+            <option value="true">true</option>
+            <option value="false">false</option>
+          </select>
+        ) : (
+          <input
+            autoFocus
+            type={isDateCol && (/^\d{4}-\d{2}-\d{2}$/.test(editDraft) || editDraft === "") ? "date" : "text"}
+            value={editDraft}
+            onChange={(e) => onDraftChange?.(e.target.value)}
+            onBlur={onCommitEdit}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter") {
+                e.preventDefault();
+                onCommitEdit?.();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                onCancelEdit?.();
+              }
+            }}
+            className="h-full w-full bg-background px-1.5 tabular-nums text-xs text-foreground outline-2 outline-primary"
+          />
+        )
       ) : (
         <div
           className={cn(
@@ -267,6 +321,12 @@ export const DataGrid = React.memo(function DataGrid({
   onInspectCell,
   onOpenInspector,
   onForeignKeyJump,
+  hiddenColumns,
+  pinnedColumns,
+  onQuickFilter,
+  onDuplicateRow,
+  onOpenRecordView,
+  onShowReferencingRows,
 }: DataGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
@@ -302,12 +362,46 @@ export const DataGrid = React.memo(function DataGrid({
   editingCellRef.current = editingCell;
   const [contextRowIdx, setContextRowIdx] = useState<number>(0);
   const [contextCell, setContextCell] = useState<{ row: number; col: number } | null>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findIdx, setFindIdx] = useState(0);
+  const findInputRef = useRef<HTMLInputElement>(null);
+
+  // Map display column index -> underlying `columns` index so hidden PK columns
+  // remain available for row identity, inline edits, and changesets.
+  const visibleColIndices = useMemo(() => {
+    const pinned = pinnedColumns ?? [];
+    const hidden = hiddenColumns;
+    if ((!hidden || hidden.size === 0) && pinned.length === 0) {
+      return columns.map((_, idx) => idx);
+    }
+    const ordered: number[] = [];
+    for (const name of pinned) {
+      const idx = columns.findIndex((c) => c.name === name);
+      if (idx >= 0 && !hidden?.has(columns[idx].name)) ordered.push(idx);
+    }
+    columns.forEach((c, idx) => {
+      if (!hidden?.has(c.name) && !pinned.includes(c.name)) {
+        ordered.push(idx);
+      }
+    });
+    return ordered.length > 0 ? ordered : columns.map((_, idx) => idx);
+  }, [columns, hiddenColumns, pinnedColumns]);
+
+  const visibleColumns = useMemo(
+    () => visibleColIndices.map((idx) => columns[idx]),
+    [visibleColIndices, columns],
+  );
+  const visibleColCount = visibleColIndices.length;
 
   // U-08: Auto-measured column widths via canvas.measureText on first 20 rows, plus user overrides
-  const columnKey = useMemo(() => columns.map((c) => c.name).join("\0"), [columns]);
+  const columnKey = useMemo(() => visibleColumns.map((c) => c.name).join("\0"), [visibleColumns]);
   const baseWidths = useMemo(
-    () => computeAutoColumnWidths(columns, rows),
-    // Recompute auto widths only when column set changes (or initial rows arrive)
+    () => {
+      const sampled = rows.slice(0, 20).map((r) => visibleColIndices.map((ci) => r[ci]));
+      return computeAutoColumnWidths(visibleColumns, sampled);
+    },
+    // Recompute auto widths only when visible column set changes (or initial rows arrive)
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [columnKey, rows.length > 0],
   );
@@ -481,7 +575,7 @@ export const DataGrid = React.memo(function DataGrid({
   // U-08: Horizontal column virtualization (especially vital for 30-200+ column tables)
   const colVirtualizer = useVirtualizer({
     horizontal: true,
-    count: columns.length,
+    count: visibleColCount,
     getScrollElement: () => scrollRef.current,
     estimateSize: (idx) => effectiveWidths[idx] ?? 150,
     overscan: 6,
@@ -551,24 +645,28 @@ export const DataGrid = React.memo(function DataGrid({
   };
 
   const getDisplayCellValue = useCallback(
-    (displayRowIdx: number, colIdx: number): DbValue | undefined => {
+    (displayRowIdx: number, displayColIdx: number): DbValue | undefined => {
+      const realColIdx = visibleColIndices[displayColIdx];
+      if (realColIdx === undefined) return undefined;
       const model = resolveRow(displayRowIdx);
       if (!model.cells) return undefined;
-      const baseVal = model.cells[colIdx] ?? NULL_VALUE;
+      const baseVal = model.cells[realColIdx] ?? NULL_VALUE;
       if (model.kind === "existing" && model.rowKey) {
-        const colName = columns[colIdx]?.name;
+        const colName = columns[realColIdx]?.name;
         const patch = colName ? updatesByRow[model.rowKey]?.changes[colName] : undefined;
         if (patch !== undefined) return patch;
       }
       return baseVal;
     },
-    [resolveRow, columns, updatesByRow],
+    [visibleColIndices, resolveRow, columns, updatesByRow],
   );
 
   const commitCellValue = useCallback(
-    (displayRowIdx: number, colIdx: number, nextVal: DbValue) => {
+    (displayRowIdx: number, displayColIdx: number, nextVal: DbValue) => {
+      const realColIdx = visibleColIndices[displayColIdx];
+      if (realColIdx === undefined) return;
       const model = resolveRow(displayRowIdx);
-      const col = columns[colIdx];
+      const col = columns[realColIdx];
       if (!col) return;
       if (model.kind === "inserted" && model.clientRowId) {
         onEditInsertedCell?.(model.clientRowId, col.name, nextVal);
@@ -577,7 +675,7 @@ export const DataGrid = React.memo(function DataGrid({
       const ref = rowRefOf(model);
       if (ref) onEditCell?.(ref, col.name, nextVal);
     },
-    [resolveRow, rowRefOf, columns, onEditInsertedCell, onEditCell],
+    [visibleColIndices, resolveRow, rowRefOf, columns, onEditInsertedCell, onEditCell],
   );
 
   // Latest value helpers for the stable edit callbacks below
@@ -628,14 +726,16 @@ export const DataGrid = React.memo(function DataGrid({
     const { rowIndices, colIndices } = collectSelectedIndices(
       selection,
       totalDisplayRows,
-      columns.length,
+      visibleColCount,
     );
     const edits: CellEdit[] = [];
     for (const r of rowIndices) {
       const model = resolveRow(r);
       const row = rowRefOf(model);
       for (const c of colIndices) {
-        const column = columns[c].name;
+        const col = visibleColumns[c];
+        if (!col) continue;
+        const column = col.name;
         if (model.kind === "inserted" && model.clientRowId) {
           edits.push({ clientRowId: model.clientRowId, column, value: NULL_VALUE });
         } else if (row) {
@@ -644,7 +744,7 @@ export const DataGrid = React.memo(function DataGrid({
       }
     }
     onEditCells?.(edits);
-  }, [editable, selection, totalDisplayRows, columns, resolveRow, rowRefOf, onEditCells]);
+  }, [editable, selection, totalDisplayRows, visibleColCount, visibleColumns, resolveRow, rowRefOf, onEditCells]);
 
   // U-06 & U-43: Copy selection — delegates massive ranges to Rust `copy_result_range`!
   const copySelection = useCallback(
@@ -655,25 +755,39 @@ export const DataGrid = React.memo(function DataGrid({
       if (selection.ranges.length === 0) return;
 
       const selectedCells = countSelectedCells(selection);
+      const hasCustomColumns =
+        (hiddenColumns && hiddenColumns.size > 0) || Boolean(pinnedColumns?.length);
       try {
         let text = "";
-        if (resultId && insertedRows.length === 0 && (selectedCells > 1000 || totalDisplayRows > 500)) {
+        if (
+          resultId &&
+          !hasCustomColumns &&
+          insertedRows.length === 0 &&
+          (selectedCells > 1000 || totalDisplayRows > 500)
+        ) {
           // Offload large copy directly to Rust ResultStore (U-06: 100k rows < 1s without UI jank)
           text = await api.copyResultRange(resultId, selection.ranges, format, tableName);
         } else {
           const { rowIndices, colIndices } = collectSelectedIndices(
             selection,
             totalDisplayRows,
-            columns.length,
+            visibleColCount,
           );
           if (rowIndices.length === 1 && colIndices.length === 1 && format === defaultCopyFormat) {
             const val = getDisplayCellValue(rowIndices[0], colIndices[0]);
             text = !val || val.type === "null" ? "NULL" : formatDbValue(val);
           } else {
             const selectedRows: DbValue[][] = rowIndices.map((ri) =>
-              columns.map((_, ci): DbValue => getDisplayCellValue(ri, ci) ?? NULL_VALUE),
+              visibleColumns.map((_, ci): DbValue => getDisplayCellValue(ri, ci) ?? NULL_VALUE),
             );
-            text = formatGridSelection(tableName, columns, selectedRows, colIndices, format, engine);
+            text = formatGridSelection(
+              tableName,
+              visibleColumns,
+              selectedRows,
+              colIndices,
+              format,
+              engine,
+            );
           }
         }
         await navigator.clipboard.writeText(text);
@@ -688,12 +802,15 @@ export const DataGrid = React.memo(function DataGrid({
     },
     [
       selection,
+      hiddenColumns,
+      pinnedColumns,
       resultId,
       insertedRows.length,
       totalDisplayRows,
       tableName,
       engine,
-      columns,
+      visibleColCount,
+      visibleColumns,
       defaultCopyFormat,
       getDisplayCellValue,
       setDefaultCopyFormat,
@@ -713,10 +830,10 @@ export const DataGrid = React.memo(function DataGrid({
   };
 
   const buildInspectedTarget = useCallback(
-    (rowIdx: number, colIdx: number): InspectedCellTarget | null => {
+    (rowIdx: number, displayColIdx: number): InspectedCellTarget | null => {
       const model = resolveRow(rowIdx);
-      const col = columns[colIdx];
-      const val = getDisplayCellValue(rowIdx, colIdx);
+      const col = visibleColumns[displayColIdx];
+      const val = getDisplayCellValue(rowIdx, displayColIdx);
       if (!col || !val) return null;
       return {
         columnName: col.name,
@@ -727,7 +844,7 @@ export const DataGrid = React.memo(function DataGrid({
         locator: inspectorLocatorOf(model),
       };
     },
-    [resolveRow, rowRefOf, inspectorLocatorOf, columns, getDisplayCellValue],
+    [resolveRow, rowRefOf, inspectorLocatorOf, visibleColumns, getDisplayCellValue],
   );
 
   const inspectCellAt = useCallback(
@@ -790,7 +907,7 @@ export const DataGrid = React.memo(function DataGrid({
 
     if (mod && keyLower === "a") {
       e.preventDefault();
-      setSelection(selectAllCells(totalDisplayRows, columns.length));
+      setSelection(selectAllCells(totalDisplayRows, visibleColCount));
       return;
     }
     if (mod && keyLower === "c") {
@@ -798,12 +915,48 @@ export const DataGrid = React.memo(function DataGrid({
       void copySelection(defaultCopyFormat);
       return;
     }
+    if (mod && keyLower === "f") {
+      e.preventDefault();
+      setFindOpen(true);
+      requestAnimationFrame(() => findInputRef.current?.focus());
+      return;
+    }
     if (mod && keyLower === "v" && editable && selection.focus) {
       e.preventDefault();
-      const { row, col } = selection.focus;
+      const { row: startRow, col: startCol } = selection.focus;
       void navigator.clipboard.readText().then((clip) => {
-        const cur = getDisplayCellValue(row, col);
-        commitCellValue(row, col, parseEditedCellValue(clip, cur, true));
+        if (!clip) return;
+        const lines = clip.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+        const isMulti = lines.length > 1 || lines[0].includes("\t");
+        if (!isMulti) {
+          const cur = getDisplayCellValue(startRow, startCol);
+          commitCellValue(startRow, startCol, parseEditedCellValue(clip, cur, true));
+          return;
+        }
+        const edits: CellEdit[] = [];
+        lines.forEach((line, rOff) => {
+          const r = startRow + rOff;
+          if (r >= totalDisplayRows) return;
+          const model = resolveRow(r);
+          const ref = rowRefOf(model);
+          const parts = line.split("\t");
+          parts.forEach((rawCell, cOff) => {
+            const c = startCol + cOff;
+            if (c >= visibleColCount) return;
+            const cur = getDisplayCellValue(r, c);
+            const val = parseEditedCellValue(rawCell, cur, true);
+            const column = visibleColumns[c].name;
+            if (model.kind === "inserted" && model.clientRowId) {
+              edits.push({ clientRowId: model.clientRowId, column, value: val });
+            } else if (ref) {
+              edits.push({ row: ref, column, value: val });
+            }
+          });
+        });
+        if (edits.length > 0) {
+          onEditCells?.(edits);
+          setStatusMessage(`Pasted ${edits.length} cell(s)`);
+        }
       });
       return;
     }
@@ -841,7 +994,7 @@ export const DataGrid = React.memo(function DataGrid({
 
     if (mod && e.key === "End") {
       nextRow = Math.max(0, totalDisplayRows - 1);
-      nextCol = Math.max(0, columns.length - 1);
+      nextCol = Math.max(0, visibleColCount - 1);
       moved = true;
     } else if (mod && e.key === "Home") {
       nextRow = 0;
@@ -854,7 +1007,7 @@ export const DataGrid = React.memo(function DataGrid({
       nextRow = Math.max(0, focus.row - 1);
       moved = true;
     } else if (e.key === "ArrowRight" || (e.key === "Tab" && !e.shiftKey)) {
-      nextCol = Math.min(columns.length - 1, focus.col + 1);
+      nextCol = Math.min(visibleColCount - 1, focus.col + 1);
       moved = true;
     } else if (e.key === "ArrowLeft" || (e.key === "Tab" && e.shiftKey)) {
       nextCol = Math.max(0, focus.col - 1);
@@ -867,7 +1020,7 @@ export const DataGrid = React.memo(function DataGrid({
       moved = true;
     }
 
-    if (moved && totalDisplayRows > 0 && columns.length > 0) {
+    if (moved && totalDisplayRows > 0 && visibleColCount > 0) {
       e.preventDefault();
       if (e.shiftKey && e.key !== "Tab") {
         setSelection((prev) => extendSelectionTo(prev, nextRow, nextCol));
@@ -879,6 +1032,79 @@ export const DataGrid = React.memo(function DataGrid({
       inspectCellAt(nextRow, nextCol);
     }
   };
+
+  const findMatches = useMemo(() => {
+    const needle = findQuery.trim().toLowerCase();
+    if (!findOpen || !needle) return [] as { row: number; col: number }[];
+    const matches: { row: number; col: number }[] = [];
+    const scanLimit = Math.min(totalDisplayRows, 2000);
+    for (let r = 0; r < scanLimit && matches.length < 500; r += 1) {
+      for (let c = 0; c < visibleColCount; c += 1) {
+        const val = getDisplayCellValue(r, c);
+        if (!val || val.type === "null") continue;
+        if (formatDbValue(val).toLowerCase().includes(needle)) {
+          matches.push({ row: r, col: c });
+        }
+      }
+    }
+    return matches;
+  }, [findOpen, findQuery, totalDisplayRows, visibleColCount, getDisplayCellValue]);
+
+  const findMatchSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of findMatches) set.add(`${m.row}:${m.col}`);
+    return set;
+  }, [findMatches]);
+
+  const jumpToFindMatch = (nextIndex: number) => {
+    if (findMatches.length === 0) return;
+    const wrapped = (nextIndex + findMatches.length) % findMatches.length;
+    setFindIdx(wrapped);
+    const match = findMatches[wrapped];
+    setSelection(selectSingleCell(match.row, match.col));
+    rowVirtualizer.scrollToIndex(match.row, { align: "center" });
+    colVirtualizer.scrollToIndex(match.col, { align: "center" });
+    inspectCellAt(match.row, match.col);
+  };
+
+  // Selection summary stats when > 1 cell is selected
+  const selectionStats = useMemo(() => {
+    const total = countSelectedCells(selection);
+    if (total <= 1 || total > 5000) return total > 1 ? { total, numericCount: 0, sum: 0, min: 0, max: 0 } : null;
+    const { rowIndices, colIndices } = collectSelectedIndices(
+      selection,
+      totalDisplayRows,
+      visibleColCount,
+    );
+    let numericCount = 0;
+    let sum = 0;
+    let min = Number.POSITIVE_INFINITY;
+    let max = Number.NEGATIVE_INFINITY;
+    for (const r of rowIndices) {
+      for (const c of colIndices) {
+        const v = getDisplayCellValue(r, c);
+        if (!v) continue;
+        let num: number | null = null;
+        if (v.type === "float64") num = v.value;
+        else if (v.type === "int64" || v.type === "decimal") {
+          const parsed = Number(v.value);
+          if (Number.isFinite(parsed)) num = parsed;
+        }
+        if (num !== null) {
+          numericCount += 1;
+          sum += num;
+          if (num < min) min = num;
+          if (num > max) max = num;
+        }
+      }
+    }
+    return { total, numericCount, sum, min, max };
+  }, [selection, totalDisplayRows, visibleColCount, getDisplayCellValue]);
+
+  const contextCellVal = contextCell
+    ? getDisplayCellValue(contextCell.row, contextCell.col)
+    : undefined;
+  const contextColName = contextCell ? visibleColumns[contextCell.col]?.name : undefined;
 
   if (columns.length === 0) {
     return (
@@ -898,20 +1124,75 @@ export const DataGrid = React.memo(function DataGrid({
   const totalWidth = ROW_NUM_COL_WIDTH + colLayout.totalWidth;
 
   return (
+    <div className="relative flex h-full w-full flex-col">
+      {findOpen && (
+        <div className="flex items-center gap-1.5 border-b border-border bg-surface px-2.5 py-1 text-xs">
+          <Search className="h-3.5 w-3.5 text-muted" />
+          <input
+            ref={findInputRef}
+            value={findQuery}
+            onChange={(e) => {
+              setFindQuery(e.target.value);
+              setFindIdx(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                jumpToFindMatch(e.shiftKey ? findIdx - 1 : findIdx + 1);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setFindOpen(false);
+              }
+            }}
+            placeholder="Find in grid..."
+            aria-label="Find in grid"
+            className="h-6 w-52 rounded border border-border bg-input px-2 text-xs text-foreground focus:border-primary focus:outline-none"
+          />
+          <span className="tabular-nums text-[11px] text-muted">
+            {findMatches.length > 0 ? `${Math.min(findIdx + 1, findMatches.length)} / ${findMatches.length}` : findQuery.trim() ? "0 matches" : ""}
+          </span>
+          <button
+            type="button"
+            disabled={findMatches.length === 0}
+            onClick={() => jumpToFindMatch(findIdx - 1)}
+            aria-label="Previous match"
+            className="rounded p-1 text-muted hover:bg-surface-muted hover:text-foreground disabled:opacity-40"
+          >
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={findMatches.length === 0}
+            onClick={() => jumpToFindMatch(findIdx + 1)}
+            aria-label="Next match"
+            className="rounded p-1 text-muted hover:bg-surface-muted hover:text-foreground disabled:opacity-40"
+          >
+            <ChevronDown className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setFindOpen(false)}
+            aria-label="Close find bar"
+            className="ml-auto rounded p-1 text-muted hover:bg-surface-muted hover:text-foreground"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
     <ContextMenu.Root>
       <ContextMenu.Trigger asChild>
         <div
           ref={scrollRef}
           role="grid"
           aria-rowcount={totalDisplayRows + 1}
-          aria-colcount={columns.length + 1}
+          aria-colcount={visibleColCount + 1}
           tabIndex={0}
           onKeyDown={handleKeyDown}
           onMouseDown={handleContainerMouseDown}
           onMouseOver={handleContainerMouseOver}
           onDoubleClick={handleContainerDoubleClick}
           onContextMenu={handleContainerContextMenu}
-          className="relative h-full w-full overflow-auto bg-background focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/50"
+          className="relative min-h-0 flex-1 w-full overflow-auto bg-background focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/50"
         >
           <div style={{ width: totalWidth, minWidth: "100%" }}>
             {/* Sticky Header with Virtualized Columns */}
@@ -926,7 +1207,7 @@ export const DataGrid = React.memo(function DataGrid({
                 type="button"
                 aria-label="Select all cells"
                 title="Select all (Cmd/Ctrl+A)"
-                onClick={() => setSelection(selectAllCells(totalDisplayRows, columns.length))}
+                onClick={() => setSelection(selectAllCells(totalDisplayRows, visibleColCount))}
                 style={{ width: ROW_NUM_COL_WIDTH, height: headerHeight }}
                 className="sticky left-0 z-30 flex shrink-0 items-center justify-center border-r border-border bg-surface text-[10px] font-semibold text-muted hover:bg-surface-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/50"
               >
@@ -935,7 +1216,7 @@ export const DataGrid = React.memo(function DataGrid({
 
               <div className="relative h-full flex-1">
                 {virtualCols.map((vCol) => {
-                  const col = columns[vCol.index];
+                  const col = visibleColumns[vCol.index];
                   const sortEntry = sorts.find((s) => s.column === col.name);
                   const left = colLayout.offsets[vCol.index];
                   const width = effectiveWidths[vCol.index];
@@ -1059,7 +1340,7 @@ export const DataGrid = React.memo(function DataGrid({
                       aria-label={`Select row ${vRow.index + 1}`}
                       onClick={(e) =>
                         setSelection((prev) =>
-                          selectEntireRow(prev, vRow.index, columns.length, isModKey(e)),
+                          selectEntireRow(prev, vRow.index, visibleColCount, isModKey(e)),
                         )
                       }
                       style={{ width: ROW_NUM_COL_WIDTH }}
@@ -1076,32 +1357,35 @@ export const DataGrid = React.memo(function DataGrid({
                         </div>
                       ) : (
                         virtualCols.map((vCol) => {
-                          const colIdx = vCol.index;
-                          const col = columns[colIdx];
-                          const baseVal = model.cells?.[colIdx] ?? NULL_VALUE;
+                          const displayColIdx = vCol.index;
+                          const realColIdx = visibleColIndices[displayColIdx];
+                          const col = columns[realColIdx];
+                          const baseVal = model.cells?.[realColIdx] ?? NULL_VALUE;
                           const patch =
                             model.kind === "existing" && model.rowKey
                               ? updatesByRow[model.rowKey]?.changes[col.name]
                               : undefined;
                           const displayVal = patch ?? baseVal;
-                          const isSelected = isCellSelected(selection, vRow.index, colIdx);
+                          const isSelected = isCellSelected(selection, vRow.index, displayColIdx);
                           const isFocused =
                             selection.focus?.row === vRow.index &&
-                            selection.focus?.col === colIdx;
+                            selection.focus?.col === displayColIdx;
                           const isEditing =
-                            editingCell?.row === vRow.index && editingCell?.col === colIdx;
+                            editingCell?.row === vRow.index && editingCell?.col === displayColIdx;
 
                           return (
                             <GridCell
-                              key={colIdx}
+                              key={col.name}
                               rowIdx={vRow.index}
-                              colIdx={colIdx}
-                              width={effectiveWidths[colIdx]}
-                              left={colLayout.offsets[colIdx]}
+                              colIdx={displayColIdx}
+                              width={effectiveWidths[displayColIdx]}
+                              left={colLayout.offsets[displayColIdx]}
                               value={displayVal}
+                              dataType={col.dataType}
                               isSelected={isSelected}
                               isFocused={isFocused}
                               isModified={patch !== undefined}
+                              isFindMatch={findMatchSet.has(`${vRow.index}:${displayColIdx}`)}
                               isEditing={isEditing}
                               editDraft={isEditing ? editingCell.draft : ""}
                               fkRefTable={col.fkRefTable}
@@ -1148,6 +1432,24 @@ export const DataGrid = React.memo(function DataGrid({
                 <PanelRight className="h-3.5 w-3.5 text-muted" />
                 Inspect Cell
               </ContextMenu.Item>
+              {onOpenRecordView && (
+                <ContextMenu.Item
+                  onSelect={() => onOpenRecordView(contextCell.row)}
+                  className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
+                >
+                  <List className="h-3.5 w-3.5 text-primary" />
+                  Open Record View
+                </ContextMenu.Item>
+              )}
+              {onShowReferencingRows && contextModel.kind === "existing" && contextModel.cells && (
+                <ContextMenu.Item
+                  onSelect={() => onShowReferencingRows(contextModel.cells!)}
+                  className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
+                >
+                  <Link2 className="h-3.5 w-3.5 text-primary" />
+                  Show Referencing Rows...
+                </ContextMenu.Item>
+              )}
               <ContextMenu.Separator className="my-1 h-px bg-border" />
             </>
           )}
@@ -1183,9 +1485,91 @@ export const DataGrid = React.memo(function DataGrid({
             </ContextMenu.Portal>
           </ContextMenu.Sub>
 
+          {onQuickFilter && contextColName && (
+            <>
+              <ContextMenu.Separator className="my-1 h-px bg-border" />
+              <ContextMenu.Sub>
+                <ContextMenu.SubTrigger className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none">
+                  <span className="flex items-center gap-2">
+                    <Filter className="h-3.5 w-3.5 text-primary" />
+                    Quick Filter ({contextColName})
+                  </span>
+                  <span className="text-[10px] text-muted">▸</span>
+                </ContextMenu.SubTrigger>
+                <ContextMenu.Portal>
+                  <ContextMenu.SubContent className="z-50 min-w-44 rounded-md border border-border bg-background p-1 text-xs shadow-lg">
+                    {!contextCellVal || contextCellVal.type === "null" ? (
+                      <>
+                        <ContextMenu.Item
+                          onSelect={() => onQuickFilter(contextColName, "NULL")}
+                          className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
+                        >
+                          IS NULL
+                        </ContextMenu.Item>
+                        <ContextMenu.Item
+                          onSelect={() => onQuickFilter(contextColName, "NOT NULL")}
+                          className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
+                        >
+                          IS NOT NULL
+                        </ContextMenu.Item>
+                      </>
+                    ) : (
+                      <>
+                        <ContextMenu.Item
+                          onSelect={() =>
+                            onQuickFilter(contextColName, `=${formatDbValue(contextCellVal)}`)
+                          }
+                          className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
+                        >
+                          Equals (= {formatDbValue(contextCellVal).slice(0, 24)})
+                        </ContextMenu.Item>
+                        <ContextMenu.Item
+                          onSelect={() =>
+                            onQuickFilter(contextColName, `!=${formatDbValue(contextCellVal)}`)
+                          }
+                          className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
+                        >
+                          Not Equals (!= {formatDbValue(contextCellVal).slice(0, 24)})
+                        </ContextMenu.Item>
+                        <ContextMenu.Item
+                          onSelect={() =>
+                            onQuickFilter(contextColName, `~${formatDbValue(contextCellVal)}`)
+                          }
+                          className="cursor-pointer rounded px-2 py-1.5 hover:bg-surface-muted"
+                        >
+                          Contains (~)
+                        </ContextMenu.Item>
+                      </>
+                    )}
+                  </ContextMenu.SubContent>
+                </ContextMenu.Portal>
+              </ContextMenu.Sub>
+            </>
+          )}
+
           {editable && (
             <>
               <ContextMenu.Separator className="my-1 h-px bg-border" />
+              {onDuplicateRow && contextModel.cells && (
+                <ContextMenu.Item
+                  onSelect={() => {
+                    const rowObj: Record<string, DbValue> = {};
+                    columns.forEach((col, ci) => {
+                      const base = contextModel.cells?.[ci] ?? NULL_VALUE;
+                      const patch =
+                        contextModel.kind === "existing" && contextModel.rowKey
+                          ? updatesByRow[contextModel.rowKey]?.changes[col.name]
+                          : undefined;
+                      rowObj[col.name] = patch ?? base;
+                    });
+                    onDuplicateRow(rowObj);
+                  }}
+                  className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
+                >
+                  <CopyPlus className="h-3.5 w-3.5 text-primary" />
+                  Duplicate Row
+                </ContextMenu.Item>
+              )}
               <ContextMenu.Item
                 onSelect={setSelectedCellsToNull}
                 className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted focus:outline-none"
@@ -1220,5 +1604,36 @@ export const DataGrid = React.memo(function DataGrid({
         </ContextMenu.Content>
       </ContextMenu.Portal>
     </ContextMenu.Root>
+
+      {selectionStats && (
+        <div className="flex items-center gap-3 border-t border-border bg-surface px-3 py-1 text-[11px] tabular-nums text-muted">
+          <span>
+            Selected: <strong className="text-foreground">{selectionStats.total.toLocaleString()}</strong> cells
+          </span>
+          {selectionStats.numericCount > 0 && (
+            <>
+              <span>
+                Sum:{" "}
+                <strong className="text-foreground">
+                  {Number(selectionStats.sum.toFixed(4)).toLocaleString()}
+                </strong>
+              </span>
+              <span>
+                Avg:{" "}
+                <strong className="text-foreground">
+                  {Number((selectionStats.sum / selectionStats.numericCount).toFixed(4)).toLocaleString()}
+                </strong>
+              </span>
+              <span>
+                Min: <strong className="text-foreground">{selectionStats.min.toLocaleString()}</strong>
+              </span>
+              <span>
+                Max: <strong className="text-foreground">{selectionStats.max.toLocaleString()}</strong>
+              </span>
+            </>
+          )}
+        </div>
+      )}
+    </div>
   );
 });

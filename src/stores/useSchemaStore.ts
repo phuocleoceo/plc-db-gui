@@ -3,9 +3,12 @@ import {
   api,
   type CachedTableMeta,
   type DatabaseInfo,
+  type RoutineDef,
   type SchemaCache,
   type SchemaInfo,
+  type TableStructure,
   type TableSummary,
+  type TriggerDef,
 } from "../lib/bindings";
 import { errorText } from "../lib/format";
 import { useConnectionStore } from "./useConnectionStore";
@@ -15,6 +18,9 @@ export interface SessionMetadata {
   databases: DatabaseInfo[];
   schemas: SchemaInfo[];
   tablesBySchema: Record<string, TableSummary[]>;
+  triggersBySchema?: Record<string, TriggerDef[]>;
+  routinesBySchema?: Record<string, RoutineDef[]>;
+  structuresByTable?: Record<string, TableStructure>;
   cache: SchemaCache | null;
   loading: boolean;
 }
@@ -28,6 +34,22 @@ interface SchemaStoreState {
     database: string | null,
     schema: string | null,
   ) => Promise<TableSummary[]>;
+  loadTriggersForSchema: (
+    sessionId: string,
+    database: string | null,
+    schema: string | null,
+  ) => Promise<TriggerDef[]>;
+  loadRoutinesForSchema: (
+    sessionId: string,
+    database: string | null,
+    schema: string | null,
+  ) => Promise<RoutineDef[]>;
+  loadTableStructureCached: (
+    sessionId: string,
+    schema: string | null,
+    table: string,
+    forceRefresh?: boolean,
+  ) => Promise<TableStructure>;
   /** Shifts a table's row estimate after a local insert / delete, without re-counting. */
   adjustRowEstimate: (sessionId: string, schema: string, table: string, delta: number) => void;
   clearSession: (sessionId: string) => void;
@@ -305,6 +327,65 @@ export const useSchemaStore = create<SchemaStoreState>((set, get) => ({
 
     inflightTables.set(inflightKey, promise);
     return promise;
+  },
+
+  loadTriggersForSchema: async (sessionId, database, schema) => {
+    const key = schema ?? database ?? "default";
+    const triggers = await api.listTriggers(sessionId, database, schema);
+    set((state) => {
+      const cur = state.bySession[sessionId];
+      if (!cur) return state;
+      return {
+        bySession: {
+          ...state.bySession,
+          [sessionId]: {
+            ...cur,
+            triggersBySchema: { ...(cur.triggersBySchema ?? {}), [key]: triggers },
+          },
+        },
+      };
+    });
+    return triggers;
+  },
+
+  loadRoutinesForSchema: async (sessionId, database, schema) => {
+    const key = schema ?? database ?? "default";
+    const routines = await api.listRoutines(sessionId, database, schema);
+    set((state) => {
+      const cur = state.bySession[sessionId];
+      if (!cur) return state;
+      return {
+        bySession: {
+          ...state.bySession,
+          [sessionId]: {
+            ...cur,
+            routinesBySchema: { ...(cur.routinesBySchema ?? {}), [key]: routines },
+          },
+        },
+      };
+    });
+    return routines;
+  },
+
+  loadTableStructureCached: async (sessionId, schema, table, forceRefresh = false) => {
+    const key = `${schema ?? ""}.${table}`;
+    const existing = get().bySession[sessionId]?.structuresByTable?.[key];
+    if (existing && !forceRefresh) return existing;
+    const structure = await api.getTableStructure(sessionId, schema, table);
+    set((state) => {
+      const cur = state.bySession[sessionId];
+      if (!cur) return state;
+      return {
+        bySession: {
+          ...state.bySession,
+          [sessionId]: {
+            ...cur,
+            structuresByTable: { ...(cur.structuresByTable ?? {}), [key]: structure },
+          },
+        },
+      };
+    });
+    return structure;
   },
 
   adjustRowEstimate: (sessionId, schema, table, delta) =>

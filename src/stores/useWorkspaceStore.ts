@@ -1,7 +1,15 @@
 import { create } from "zustand";
 import { api, type ColumnFilter } from "../lib/bindings";
 
-export type WorkspaceTabKind = "table" | "query" | "structure" | "redis" | "mongo" | "diagram";
+export type WorkspaceTabKind =
+  | "table"
+  | "query"
+  | "structure"
+  | "redis"
+  | "mongo"
+  | "diagram"
+  | "monitor"
+  | "builder";
 
 export interface WorkspaceTab {
   id: string;
@@ -80,6 +88,13 @@ interface WorkspaceState {
     schema?: string | null;
     table?: string | null;
   }) => string;
+  openMonitorTab: (params: { sessionId: string; connectionId: string; title?: string }) => string;
+  openQueryBuilderTab: (params: {
+    sessionId: string;
+    connectionId: string;
+    schema?: string | null;
+    title?: string;
+  }) => string;
   closeTab: (tabId: string) => void;
   closeOtherTabs: (tabId: string) => BatchCloseResult;
   closeTabsToLeft: (tabId: string) => BatchCloseResult;
@@ -98,6 +113,12 @@ interface WorkspaceState {
   setTabDirty: (tabId: string, dirty: boolean) => void;
   markTabSaved: (tabId: string) => void;
   updateTabSql: (tabId: string, sql: string) => void;
+  renameTableTabs: (
+    sessionId: string,
+    schema: string | null,
+    oldTable: string,
+    newTable: string,
+  ) => void;
   restoreDrafts: (sessionId: string, connectionId: string) => Promise<void>;
 }
 
@@ -389,6 +410,36 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     });
   },
 
+  openMonitorTab: ({ sessionId, connectionId, title = "Server Monitor" }) => {
+    const existing = get().tabs.find((t) => t.kind === "monitor" && t.sessionId === sessionId);
+    if (existing) {
+      set((state) => ({
+        activeTabId: existing.id,
+        lruTabIds: touchLru(state.lruTabIds, existing.id),
+      }));
+      return existing.id;
+    }
+    return get().openTab({
+      kind: "monitor",
+      title,
+      sessionId,
+      connectionId,
+      dirty: false,
+    });
+  },
+
+  openQueryBuilderTab: ({ sessionId, connectionId, schema = null, title = "Query Builder" }) => {
+    const count = get().tabs.filter((t) => t.kind === "builder").length + 1;
+    return get().openTab({
+      kind: "builder",
+      title: count > 1 ? `${title} ${count}` : title,
+      sessionId,
+      connectionId,
+      schema,
+      dirty: false,
+    });
+  },
+
   closeTab: (tabId) => {
     const closing = get().tabs.find((t) => t.id === tabId);
     if (!closing) return;
@@ -594,7 +645,69 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
 
+  renameTableTabs: (sessionId, schema, oldTable, newTable) =>
+    set((state) => ({
+      tabs: state.tabs.map((t) => {
+        if (
+          t.sessionId !== sessionId ||
+          (t.schema ?? null) !== (schema ?? null) ||
+          t.table !== oldTable
+        ) {
+          return t;
+        }
+        if (t.kind === "table") {
+          return {
+            ...t,
+            table: newTable,
+            title: schema ? `${schema}.${newTable}` : newTable,
+          };
+        }
+        if (t.kind === "structure") {
+          return {
+            ...t,
+            table: newTable,
+            title: `${newTable} (Structure)`,
+          };
+        }
+        return t;
+      }),
+    })),
+
   restoreDrafts: async (sessionId, connectionId) => {
+    // 1. Restore persisted non-query tabs (table / structure / diagram / monitor / mongo)
+    if (typeof window !== "undefined") {
+      try {
+        const raw = window.localStorage.getItem(WORKSPACE_TABS_KEY);
+        if (raw) {
+          const saved = JSON.parse(raw) as PersistedTabSnapshot[];
+          for (const snap of saved) {
+            if (snap.connectionId !== connectionId) continue;
+            if (snap.kind === "query") continue;
+            const exists = get().tabs.some(
+              (t) =>
+                t.connectionId === connectionId &&
+                t.kind === snap.kind &&
+                (t.schema ?? null) === (snap.schema ?? null) &&
+                (t.table ?? null) === (snap.table ?? null),
+            );
+            if (!exists) {
+              get().openTab({
+                kind: snap.kind,
+                title: snap.title,
+                sessionId,
+                connectionId,
+                database: snap.database ?? null,
+                schema: snap.schema ?? null,
+                table: snap.table ?? null,
+                pinned: snap.pinned,
+              });
+            }
+          }
+        }
+      } catch {
+        // ignore corrupted snapshot
+      }
+    }
     try {
       const drafts = await api.listWorkspaceDrafts();
       for (const draft of drafts) {
@@ -618,3 +731,42 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
 }));
+
+const WORKSPACE_TABS_KEY = "plc-db-gui:workspace-tabs";
+
+interface PersistedTabSnapshot {
+  kind: WorkspaceTabKind;
+  title: string;
+  connectionId: string;
+  database?: string | null;
+  schema?: string | null;
+  table?: string | null;
+  pinned?: boolean;
+}
+
+if (typeof window !== "undefined") {
+  let tabPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  useWorkspaceStore.subscribe((state, prev) => {
+    if (state.tabs === prev.tabs) return;
+    if (tabPersistTimer) clearTimeout(tabPersistTimer);
+    tabPersistTimer = setTimeout(() => {
+      try {
+        const snapshots: PersistedTabSnapshot[] = state.tabs
+          .filter((t) => !t.isPreview && t.kind !== "query")
+          .slice(0, 30)
+          .map((t) => ({
+            kind: t.kind,
+            title: t.title,
+            connectionId: t.connectionId,
+            database: t.database ?? null,
+            schema: t.schema ?? null,
+            table: t.table ?? null,
+            pinned: t.pinned,
+          }));
+        window.localStorage.setItem(WORKSPACE_TABS_KEY, JSON.stringify(snapshots));
+      } catch {
+        // ignore quota errors
+      }
+    }, 500);
+  });
+}

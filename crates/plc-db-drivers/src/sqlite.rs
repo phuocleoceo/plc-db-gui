@@ -1439,6 +1439,7 @@ mod tests {
             offset: 0,
             sorts: vec![],
             filters: vec![],
+            raw_where: None,
             include_total_count: false,
             count_mode: CountMode::None,
             keyset_cursor: None,

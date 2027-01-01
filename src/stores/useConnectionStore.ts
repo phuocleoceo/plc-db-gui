@@ -14,13 +14,22 @@ interface ConnectionState {
   activeSessions: Record<string, ActiveSessionInfo>;
   selectedSessionId: string | null;
   connectingIds: Record<string, boolean>;
+  reconnectingIds: Record<string, boolean>;
+  staleSessionIds: Record<string, boolean>;
   error: string | null;
 
   loadConnections: () => Promise<void>;
   saveConnection: (config: ConnectionConfig) => Promise<ConnectionConfig>;
   deleteConnection: (connectionId: string) => Promise<void>;
+  duplicateConnection: (conn: ConnectionConfig) => Promise<ConnectionConfig>;
+  saveFolder: (folder: ConnectionFolder) => Promise<ConnectionFolder>;
+  deleteFolder: (folderId: string) => Promise<void>;
   connect: (connectionId: string) => Promise<ActiveSessionInfo>;
   disconnect: (sessionId: string) => Promise<void>;
+  switchSessionDatabase: (sessionId: string, database: string) => Promise<ActiveSessionInfo>;
+  pingSession: (sessionId: string) => Promise<boolean>;
+  reconnectSession: (sessionId: string) => Promise<ActiveSessionInfo>;
+  markSessionStale: (sessionId: string, stale: boolean) => void;
   selectSession: (sessionId: string | null) => void;
   getSessionByConnection: (connectionId: string) => ActiveSessionInfo | undefined;
 }
@@ -31,6 +40,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   activeSessions: {},
   selectedSessionId: null,
   connectingIds: {},
+  reconnectingIds: {},
+  staleSessionIds: {},
   error: null,
 
   loadConnections: async () => {
@@ -90,6 +101,41 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     }));
   },
 
+  duplicateConnection: async (conn) => {
+    const now = new Date().toISOString();
+    return get().saveConnection({
+      ...conn,
+      id: "",
+      name: `${conn.name} (Copy)`,
+      password: null,
+      hasPassword: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+  },
+
+  saveFolder: async (folder) => {
+    const saved = await api.saveFolder(folder);
+    set((state) => {
+      const idx = state.folders.findIndex((f) => f.id === saved.id);
+      const next = [...state.folders];
+      if (idx >= 0) next[idx] = saved;
+      else next.push(saved);
+      return { folders: next };
+    });
+    return saved;
+  },
+
+  deleteFolder: async (folderId) => {
+    await api.deleteFolder(folderId);
+    set((state) => ({
+      folders: state.folders.filter((f) => f.id !== folderId),
+      connections: state.connections.map((c) =>
+        c.folderId === folderId ? { ...c, folderId: null } : c,
+      ),
+    }));
+  },
+
   connect: async (connectionId) => {
     set((state) => ({
       connectingIds: { ...state.connectingIds, [connectionId]: true },
@@ -122,14 +168,84 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     set((state) => {
       const next = { ...state.activeSessions };
       delete next[sessionId];
+      const nextStale = { ...state.staleSessionIds };
+      delete nextStale[sessionId];
       const remainingIds = Object.keys(next);
       return {
         activeSessions: next,
+        staleSessionIds: nextStale,
         selectedSessionId:
           state.selectedSessionId === sessionId ? remainingIds[0] ?? null : state.selectedSessionId,
       };
     });
   },
+
+  switchSessionDatabase: async (sessionId, database) => {
+    const updated = await api.switchSessionDatabase(sessionId, database);
+    set((state) => {
+      const nextStale = { ...state.staleSessionIds };
+      delete nextStale[sessionId];
+      return {
+        activeSessions: { ...state.activeSessions, [sessionId]: updated },
+        staleSessionIds: nextStale,
+      };
+    });
+    return updated;
+  },
+
+  pingSession: async (sessionId) => {
+    try {
+      const ok = await api.pingSession(sessionId);
+      set((state) => {
+        const nextStale = { ...state.staleSessionIds };
+        if (ok) delete nextStale[sessionId];
+        else nextStale[sessionId] = true;
+        return { staleSessionIds: nextStale };
+      });
+      return ok;
+    } catch {
+      set((state) => ({
+        staleSessionIds: { ...state.staleSessionIds, [sessionId]: true },
+      }));
+      return false;
+    }
+  },
+
+  reconnectSession: async (sessionId) => {
+    set((state) => ({
+      reconnectingIds: { ...state.reconnectingIds, [sessionId]: true },
+    }));
+    try {
+      const updated = await withHostKeyTrust(() => api.reconnectSession(sessionId));
+      set((state) => {
+        const nextRec = { ...state.reconnectingIds };
+        delete nextRec[sessionId];
+        const nextStale = { ...state.staleSessionIds };
+        delete nextStale[sessionId];
+        return {
+          reconnectingIds: nextRec,
+          staleSessionIds: nextStale,
+          activeSessions: { ...state.activeSessions, [sessionId]: updated },
+        };
+      });
+      return updated;
+    } catch (err) {
+      set((state) => {
+        const nextRec = { ...state.reconnectingIds };
+        delete nextRec[sessionId];
+        return { reconnectingIds: nextRec };
+      });
+      throw err;
+    }
+  },
+
+  markSessionStale: (sessionId, stale) =>
+    set((state) => {
+      const nextStale = { ...state.staleSessionIds };
+      if (stale) nextStale[sessionId] = true;
+      else delete nextStale[sessionId];
+      return { staleSessionIds: nextStale };
+    }),
 
   selectSession: (sessionId) => set({ selectedSessionId: sessionId }),
 

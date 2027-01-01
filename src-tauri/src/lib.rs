@@ -45,6 +45,10 @@ pub fn build_specta() -> Builder<tauri::Wry> {
         commands::connections::test_connection,
         commands::connections::connect_session,
         commands::connections::disconnect_session,
+        commands::connections::switch_session_database,
+        commands::connections::ping_session,
+        commands::connections::reconnect_session,
+        commands::connections::list_ssh_config_hosts,
         commands::connections::list_active_sessions,
         // Metadata & Schema Cache
         commands::metadata::list_databases,
@@ -79,10 +83,13 @@ pub fn build_specta() -> Builder<tauri::Wry> {
         commands::query::fetch_full_cell,
         commands::query::redis_set_key,
         commands::query::redis_delete_key,
+        commands::query::redis_select_db,
         commands::query::mongo_find_documents,
         commands::query::mongo_insert_document,
         commands::query::mongo_replace_document,
         commands::query::mongo_delete_document,
+        commands::query::mongo_run_command,
+        commands::query::search_database_data,
         // Inline Data Editing & Changeset
         commands::data_edit::preview_changeset,
         commands::data_edit::commit_changeset,
@@ -92,12 +99,20 @@ pub fn build_specta() -> Builder<tauri::Wry> {
         commands::schema::apply_ddl_statements,
         commands::schema::truncate_table,
         commands::schema::drop_table,
+        commands::schema::drop_view,
+        commands::schema::create_schema,
+        commands::schema::drop_schema,
+        commands::schema::create_database,
+        commands::schema::drop_database,
+        commands::schema::duplicate_table,
         // Streaming Import / Export / Large SQL File Runner
         commands::io::export_data,
+        commands::io::export_schema_dump,
         commands::io::preview_import,
         commands::io::import_data,
         commands::io::run_sql_file,
         commands::io::write_export_file,
+        commands::io::read_text_file,
         // History, Saved Scripts & Auto-Saved Drafts
         commands::history::list_query_history,
         commands::history::clear_query_history,
@@ -107,6 +122,20 @@ pub fn build_specta() -> Builder<tauri::Wry> {
         commands::history::list_workspace_drafts,
         commands::history::save_workspace_draft,
         commands::history::delete_workspace_draft,
+        // Audit Logs, Saved ER Diagrams & Starred History (SQLite)
+        commands::history::list_audit_logs,
+        commands::history::record_audit_log,
+        commands::history::clear_audit_logs,
+        commands::history::list_saved_diagrams,
+        commands::history::save_diagram,
+        commands::history::delete_saved_diagram,
+        commands::history::list_starred_history,
+        commands::history::toggle_starred_history,
+        // AI Assistant Proxy & Keychain API Key
+        commands::ai::save_ai_api_key,
+        commands::ai::has_ai_api_key,
+        commands::ai::delete_ai_api_key,
+        commands::ai::ai_chat_completion,
     ])
 }
 

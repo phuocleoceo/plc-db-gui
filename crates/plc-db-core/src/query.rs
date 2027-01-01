@@ -111,6 +111,10 @@ pub struct TableDataRequest {
     pub sorts: Vec<ColumnSort>,
     #[serde(default)]
     pub filters: Vec<ColumnFilter>,
+    /// Optional raw SQL WHERE predicate (without the leading `WHERE` keyword),
+    /// combined with `filters` via `AND`.
+    #[serde(default)]
+    pub raw_where: Option<String>,
     #[serde(default)]
     pub include_total_count: bool,
     #[serde(default)]

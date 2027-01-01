@@ -175,6 +175,7 @@ async fn exports_are_complete(session: &Arc<dyn DbSession>, dir: &Path) {
             custom_sql: sql.map(Into::into),
             batch_size: 300,
             include_headers: true,
+            include_ddl: false,
         };
         let done = export_streaming(
             Arc::clone(session),

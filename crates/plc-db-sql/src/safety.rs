@@ -101,6 +101,36 @@ pub fn is_read_only_statement(engine: DatabaseEngine, text: &str) -> bool {
     }
 }
 
+/// Validates a user-supplied raw SQL `WHERE` predicate (without the leading `WHERE`)
+/// to prevent stacked multi-statement injection (`; DROP TABLE ...`) or write/DDL keywords.
+pub fn validate_raw_where(raw_where: &str, dialect: SqlDialect) -> plc_db_core::DbResult<()> {
+    let trimmed = raw_where.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let probe = format!("SELECT 1 WHERE ({trimmed})");
+    let spans = split_sql_statements(&probe, dialect);
+    if spans.len() != 1 {
+        return Err(plc_db_core::DbError::QueryFailed {
+            message:
+                "Custom WHERE clause must be a single expression without ';' statement separators."
+                    .into(),
+            line: None,
+            col: None,
+            detail: None,
+        });
+    }
+    if !is_read_only_sql_statement(&spans[0].sql, dialect) {
+        return Err(plc_db_core::DbError::QueryFailed {
+            message: "Custom WHERE clause contains disallowed write or DDL keywords.".into(),
+            line: None,
+            col: None,
+            detail: None,
+        });
+    }
+    Ok(())
+}
+
 /// Redis commands that never change data or the server. A list of what is allowed:
 /// commands added by later versions or modules stay blocked until they are known.
 const REDIS_READ_COMMANDS: &[&str] = &[

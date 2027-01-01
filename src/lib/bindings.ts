@@ -125,6 +125,14 @@ export interface SshHostKeyInfo {
   publicKey: string;
 }
 
+export interface SshConfigHost {
+  alias: string;
+  hostName: string;
+  port: number;
+  user?: string | null;
+  identityFile?: string | null;
+}
+
 export interface ConnectionFolder {
   id: string;
   name: string;
@@ -337,7 +345,11 @@ export type TableAlterOp =
   | { op: "addIndex"; index: IndexDef }
   | { op: "dropIndex"; name: string }
   | { op: "addForeignKey"; fk: ForeignKeyDef }
-  | { op: "dropForeignKey"; name: string };
+  | { op: "dropForeignKey"; name: string }
+  | { op: "setPrimaryKey"; name?: string | null; columns: string[] }
+  | { op: "dropPrimaryKey"; name?: string | null }
+  | { op: "addUniqueConstraint"; constraint: UniqueConstraintDef }
+  | { op: "dropUniqueConstraint"; name: string };
 
 export interface TableAlterSpec {
   schema?: string | null;
@@ -426,6 +438,7 @@ export interface TableDataRequest {
   offset: number;
   sorts: ColumnSort[];
   filters: ColumnFilter[];
+  rawWhere?: string | null;
   includeTotalCount: boolean;
   countMode?: CountMode;
   keysetCursor?: KeysetCursor | null;
@@ -576,6 +589,23 @@ export interface ExportRequest {
   customSql?: string | null;
   batchSize: number;
   includeHeaders: boolean;
+  includeDdl?: boolean;
+}
+
+export interface SchemaDumpTable {
+  schema?: string | null;
+  name: string;
+  isView?: boolean;
+}
+
+export interface SchemaDumpRequest {
+  jobId: string;
+  sessionId: string;
+  outputPath: string;
+  tables: SchemaDumpTable[];
+  includeDdl: boolean;
+  includeData: boolean;
+  batchSize: number;
 }
 
 export interface ImportColumnMapping {
@@ -644,6 +674,65 @@ export interface WorkspaceTabDraft {
   updatedAt: string;
 }
 
+export interface AuditLogRecord {
+  id: string;
+  timestamp: string;
+  connectionName: string;
+  environment: string;
+  action: string;
+  summary: string;
+  sqlPreview: string;
+  status: string;
+  detail?: string | null;
+}
+
+export interface SavedDiagramData {
+  id: string;
+  connectionId: string;
+  name: string;
+  savedAt: string;
+  payloadJson: string;
+}
+
+export interface AiChatMessage {
+  role: string;
+  content: string;
+}
+
+export interface AiChatRequest {
+  provider: string;
+  endpoint: string;
+  model: string;
+  messages: AiChatMessage[];
+  apiKeyOverride?: string | null;
+}
+
+export interface AiChatResponse {
+  content: string;
+}
+
+export interface GlobalDataSearchRequest {
+  sessionId: string;
+  executionId: string;
+  schema?: string | null;
+  query: string;
+  maxTables?: number | null;
+  maxHitsPerTable?: number | null;
+}
+
+export interface GlobalDataSearchHit {
+  schema?: string | null;
+  table: string;
+  column: string;
+  matchedValue: string;
+  matchCount: number;
+}
+
+export type GlobalSearchEvent =
+  | { event: "progress"; data: { scanned: number; total: number; table: string } }
+  | { event: "hit"; data: GlobalDataSearchHit }
+  | { event: "done"; data: { scanned: number; hits: number; cancelled: boolean } };
+
 export interface RedisKeyInfo {
   key: string;
   keyType: RedisKeyType;
@@ -685,6 +774,7 @@ export interface MongoQueryRequest {
   collection: string;
   filterJson?: string | null;
   sortJson?: string | null;
+  projectionJson?: string | null;
   limit: number;
   skip: number;
   /** Count matches too (default true); pass false when paging the same query. */
@@ -721,6 +811,12 @@ export const api = {
     invoke<ActiveSessionInfo>("connect_session", { connectionId }),
   disconnectSession: (sessionId: string) =>
     invoke<void>("disconnect_session", { sessionId }),
+  switchSessionDatabase: (sessionId: string, database: string) =>
+    invoke<ActiveSessionInfo>("switch_session_database", { sessionId, database }),
+  pingSession: (sessionId: string) => invoke<boolean>("ping_session", { sessionId }),
+  reconnectSession: (sessionId: string) =>
+    invoke<ActiveSessionInfo>("reconnect_session", { sessionId }),
+  listSshConfigHosts: () => invoke<SshConfigHost[]>("list_ssh_config_hosts"),
   listActiveSessions: () => invoke<ActiveSessionInfo[]>("list_active_sessions"),
 
   // Metadata
@@ -793,6 +889,7 @@ export const api = {
     filters: ColumnFilter[],
     exact: boolean,
     timeoutMs = 3000,
+    rawWhere?: string | null,
   ) =>
     invoke<TableCountResult>("count_table_rows", {
       sessionId,
@@ -801,6 +898,7 @@ export const api = {
       filters,
       exact,
       timeoutMs,
+      rawWhere: rawWhere ?? null,
     }),
   validateFilterExpression: (expression: string) =>
     invoke<FilterValidationResult>("validate_filter_expression", { expression }),
@@ -851,12 +949,41 @@ export const api = {
     invoke<void>("truncate_table", { sessionId, schema, table }),
   dropTable: (sessionId: string, schema: string | null, table: string) =>
     invoke<void>("drop_table", { sessionId, schema, table }),
+  dropView: (sessionId: string, schema: string | null, name: string, materialized = false) =>
+    invoke<void>("drop_view", { sessionId, schema, name, materialized }),
+  createSchema: (sessionId: string, name: string) =>
+    invoke<void>("create_schema", { sessionId, name }),
+  dropSchema: (sessionId: string, name: string) =>
+    invoke<void>("drop_schema", { sessionId, name }),
+  createDatabase: (sessionId: string, name: string) =>
+    invoke<void>("create_database", { sessionId, name }),
+  dropDatabase: (sessionId: string, name: string) =>
+    invoke<void>("drop_database", { sessionId, name }),
+  duplicateTable: (
+    sessionId: string,
+    schema: string | null,
+    sourceTable: string,
+    targetTable: string,
+    includeData: boolean,
+  ) =>
+    invoke<void>("duplicate_table", {
+      sessionId,
+      schema,
+      sourceTable,
+      targetTable,
+      includeData,
+    }),
 
   // Streaming I/O
   exportData: (request: ExportRequest, onProgress: (evt: IoProgressEvent) => void) => {
     const channel = new Channel<IoProgressEvent>();
     channel.onmessage = onProgress;
     return invoke<IoProgressEvent>("export_data", { request, onProgress: channel });
+  },
+  exportSchemaDump: (request: SchemaDumpRequest, onProgress: (evt: IoProgressEvent) => void) => {
+    const channel = new Channel<IoProgressEvent>();
+    channel.onmessage = onProgress;
+    return invoke<IoProgressEvent>("export_schema_dump", { request, onProgress: channel });
   },
   previewImport: (filePath: string, format: ImportFormat, maxRows = 20) =>
     invoke<ImportPreview>("preview_import", { filePath, format, maxRows }),
@@ -872,6 +999,7 @@ export const api = {
   },
   writeExportFile: (outputPath: string, content: string, isBase64 = false) =>
     invoke<void>("write_export_file", { outputPath, content, isBase64 }),
+  readTextFile: (filePath: string) => invoke<string>("read_text_file", { filePath }),
 
   // Redis & MongoDB
   redisScanKeyTree: (sessionId: string, pattern = "*", count = 500) =>
@@ -886,6 +1014,8 @@ export const api = {
   ) => invoke<void>("redis_set_key", { sessionId, key, value, ttlSeconds: ttlSeconds ?? null }),
   redisDeleteKey: (sessionId: string, key: string) =>
     invoke<number>("redis_delete_key", { sessionId, key }),
+  redisSelectDb: (sessionId: string, dbIndex: number) =>
+    invoke<void>("redis_select_db", { sessionId, dbIndex }),
   mongoListCollections: (sessionId: string, database: string) =>
     invoke<MongoCollectionInfo[]>("mongo_list_collections", { sessionId, database }),
   mongoFindDocuments: (sessionId: string, request: MongoQueryRequest) =>
@@ -917,6 +1047,16 @@ export const api = {
     collection: string,
     idJson: string,
   ) => invoke<number>("mongo_delete_document", { sessionId, database, collection, idJson }),
+  mongoRunCommand: (sessionId: string, database: string, commandJson: string) =>
+    invoke<string>("mongo_run_command", { sessionId, database, commandJson }),
+  searchDatabaseData: (
+    request: GlobalDataSearchRequest,
+    onEvent: (event: GlobalSearchEvent) => void,
+  ) => {
+    const channel = new Channel<GlobalSearchEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>("search_database_data", { request, onEvent: channel });
+  },
 
   // History, Scripts & Drafts
   listQueryHistory: (search?: string | null, connectionId?: string | null, limit = 200) =>
@@ -933,4 +1073,23 @@ export const api = {
   saveWorkspaceDraft: (draft: WorkspaceTabDraft) =>
     invoke<void>("save_workspace_draft", { draft }),
   deleteWorkspaceDraft: (tabId: string) => invoke<void>("delete_workspace_draft", { tabId }),
+
+  // Audit Logs, Saved ER Diagrams & Starred History (SQLite)
+  listAuditLogs: (limit = 500) => invoke<AuditLogRecord[]>("list_audit_logs", { limit }),
+  recordAuditLog: (entry: AuditLogRecord) => invoke<AuditLogRecord>("record_audit_log", { entry }),
+  clearAuditLogs: () => invoke<void>("clear_audit_logs"),
+  listSavedDiagrams: (connectionId?: string | null) =>
+    invoke<SavedDiagramData[]>("list_saved_diagrams", { connectionId: connectionId ?? null }),
+  saveDiagram: (diagram: SavedDiagramData) => invoke<SavedDiagramData>("save_diagram", { diagram }),
+  deleteSavedDiagram: (diagramId: string) => invoke<void>("delete_saved_diagram", { diagramId }),
+  listStarredHistory: () => invoke<string[]>("list_starred_history"),
+  toggleStarredHistory: (historyId: string, starred: boolean) =>
+    invoke<void>("toggle_starred_history", { historyId, starred }),
+
+  // AI Assistant Proxy & Keychain API Key
+  saveAiApiKey: (apiKey: string) => invoke<void>("save_ai_api_key", { apiKey }),
+  hasAiApiKey: () => invoke<boolean>("has_ai_api_key"),
+  deleteAiApiKey: () => invoke<void>("delete_ai_api_key"),
+  aiChatCompletion: (request: AiChatRequest) =>
+    invoke<AiChatResponse>("ai_chat_completion", { request }),
 };

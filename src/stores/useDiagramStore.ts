@@ -29,6 +29,47 @@ export interface AddRelatedResult {
   totalRelated: number;
 }
 
+export interface SavedDiagramRecord {
+  id: string;
+  connectionId: string;
+  name: string;
+  savedAt: string;
+  tables: TableRef[];
+  manualPositions: Positions;
+  options: DiagramDisplayOptions;
+}
+
+const LEGACY_SAVED_DIAGRAMS_KEY = "plc-db-gui:saved-diagrams";
+
+interface SavedDiagramPayload {
+  tables: TableRef[];
+  manualPositions: Positions;
+  options: DiagramDisplayOptions;
+}
+
+function parseSavedDiagramData(row: {
+  id: string;
+  connectionId: string;
+  name: string;
+  savedAt: string;
+  payloadJson: string;
+}): SavedDiagramRecord | null {
+  try {
+    const payload = JSON.parse(row.payloadJson) as Partial<SavedDiagramPayload>;
+    return {
+      id: row.id,
+      connectionId: row.connectionId,
+      name: row.name,
+      savedAt: row.savedAt,
+      tables: Array.isArray(payload.tables) ? payload.tables : [],
+      manualPositions: payload.manualPositions ?? {},
+      options: { ...DEFAULT_OPTIONS, ...(payload.options ?? {}) },
+    };
+  } catch {
+    return null;
+  }
+}
+
 const DEFAULT_OPTIONS: DiagramDisplayOptions = {
   showTypes: true,
   showComments: true,
@@ -68,6 +109,7 @@ async function mapWithConcurrency<T, R>(
 
 interface DiagramStoreState {
   byTab: Record<string, DiagramTabState>;
+  savedDiagrams: SavedDiagramRecord[];
 
   ensureTab: (tabId: string) => void;
   addTables: (
@@ -88,11 +130,16 @@ interface DiagramStoreState {
   selectTable: (tabId: string, tableId: string | null) => void;
   resetLayout: (tabId: string) => void;
   setOptions: (tabId: string, partial: Partial<DiagramDisplayOptions>) => void;
+  loadSavedDiagrams: () => Promise<void>;
+  saveDiagram: (tabId: string, connectionId: string, name: string) => SavedDiagramRecord | null;
+  loadSavedDiagram: (tabId: string, sessionId: string, savedId: string) => Promise<void>;
+  deleteSavedDiagram: (savedId: string) => void;
   discardTab: (tabId: string) => void;
 }
 
 export const useDiagramStore = create<DiagramStoreState>((set, get) => ({
   byTab: {},
+  savedDiagrams: [],
 
   ensureTab: (tabId) => {
     if (get().byTab[tabId]) return;
@@ -459,6 +506,122 @@ export const useDiagramStore = create<DiagramStoreState>((set, get) => ({
         },
       };
     });
+  },
+
+  loadSavedDiagrams: async () => {
+    try {
+      // One-time migration from legacy localStorage into SQLite LocalStore
+      if (typeof window !== "undefined") {
+        const legacyRaw = window.localStorage.getItem(LEGACY_SAVED_DIAGRAMS_KEY);
+        if (legacyRaw) {
+          try {
+            const legacy = JSON.parse(legacyRaw) as SavedDiagramRecord[];
+            if (Array.isArray(legacy)) {
+              for (const rec of legacy) {
+                await api
+                  .saveDiagram({
+                    id: rec.id,
+                    connectionId: rec.connectionId,
+                    name: rec.name,
+                    savedAt: rec.savedAt || new Date().toISOString(),
+                    payloadJson: JSON.stringify({
+                      tables: rec.tables ?? [],
+                      manualPositions: rec.manualPositions ?? {},
+                      options: rec.options ?? DEFAULT_OPTIONS,
+                    }),
+                  })
+                  .catch(() => undefined);
+              }
+            }
+          } catch {
+            // ignore malformed legacy data
+          }
+          window.localStorage.removeItem(LEGACY_SAVED_DIAGRAMS_KEY);
+        }
+      }
+
+      const rows = await api.listSavedDiagrams(null);
+      const parsed = rows
+        .map(parseSavedDiagramData)
+        .filter((d): d is SavedDiagramRecord => Boolean(d));
+      set({ savedDiagrams: parsed });
+    } catch {
+      // leave empty when running outside Tauri runtime
+    }
+  },
+
+  saveDiagram: (tabId, connectionId, name) => {
+    const cur = get().byTab[tabId];
+    if (!cur || cur.tableOrder.length === 0) return null;
+    const tables: TableRef[] = cur.tableOrder
+      .map((id) => cur.structures[id])
+      .filter((s): s is TableStructure => Boolean(s))
+      .map((s) => ({ schema: s.schema ?? null, name: s.name }));
+    const trimmed = name.trim() || "Untitled Diagram";
+    const existing = get().savedDiagrams.find(
+      (d) => d.connectionId === connectionId && d.name.toLowerCase() === trimmed.toLowerCase(),
+    );
+    const record: SavedDiagramRecord = {
+      id: existing?.id ?? `diag-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      connectionId,
+      name: trimmed,
+      savedAt: new Date().toISOString(),
+      tables,
+      manualPositions: { ...cur.manualPositions },
+      options: { ...cur.options },
+    };
+    const nextList = [record, ...get().savedDiagrams.filter((d) => d.id !== record.id)];
+    set({ savedDiagrams: nextList });
+    void api
+      .saveDiagram({
+        id: record.id,
+        connectionId: record.connectionId,
+        name: record.name,
+        savedAt: record.savedAt,
+        payloadJson: JSON.stringify({
+          tables: record.tables,
+          manualPositions: record.manualPositions,
+          options: record.options,
+        }),
+      })
+      .catch(() => undefined);
+    return record;
+  },
+
+  loadSavedDiagram: async (tabId, sessionId, savedId) => {
+    const record = get().savedDiagrams.find((d) => d.id === savedId);
+    if (!record) return;
+    set((state) => ({
+      byTab: {
+        ...state.byTab,
+        [tabId]: {
+          ...createEmptyTabState(),
+          options: { ...record.options },
+        },
+      },
+    }));
+    await get().addTables(tabId, sessionId, record.tables, null);
+    set((state) => {
+      const prev = state.byTab[tabId];
+      if (!prev) return state;
+      return {
+        byTab: {
+          ...state.byTab,
+          [tabId]: {
+            ...prev,
+            manualPositions: { ...record.manualPositions },
+            options: { ...record.options },
+            fitVersion: prev.fitVersion + 1,
+          },
+        },
+      };
+    });
+  },
+
+  deleteSavedDiagram: (savedId) => {
+    const nextList = get().savedDiagrams.filter((d) => d.id !== savedId);
+    set({ savedDiagrams: nextList });
+    void api.deleteSavedDiagram(savedId).catch(() => undefined);
   },
 
   discardTab: (tabId) => {

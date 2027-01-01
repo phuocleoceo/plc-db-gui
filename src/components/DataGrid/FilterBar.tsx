@@ -11,8 +11,10 @@ interface FilterBarProps {
   filters: ColumnFilter[];
   /** Filters currently applied to the table query; used to auto-refresh when removing an active filter. */
   appliedFilters?: ColumnFilter[];
+  rawWhere?: string;
+  onRawWhereChange?: (next: string) => void;
   onChange: (filters: ColumnFilter[]) => void;
-  onApply: (overrideFilters?: ColumnFilter[]) => void;
+  onApply: (overrideFilters?: ColumnFilter[], overrideRawWhere?: string) => void;
 }
 
 interface FilterError {
@@ -139,9 +141,12 @@ export function FilterBar({
   columns,
   filters,
   appliedFilters,
+  rawWhere = "",
+  onRawWhereChange,
   onChange,
   onApply,
 }: FilterBarProps) {
+  const [showRawWhere, setShowRawWhere] = useState(() => rawWhere.trim().length > 0);
   // Tracks columns explicitly added via the select box (including ones whose input is still empty)
   const [selectedColumns, setSelectedColumns] = useState<string[]>(() =>
     filters.map((f) => f.column),
@@ -313,21 +318,23 @@ export function FilterBar({
   };
 
   const clearAllFilters = () => {
-    const hadApplied = appliedFilters
-      ? appliedFilters.some((f) => f.expression.trim() !== "")
-      : filters.some((f) => f.expression.trim() !== "");
+    const hadApplied =
+      (appliedFilters
+        ? appliedFilters.some((f) => f.expression.trim() !== "")
+        : filters.some((f) => f.expression.trim() !== "")) || rawWhere.trim().length > 0;
     setSelectedColumns([]);
     setFocusedColumn(null);
     onChange([]);
+    onRawWhereChange?.("");
     if (hadApplied) {
-      onApply([]);
+      onApply([], "");
     }
   };
 
   const tryApply = () => {
     // U-24: Never apply malformed filters
     if (hasErrors) return;
-    onApply(filters);
+    onApply(filters, rawWhere);
   };
 
   const applySyntaxTemplate = (template: string) => {
@@ -344,7 +351,7 @@ export function FilterBar({
     pendingFocusColRef.current = targetCol;
   };
 
-  const activeFilterCount = filters.length;
+  const activeFilterCount = filters.length + (rawWhere.trim() ? 1 : 0);
   const hasAnyRendered = displayedColumns.length > 0 || activeFilterCount > 0;
 
   return (
@@ -560,6 +567,16 @@ export function FilterBar({
         )}
 
         <div className="ml-auto flex shrink-0 items-center gap-1">
+          {onRawWhereChange && (
+            <Button
+              variant={showRawWhere || rawWhere.trim() ? "outline" : "ghost"}
+              size="xs"
+              onClick={() => setShowRawWhere((v) => !v)}
+              title="Toggle custom SQL WHERE expression (supports OR, parentheses, functions)"
+            >
+              WHERE…
+            </Button>
+          )}
           {hasAnyRendered && (
             <Button variant="ghost" size="xs" onClick={clearAllFilters}>
               Clear{activeFilterCount > 0 ? ` (${activeFilterCount})` : ""}
@@ -576,6 +593,38 @@ export function FilterBar({
           </Button>
         </div>
       </div>
+
+      {/* Optional Raw SQL WHERE clause (supports OR / complex expressions) */}
+      {onRawWhereChange && (showRawWhere || rawWhere.trim().length > 0) && (
+        <div className="flex items-center gap-2 border-t border-border/60 bg-background/50 px-2.5 py-1">
+          <span className="shrink-0 font-mono text-[10px] font-semibold uppercase text-primary">
+            WHERE
+          </span>
+          <input
+            value={rawWhere}
+            onChange={(e) => onRawWhereChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") tryApply();
+            }}
+            placeholder="Custom SQL condition (e.g. status = 'active' OR priority > 3)"
+            aria-label="Custom SQL WHERE clause"
+            className="h-6 flex-1 rounded border border-border bg-input px-2 font-mono text-[11px] text-foreground placeholder:text-muted focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary/40"
+          />
+          {rawWhere.trim() && (
+            <button
+              type="button"
+              onClick={() => {
+                onRawWhereChange("");
+                onApply(filters, "");
+              }}
+              aria-label="Clear custom WHERE clause"
+              className="rounded p-1 text-muted hover:bg-surface-muted hover:text-foreground"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Inline filter validation error banner (U-24) */}
       {firstErrorEntry && (

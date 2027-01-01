@@ -2,6 +2,8 @@ import type { Completion, CompletionContext } from "@codemirror/autocomplete";
 import type { CachedTableMeta, DatabaseEngine, SchemaCache } from "../../lib/bindings";
 import { quoteIdent } from "../../lib/format";
 import { findStatementAtCursor } from "../../lib/sqlSplit";
+import type { SqlSnippet } from "../../stores/useUiStore";
+import { buildSnippetCompletions } from "./sqlSnippets";
 
 export interface PrecomputedCompletions {
   version: number;
@@ -321,11 +323,19 @@ function resolveColumnsForTarget(
 export function buildSchemaCompletionSource(
   index: PrecomputedCompletions | null,
   engine: DatabaseEngine,
+  customSnippets: SqlSnippet[] = [],
 ) {
+  const snippetOptions = buildSnippetCompletions(engine, customSnippets);
   return (context: CompletionContext) => {
-    if (!index) return null;
     const word = context.matchBefore(/[\w.$"`\[\]]*/);
     if (!word || (word.from === word.to && !context.explicit)) return null;
+    if (!index) {
+      return {
+        from: word.from,
+        options: [...snippetOptions, ...SQL_KEYWORDS],
+        validFor: COMPLETION_VALID_FOR,
+      };
+    }
 
     // Scope analysis strictly to the current statement at cursor (U-10)
     const stmtSql = statementAroundCursor(context.state, context.pos, engine);
@@ -401,7 +411,13 @@ export function buildSchemaCompletionSource(
       }
       return {
         from: word.from,
-        options: [...referencedCols, ...matched, ...index.schemaOptions, ...SQL_KEYWORDS],
+        options: [
+          ...snippetOptions,
+          ...referencedCols,
+          ...matched,
+          ...index.schemaOptions,
+          ...SQL_KEYWORDS,
+        ],
         // A truncated list must be recomputed as the prefix grows; a complete one can be re-filtered.
         validFor: truncated ? undefined : COMPLETION_VALID_FOR,
       };
@@ -409,7 +425,7 @@ export function buildSchemaCompletionSource(
 
     return {
       from: word.from,
-      options: [...referencedCols, ...index.allTopOptions],
+      options: [...snippetOptions, ...referencedCols, ...index.allTopOptions],
       validFor: COMPLETION_VALID_FOR,
     };
   };

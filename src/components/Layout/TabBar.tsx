@@ -1,5 +1,6 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
+  Activity,
   ArrowLeftToLine,
   ArrowRightToLine,
   ChevronDown,
@@ -15,6 +16,7 @@ import {
   RotateCcw,
   Table2,
   Trash2,
+  Wand2,
   Wrench,
   X,
   XCircle,
@@ -57,6 +59,10 @@ function getTabIcon(kind: WorkspaceTab["kind"]) {
       return <Database className="h-3 w-3 shrink-0 text-sky-500" />;
     case "diagram":
       return <Network className="h-3 w-3 shrink-0 text-violet-500" />;
+    case "monitor":
+      return <Activity className="h-3 w-3 shrink-0 text-emerald-500" />;
+    case "builder":
+      return <Wand2 className="h-3 w-3 shrink-0 text-primary" />;
   }
 }
 

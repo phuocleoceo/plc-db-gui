@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Button, Input, ModalDialog, Select, Switch } from "../components/ui/primitives";
 import {
   api,
+  type ColumnDef,
   type ExportFormat,
   type ImportColumnMapping,
   type ImportFormat,
@@ -11,7 +12,9 @@ import {
   type IoProgressEvent,
 } from "../lib/bindings";
 import { formatBytes, errorText } from "../lib/format";
+import { inferColumnTypesFromSamples } from "../lib/sqlHelpers";
 import { useConnectionStore } from "../stores/useConnectionStore";
+import { useSchemaStore } from "../stores/useSchemaStore";
 import { useUiStore } from "../stores/useUiStore";
 
 export function ImportExportModal() {
@@ -22,13 +25,17 @@ export function ImportExportModal() {
   const [importFormat, setImportFormat] = useState<ImportFormat>("csv");
   const [filePath, setFilePath] = useState("");
   const [includeHeaders, setIncludeHeaders] = useState(true);
+  const [includeDdl, setIncludeDdl] = useState(true);
+  const [newTableName, setNewTableName] = useState("");
+  const [inferredTypes, setInferredTypes] = useState<string[]>([]);
   const [truncateBeforeImport, setTruncateBeforeImport] = useState(false);
   const [useTransaction, setUseTransaction] = useState(true);
   const [stopOnError, setStopOnError] = useState(true);
   const [confirmProduction, setConfirmProduction] = useState(false);
-  const isProd = useConnectionStore(
-    (s) => (target ? s.activeSessions[target.sessionId]?.environment : undefined) === "prod",
-  );
+  const session = useConnectionStore((s) => (target ? s.activeSessions[target.sessionId] : undefined));
+  const isProd = session?.environment === "prod";
+  const engine = session?.engine ?? "postgres";
+  const loadSessionMetadata = useSchemaStore((s) => s.loadSessionMetadata);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [mappings, setMappings] = useState<ImportColumnMapping[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
@@ -44,6 +51,8 @@ export function ImportExportModal() {
       setError(null);
       setActiveJobId(null);
       setConfirmProduction(false);
+      setNewTableName("");
+      setInferredTypes([]);
     }
   }, [target]);
 
@@ -56,7 +65,7 @@ export function ImportExportModal() {
         defaultPath: `${target.table ?? "query_export"}.${ext}`,
       });
       if (chosen) setFilePath(chosen);
-    } else if (target.mode === "import") {
+    } else if (target.mode === "import" || target.mode === "importNewTable") {
       const chosen = await openDialog({
         multiple: false,
         filters: [{ name: "Data Files", extensions: ["csv", "json", "ndjson", "jsonl", "xlsx"] }],
@@ -72,6 +81,16 @@ export function ImportExportModal() {
               ? "json"
               : "csv";
         setImportFormat(detected);
+        if (target.mode === "importNewTable" && !newTableName.trim()) {
+          const base =
+            chosen
+              .split(/[\\/]/)
+              .pop()
+              ?.replace(/\.[^.]+$/, "")
+              .replace(/[^a-zA-Z0-9_]+/g, "_")
+              .toLowerCase() || "imported_table";
+          setNewTableName(base);
+        }
         try {
           const p = await api.previewImport(chosen, detected, 20);
           setPreview(p);
@@ -82,6 +101,9 @@ export function ImportExportModal() {
               skip: false,
             })),
           );
+          if (target.mode === "importNewTable") {
+            setInferredTypes(inferColumnTypesFromSamples(p.sourceColumns, p.sampleRows, engine));
+          }
         } catch (err) {
           setError(errorText(err));
         }
@@ -116,10 +138,46 @@ export function ImportExportModal() {
             customSql: target.customSql ?? null,
             batchSize: 1000,
             includeHeaders,
+            includeDdl: exportFormat === "sqlInsert" && Boolean(target.table) && includeDdl,
           },
           setProgress,
         );
-      } else if (target.mode === "import") {
+      } else if (target.mode === "import" || target.mode === "importNewTable") {
+        let effectiveTable = target.table ?? "";
+        if (target.mode === "importNewTable") {
+          effectiveTable = newTableName.trim();
+          if (!effectiveTable) {
+            setError("Please enter a name for the new table.");
+            return;
+          }
+          const activeCols: ColumnDef[] = mappings
+            .map((m, idx) => ({ m, idx }))
+            .filter(({ m }) => !m.skip && m.targetColumn.trim().length > 0)
+            .map(({ m, idx }, ord) => ({
+              name: m.targetColumn.trim(),
+              dataType: inferredTypes[idx] || "TEXT",
+              nullable: true,
+              defaultValue: null,
+              isPrimaryKey: false,
+              isAutoIncrement: false,
+              comment: null,
+              ordinalPosition: ord + 1,
+            }));
+          if (activeCols.length === 0) {
+            setError("Select at least one column to import.");
+            return;
+          }
+          const ddlStmts = await api.previewCreateTable(target.sessionId, {
+            schema: target.schema ?? null,
+            name: effectiveTable,
+            columns: activeCols,
+            foreignKeys: [],
+            indexes: [],
+            comment: null,
+          });
+          await api.applyDdlStatements(target.sessionId, ddlStmts);
+          await loadSessionMetadata(target.sessionId, true);
+        }
         await api.importData(
           {
             jobId,
@@ -127,10 +185,10 @@ export function ImportExportModal() {
             filePath,
             format: importFormat,
             schema: target.schema ?? null,
-            targetTable: target.table ?? "",
+            targetTable: effectiveTable,
             mappings,
             batchSize: 500,
-            truncateBeforeImport,
+            truncateBeforeImport: target.mode === "import" ? truncateBeforeImport : false,
             useTransaction,
           },
           setProgress,
@@ -168,9 +226,11 @@ export function ImportExportModal() {
   const title =
     target.mode === "export"
       ? `Streaming Export — ${target.table ?? "Query Result"}`
-      : target.mode === "import"
-        ? `Streaming Import — ${target.table ?? ""}`
-        : "Run Large SQL File (Streaming)";
+      : target.mode === "importNewTable"
+        ? `Import File to New Table${target.schema ? ` (${target.schema})` : ""}`
+        : target.mode === "import"
+          ? `Streaming Import — ${target.table ?? ""}`
+          : "Run Large SQL File (Streaming)";
 
   return (
     <ModalDialog
@@ -199,11 +259,30 @@ export function ImportExportModal() {
                 ]}
               />
             </div>
-            <div className="flex items-center gap-2 pt-4">
-              <Switch checked={includeHeaders} onCheckedChange={setIncludeHeaders} />
-              <span>Include Header Row</span>
+            <div className="flex flex-col justify-end gap-1.5 pt-2">
+              <div className="flex items-center gap-2">
+                <Switch checked={includeHeaders} onCheckedChange={setIncludeHeaders} />
+                <span>Include Header Row</span>
+              </div>
+              {exportFormat === "sqlInsert" && target.table && !target.customSql && (
+                <div className="flex items-center gap-2">
+                  <Switch checked={includeDdl} onCheckedChange={setIncludeDdl} />
+                  <span>Include CREATE TABLE DDL</span>
+                </div>
+              )}
             </div>
           </div>
+        )}
+
+        {target.mode === "importNewTable" && (
+          <label className="block space-y-1">
+            <span className="font-medium text-muted">New Table Name *</span>
+            <Input
+              value={newTableName}
+              onChange={(e) => setNewTableName(e.target.value)}
+              placeholder="imported_orders"
+            />
+          </label>
         )}
 
         {/* File Picker */}
@@ -223,19 +302,21 @@ export function ImportExportModal() {
           </div>
         </label>
 
-        {target.mode === "import" && preview && (
+        {(target.mode === "import" || target.mode === "importNewTable") && preview && (
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
               <span className="font-semibold">
                 Column Mapping ({formatBytes(preview.totalFileBytes)})
               </span>
-              <div className="flex items-center gap-2">
-                <Switch
-                  checked={truncateBeforeImport}
-                  onCheckedChange={setTruncateBeforeImport}
-                />
-                <span className="text-muted">Truncate table first</span>
-              </div>
+              {target.mode === "import" && (
+                <div className="flex items-center gap-2">
+                  <Switch
+                    checked={truncateBeforeImport}
+                    onCheckedChange={setTruncateBeforeImport}
+                  />
+                  <span className="text-muted">Truncate table first</span>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-between rounded border border-border bg-background/60 px-3 py-2">
@@ -255,6 +336,7 @@ export function ImportExportModal() {
                   <tr>
                     <th className="px-2 py-1">Source Column</th>
                     <th className="px-2 py-1">Target Column</th>
+                    {target.mode === "importNewTable" && <th className="px-2 py-1">Inferred Type</th>}
                     <th className="px-2 py-1">Skip</th>
                   </tr>
                 </thead>
@@ -275,6 +357,19 @@ export function ImportExportModal() {
                           className="h-6 text-[11px]"
                         />
                       </td>
+                      {target.mode === "importNewTable" && (
+                        <td className="px-2 py-1">
+                          <Input
+                            value={inferredTypes[idx] ?? "TEXT"}
+                            onChange={(e) =>
+                              setInferredTypes((prev) =>
+                                prev.map((t, i) => (i === idx ? e.target.value : t)),
+                              )
+                            }
+                            className="h-6 w-32 text-[11px]"
+                          />
+                        </td>
+                      )}
                       <td className="px-2 py-1">
                         <Switch
                           checked={m.skip}

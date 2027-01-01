@@ -256,6 +256,133 @@ impl AppState {
             .ok_or_else(|| DbError::SessionNotFound(session_id.to_string()))
     }
 
+    /// Switches a Redis session to a new DB index (`0..=15`) by reconnecting both
+    /// `user_session` and clearing `meta_session` so metadata scans and key edits
+    /// always target the selected database (even after automatic reconnects).
+    pub async fn switch_redis_db(&self, session_id: &str, db_index: i64) -> DbResult<()> {
+        let mut next_cfg = {
+            let guard = self.sessions.read().await;
+            let entry = guard
+                .get(session_id)
+                .ok_or_else(|| DbError::SessionNotFound(session_id.to_string()))?;
+            if entry.config.engine != DatabaseEngine::Redis {
+                return Err(DbError::Unsupported {
+                    engine: entry.config.engine.display_name().into(),
+                    operation: "redis_select_db".into(),
+                });
+            }
+            entry.resolved_config.clone()
+        };
+        next_cfg.redis_db = Some(db_index);
+        let driver = self.drivers.get(DatabaseEngine::Redis)?;
+        let new_session = driver.connect(&next_cfg).await?;
+
+        let mut guard = self.sessions.write().await;
+        if let Some(entry) = guard.get_mut(session_id) {
+            entry.user_session = new_session;
+            entry.meta_session = None;
+            entry.meta_failed_at = None;
+            entry.config.redis_db = Some(db_index);
+            entry.resolved_config.redis_db = Some(db_index);
+        }
+        Ok(())
+    }
+
+    /// Switches an active SQL session to another database on the same server,
+    /// reusing the existing hydrated secrets and active SSH tunnel.
+    pub async fn switch_session_database(
+        &self,
+        session_id: &str,
+        database: &str,
+    ) -> DbResult<ConnectionConfig> {
+        let mut next_cfg = {
+            let guard = self.sessions.read().await;
+            let entry = guard
+                .get(session_id)
+                .ok_or_else(|| DbError::SessionNotFound(session_id.to_string()))?;
+            entry.resolved_config.clone()
+        };
+        next_cfg.database = Some(database.to_string());
+        let driver = self.drivers.get(next_cfg.engine)?;
+        let new_session = driver.connect(&next_cfg).await?;
+        let version = new_session.server_version().await.ok();
+
+        let mut guard = self.sessions.write().await;
+        let entry = guard
+            .get_mut(session_id)
+            .ok_or_else(|| DbError::SessionNotFound(session_id.to_string()))?;
+        entry.user_session = new_session;
+        entry.meta_session = None;
+        entry.meta_failed_at = None;
+        entry.schema_cache = None;
+        entry.schema_version = 0;
+        entry.server_version = version.or_else(|| entry.server_version.clone());
+        entry.config.database = Some(database.to_string());
+        entry.config.visible_schemas = None;
+        entry.resolved_config.database = Some(database.to_string());
+        entry.resolved_config.visible_schemas = None;
+        Ok(entry.config.clone())
+    }
+
+    /// Lightweight healthcheck for an active session (5-second timeout).
+    pub async fn ping_session(&self, session_id: &str) -> DbResult<bool> {
+        let session = self.get_session(session_id).await?;
+        match tokio::time::timeout(Duration::from_secs(5), session.server_version()).await {
+            Ok(Ok(_)) => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
+    /// Re-establishes an active session's underlying database connection (and SSH tunnel
+    /// if configured) while preserving the same `session_id` so open tabs stay intact.
+    pub async fn reconnect_session(&self, session_id: &str) -> DbResult<ConnectionConfig> {
+        let (stored_cfg, current_db, current_redis_db) = {
+            let guard = self.sessions.read().await;
+            let entry = guard
+                .get(session_id)
+                .ok_or_else(|| DbError::SessionNotFound(session_id.to_string()))?;
+            (
+                entry.config.clone(),
+                entry.config.database.clone(),
+                entry.config.redis_db,
+            )
+        };
+
+        let mut resolved = self.hydrate_secrets(stored_cfg.clone()).await?;
+        resolved.database = current_db;
+        resolved.redis_db = current_redis_db;
+
+        let mut ssh_tunnel_active = false;
+        if let Some(ssh) = resolved.ssh_tunnel.clone().filter(|s| s.enabled) {
+            self.ssh_tunnels.close_tunnel(session_id).await;
+            let remote_host = resolved.effective_host().to_string();
+            let remote_port = resolved.effective_port();
+            let handle = self
+                .ssh_tunnels
+                .open_tunnel(session_id, &ssh, &remote_host, remote_port)
+                .await?;
+            resolved.host = Some("127.0.0.1".into());
+            resolved.port = Some(handle.local_port());
+            ssh_tunnel_active = true;
+        }
+
+        let driver = self.drivers.get(resolved.engine)?;
+        let new_session = driver.connect(&resolved).await?;
+        let version = new_session.server_version().await.ok();
+
+        let mut guard = self.sessions.write().await;
+        let entry = guard
+            .get_mut(session_id)
+            .ok_or_else(|| DbError::SessionNotFound(session_id.to_string()))?;
+        entry.user_session = new_session;
+        entry.meta_session = None;
+        entry.meta_failed_at = None;
+        entry.resolved_config = resolved;
+        entry.ssh_tunnel_active = ssh_tunnel_active;
+        entry.server_version = version.or_else(|| entry.server_version.clone());
+        Ok(entry.config.clone())
+    }
+
     /// Live-updates mutable metadata (environment, color, read_only, name) on any active
     /// session matching `updated.id` so users can edit these while connected (U-28).
     pub async fn sync_connection_metadata(&self, updated: &ConnectionConfig) {

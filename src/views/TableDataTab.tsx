@@ -1,16 +1,22 @@
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   Calculator,
   ChevronLeft,
   ChevronRight,
+  Columns3,
   Download,
+  Link2,
+  List,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
+  Pin,
   Plus,
   RefreshCw,
+  Table2,
   Wrench,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import {
   CellInspector,
@@ -18,12 +24,16 @@ import {
   type InspectedCellTarget,
 } from "../components/DataGrid/CellInspector";
 import { ChangesetBar } from "../components/DataGrid/ChangesetBar";
+import {
+  RecordViewDrawer,
+  type RecordViewRowContext,
+} from "../components/DataGrid/RecordViewDrawer";
 import { TransactionControls } from "../components/Transaction/TransactionControls";
 import { DataGrid, type GridRowIdentity } from "../components/DataGrid/DataGrid";
 import { FilterBar } from "../components/DataGrid/FilterBar";
 import { VirtualKeyPicker } from "../components/DataGrid/VirtualKeyPicker";
 import { SqlPreviewModal } from "../components/Modals/SqlPreviewModal";
-import { Badge, Button, Select } from "../components/ui/primitives";
+import { Badge, Button, ModalDialog, Select } from "../components/ui/primitives";
 import {
   api,
   type ChangesetPreview,
@@ -36,12 +46,23 @@ import {
   type RowIdentityMode,
 } from "../lib/bindings";
 import { formatDbValue, formatRowCount, errorText } from "../lib/format";
+import { useT } from "../lib/i18n";
 import { useEventCallback } from "../lib/useEventCallback";
-import { useChangesetStore, type CellEdit, type RowRef } from "../stores/useChangesetStore";
+import { useAuditStore } from "../stores/useAuditStore";
+import {
+  serializePk,
+  useChangesetStore,
+  type CellEdit,
+  type RowRef,
+} from "../stores/useChangesetStore";
 import { useConnectionStore } from "../stores/useConnectionStore";
 import { useTransactionStore } from "../stores/useTransactionStore";
 import { useUiStore } from "../stores/useUiStore";
 import { useWorkspaceStore, type WorkspaceTab } from "../stores/useWorkspaceStore";
+
+const StructureTabInline = lazy(() =>
+  import("./StructureTab").then((m) => ({ default: m.StructureTab })),
+);
 
 const EMPTY_COLUMNS: QueryResult["columns"] = [];
 const EMPTY_ROWS: DbValue[][] = [];
@@ -59,6 +80,7 @@ function keysetColumnsOf(res: QueryResult | null): string[] {
 }
 
 export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDark?: boolean }) {
+  const t = useT();
   const session = useConnectionStore((s) => s.activeSessions[tab.sessionId]);
   const connection = useConnectionStore((s) =>
     s.connections.find((c) => c.id === tab.connectionId),
@@ -68,6 +90,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
   const setTabDirty = useWorkspaceStore((s) => s.setTabDirty);
   const pinTab = useWorkspaceStore((s) => s.pinTab);
 
+  const defaultPageSize = useUiStore((s) => s.defaultPageSize);
   const openImportExportModal = useUiStore((s) => s.openImportExportModal);
   const setStatusMessage = useUiStore((s) => s.setStatusMessage);
   const pushToast = useUiStore((s) => s.pushToast);
@@ -87,16 +110,34 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
   const discardTab = useChangesetStore((s) => s.discardTab);
   const toTableChangeSet = useChangesetStore((s) => s.toTableChangeSet);
 
-  const [pageSize, setPageSize] = useState(100);
+  const [viewMode, setViewMode] = useState<"data" | "structure">("data");
+  const [pageSize, setPageSize] = useState(defaultPageSize || 100);
   const [pageIndex, setPageIndex] = useState(0);
+  const [pageJumpDraft, setPageJumpDraft] = useState("1");
   const [sorts, setSorts] = useState<ColumnSort[]>([]);
   const [filters, setFilters] = useState<ColumnFilter[]>(tab.initialFilters ?? []);
   const [appliedFilters, setAppliedFilters] = useState<ColumnFilter[]>(tab.initialFilters ?? []);
+  const [rawWhere, setRawWhere] = useState("");
+  const [appliedRawWhere, setAppliedRawWhere] = useState("");
+  const [hiddenCols, setHiddenCols] = useState<ReadonlySet<string>>(new Set());
+  const [pinnedCols, setPinnedCols] = useState<string[]>([]);
+  const [colChooserSearch, setColChooserSearch] = useState("");
   const [result, setResult] = useState<QueryResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [inspected, setInspected] = useState<InspectedCellTarget | null>(null);
-  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [rightPanel, setRightPanel] = useState<"none" | "inspector" | "record">("none");
+  const [recordRowIdx, setRecordRowIdx] = useState<number>(0);
+  const [reverseFkChoices, setReverseFkChoices] = useState<
+    {
+      childSchema: string | null;
+      childTable: string;
+      fkName: string;
+      filters: ColumnFilter[];
+      summary: string;
+    }[]
+  >([]);
+  const [reverseFkOpen, setReverseFkOpen] = useState(false);
   const [previewModal, setPreviewModal] = useState<ChangesetPreview | null>(null);
   const [committing, setCommitting] = useState(false);
   /** Row whose statement failed the affected-rows guard on the last save (highlighted). */
@@ -190,7 +231,14 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
     return sorts.every((s, idx) => s.column === pkCols[idx] && s.direction === dir);
   }, [pkCols, sorts]);
 
-  const filterKey = useMemo(() => JSON.stringify(appliedFilters), [appliedFilters]);
+  const filterKey = useMemo(
+    () => JSON.stringify([appliedFilters, appliedRawWhere.trim()]),
+    [appliedFilters, appliedRawWhere],
+  );
+
+  useEffect(() => {
+    setPageJumpDraft(String(pageIndex + 1));
+  }, [pageIndex]);
 
   const fetchData = useCallback(
     async (forceRecount = false) => {
@@ -215,6 +263,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
           offset: pageIndex * pageSize,
           sorts,
           filters: appliedFilters,
+          rawWhere: appliedRawWhere.trim() || null,
           // The total is loaded after the page is shown (below). Even an estimate can be
           // slow: without table statistics it becomes a COUNT(*) of up to 3 s, for which
           // Oracle also has to log in on a separate connection first.
@@ -237,7 +286,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
           const seq = ++countSeqRef.current;
           // U-07: catalog estimate, or a bounded exact count for a filtered view
           // (estimates know nothing about filters). Never repeated on a page flip.
-          const exact = hasActiveFilters(appliedFilters);
+          const exact = hasActiveFilters(appliedFilters) || appliedRawWhere.trim().length > 0;
           setCountTimedOut(false);
           setCountingExact(exact);
           setCountPending(true);
@@ -249,6 +298,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
               appliedFilters,
               exact,
               BACKGROUND_COUNT_TIMEOUT_MS,
+              appliedRawWhere.trim() || null,
             )
             .then((countRes) => {
               if (seq !== countSeqRef.current) return;
@@ -297,6 +347,13 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
       } catch (err) {
         if (pageExecRef.current !== execId) return;
         const msg = errorText(err);
+        if (
+          /broken pipe|connection reset|connection closed|server closed|unexpected eof|lost connection|not connected|socket closed/i.test(
+            msg,
+          )
+        ) {
+          useConnectionStore.getState().markSessionStale(tab.sessionId, true);
+        }
         setError(msg);
         pushToast({ kind: "error", title: `Failed to load ${tableName}`, detail: msg });
       } finally {
@@ -317,6 +374,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
       pageSize,
       sorts,
       appliedFilters,
+      appliedRawWhere,
       setStatusMessage,
       pushToast,
     ],
@@ -369,6 +427,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
         appliedFilters,
         true,
         3000,
+        appliedRawWhere.trim() || null,
       );
       if (seq !== countSeqRef.current) return;
       if (res.timedOut) {
@@ -478,6 +537,14 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
     setError(null);
     try {
       const res = await api.commitChangeset(tab.sessionId, cs);
+      useAuditStore.getState().record({
+        connectionName: connName,
+        environment,
+        action: "CHANGESET",
+        summary: `Saved ${res.statementsExecuted} statement(s) on ${tableName} (${res.totalRowsAffected} row(s))`,
+        sqlPreview: `${counts.inserts} insert(s), ${counts.updates} update(s), ${counts.deletes} delete(s) on ${tableName}`,
+        status: "success",
+      });
       discardTab(tab.id);
       setPreviewModal(null);
       // Oracle (manual commit): the changes are applied in the session but stay
@@ -585,8 +652,173 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
   );
   const handleOpenInspector = useCallback((target: InspectedCellTarget) => {
     setInspected(target);
-    setInspectorOpen(true);
+    setRightPanel("inspector");
   }, []);
+  const handleInspectCell = useCallback((target: InspectedCellTarget) => {
+    setInspected(target);
+    setRecordRowIdx(target.rowIndex);
+  }, []);
+  const handleOpenRecordView = useCallback((displayRowIndex: number) => {
+    setRecordRowIdx(displayRowIndex);
+    setRightPanel("record");
+  }, []);
+  const handleShowReferencingRows = useEventCallback(async (rowCells: DbValue[]) => {
+    if (!result || !tableName) return;
+    try {
+      const refs = await api.listReferencingTables(tab.sessionId, tab.schema ?? null, tableName);
+      if (refs.length === 0) {
+        pushToast({
+          kind: "info",
+          title: `No referencing tables found for ${tableName}`,
+          detail: "No foreign keys in other tables reference this table.",
+        });
+        return;
+      }
+      const choices: {
+        childSchema: string | null;
+        childTable: string;
+        fkName: string;
+        filters: ColumnFilter[];
+        summary: string;
+      }[] = [];
+
+      for (const ref of refs) {
+        try {
+          const struct = await api.getTableStructure(tab.sessionId, ref.schema ?? null, ref.name);
+          const matchingFks = struct.foreignKeys.filter(
+            (fk) => fk.refTable.toLowerCase() === tableName.toLowerCase(),
+          );
+          for (const fk of matchingFks) {
+            const fkFilters: ColumnFilter[] = [];
+            fk.columns.forEach((childCol, i) => {
+              const parentCol = fk.refColumns[i];
+              if (!parentCol) return;
+              const parentIdx = result.columns.findIndex(
+                (c) => c.name.toLowerCase() === parentCol.toLowerCase(),
+              );
+              const val = parentIdx >= 0 ? rowCells[parentIdx] : undefined;
+              if (val && val.type !== "null") {
+                fkFilters.push({ column: childCol, expression: `=${formatDbValue(val)}` });
+              }
+            });
+            if (fkFilters.length > 0) {
+              choices.push({
+                childSchema: ref.schema ?? null,
+                childTable: ref.name,
+                fkName: fk.name,
+                filters: fkFilters,
+                summary: `${ref.schema ? `${ref.schema}.` : ""}${ref.name} (${fk.columns.join(", ")} → ${fk.refColumns.join(", ")})`,
+              });
+            }
+          }
+        } catch {
+          // Skip child tables whose metadata couldn't be read
+        }
+      }
+
+      if (choices.length === 0) {
+        pushToast({
+          kind: "info",
+          title: "No non-null referencing key values",
+          detail: `Found ${refs.length} child table(s), but the referenced column values on this row are NULL.`,
+        });
+        return;
+      }
+      if (choices.length === 1) {
+        const c = choices[0];
+        openTableTab({
+          sessionId: tab.sessionId,
+          connectionId: tab.connectionId,
+          schema: c.childSchema,
+          table: c.childTable,
+          initialFilters: c.filters,
+          preview: false,
+        });
+        return;
+      }
+      setReverseFkChoices(choices);
+      setReverseFkOpen(true);
+    } catch (err) {
+      pushToast({
+        kind: "error",
+        title: "Reverse FK lookup failed",
+        detail: errorText(err),
+      });
+    }
+  });
+
+  // Build RecordViewDrawer row context for the active row index
+  const recordRowContext = useMemo<RecordViewRowContext | null>(() => {
+    if (!result || rightPanel !== "record") return null;
+    const inserted = bucket?.inserts ?? [];
+    const totalDisplayRows = inserted.length + result.rows.length;
+    if (totalDisplayRows === 0) return null;
+    const clamped = Math.max(0, Math.min(recordRowIdx, totalDisplayRows - 1));
+    if (clamped < inserted.length) {
+      const ins = inserted[clamped];
+      return {
+        displayRowIndex: clamped,
+        totalDisplayRows,
+        isInserted: true,
+        clientRowId: ins.clientRowId,
+        cells: result.columns.map((c) => ins.values[c.name] ?? { type: "null" }),
+        modifiedColumns: new Set(Object.keys(ins.values)),
+      };
+    }
+    const existingIdx = clamped - inserted.length;
+    const baseCells = result.rows[existingIdx];
+    if (!baseCells) return null;
+
+    // Recompute rowKey + RowRef consistent with DataGrid
+    const mode = rowIdentity?.mode;
+    let rowKey: string | undefined;
+    let rowRef: RowRef | undefined;
+    if (mode === "primaryKey" || mode === "uniqueKey") {
+      const pk: Record<string, DbValue> = {};
+      let ok = true;
+      for (const colName of rowIdentity?.columns ?? []) {
+        const ci = result.columns.findIndex((c) => c.name === colName);
+        if (ci < 0) {
+          ok = false;
+          break;
+        }
+        pk[colName] = baseCells[ci] ?? { type: "null" };
+      }
+      if (ok && Object.keys(pk).length > 0) {
+        rowKey = serializePk(pk);
+        rowRef = { rowKey, matchValues: pk, rowLocator: null };
+      }
+    } else if (mode === "hiddenRowId" && rowIdentity?.locators?.[existingIdx]) {
+      const loc = rowIdentity.locators[existingIdx];
+      rowKey = `loc:${JSON.stringify(loc)}`;
+      rowRef = { rowKey, matchValues: {}, rowLocator: loc };
+    } else if (mode === "virtualKey" || mode === "allColumns") {
+      const matchValues: Record<string, DbValue> = {};
+      const targetCols =
+        mode === "virtualKey" && (rowIdentity?.columns.length ?? 0) > 0
+          ? rowIdentity!.columns
+          : result.columns.map((c) => c.name);
+      for (const colName of targetCols) {
+        const ci = result.columns.findIndex((c) => c.name === colName);
+        if (ci >= 0 && baseCells[ci]?.type !== "truncated") {
+          matchValues[colName] = baseCells[ci] ?? { type: "null" };
+        }
+      }
+      rowKey = `row:${existingIdx}`;
+      rowRef = { rowKey, matchValues, rowLocator: null };
+    }
+
+    const patch = rowKey ? bucket?.updatesByRow[rowKey]?.changes : undefined;
+    const cells = result.columns.map((c, ci) => patch?.[c.name] ?? baseCells[ci] ?? { type: "null" });
+    return {
+      displayRowIndex: clamped,
+      totalDisplayRows,
+      isInserted: false,
+      rowRef,
+      cells,
+      modifiedColumns: new Set(patch ? Object.keys(patch) : []),
+    };
+  }, [result, rightPanel, bucket, recordRowIdx, rowIdentity]);
   const handleGridUndo = useEventCallback(() => {
     // The pending value of the inspected cell, `undefined` when it has none.
     const pendingValue = (cell: InspectedCellTarget): DbValue | undefined => {
@@ -615,11 +847,86 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
     if (totalPendingChanges > 0) void handleCommitChangeset();
   });
 
+  const handleQuickFilter = useEventCallback((column: string, expression: string) => {
+    guardUnsavedChanges("Applying quick filter", () => {
+      const next = [...filters.filter((f) => f.column !== column), { column, expression }];
+      setFilters(next);
+      setAppliedFilters(next);
+      keysetCursorsRef.current.clear();
+      setPageIndex(0);
+    });
+  });
+
+  const handleDuplicateRow = useEventCallback((values: Record<string, DbValue>) => {
+    addInsertedRow(tab.id, values);
+    setStatusMessage(`Duplicated row into pending insert on ${tableName}`);
+  });
+
+  if (viewMode === "structure") {
+    return (
+      <div className="flex h-full flex-col bg-background">
+        <div className="flex items-center justify-between border-b border-border bg-surface px-2.5 py-1.5 text-xs">
+          <div className="flex items-center gap-1 rounded border border-border bg-background p-0.5">
+            <button
+              type="button"
+              onClick={() => setViewMode("data")}
+              className="flex items-center gap-1 rounded px-2 py-0.5 font-medium text-muted hover:bg-surface-muted hover:text-foreground"
+            >
+              <Table2 className="h-3 w-3" /> Data
+            </button>
+            <button
+              type="button"
+              className="flex items-center gap-1 rounded bg-primary px-2 py-0.5 font-medium text-primary-foreground"
+            >
+              <Wrench className="h-3 w-3" /> Structure
+            </button>
+          </div>
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() =>
+              openStructureTab({
+                sessionId: tab.sessionId,
+                connectionId: tab.connectionId,
+                schema: tab.schema ?? null,
+                table: tableName,
+              })
+            }
+          >
+            Open in Separate Tab
+          </Button>
+        </div>
+        <div className="min-h-0 flex-1">
+          <Suspense fallback={<div className="p-4 text-xs text-muted">Loading structure...</div>}>
+            <StructureTabInline tab={tab} />
+          </Suspense>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full flex-col bg-background">
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-2.5 py-1.5 text-xs">
         <div className="flex items-center gap-1.5">
+          {/* Quick inline Data / Structure switch */}
+          <div className="flex items-center rounded border border-border bg-background p-0.5">
+            <button
+              type="button"
+              className="flex items-center gap-1 rounded bg-primary px-1.5 py-0.5 text-[11px] font-medium text-primary-foreground"
+            >
+              <Table2 className="h-3 w-3" /> {t("table.data")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("structure")}
+              title="Switch to Structure view inside this tab"
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-muted hover:bg-surface-muted hover:text-foreground"
+            >
+              <Wrench className="h-3 w-3" /> {t("table.structure")}
+            </button>
+          </div>
           <Button
             variant="default"
             size="xs"
@@ -631,7 +938,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
             ) : (
               <RefreshCw className="h-3.5 w-3.5" />
             )}
-            Refresh
+            {t("table.refresh")}
           </Button>
           <TransactionControls sessionId={tab.sessionId} compact />
           {!readOnly && !identityLocked && (
@@ -647,24 +954,104 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
               }}
             >
               <Plus className="h-3.5 w-3.5" />
-              Add Row
+              {t("table.addRow")}
             </Button>
           )}
-          <Button
-            variant="ghost"
-            size="xs"
-            onClick={() =>
-              openStructureTab({
-                sessionId: tab.sessionId,
-                connectionId: tab.connectionId,
-                schema: tab.schema ?? null,
-                table: tableName,
-              })
-            }
-          >
-            <Wrench className="h-3.5 w-3.5" />
-            Structure
-          </Button>
+          {result && result.columns.length > 0 && (
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <Button
+                  variant={hiddenCols.size > 0 || pinnedCols.length > 0 ? "outline" : "ghost"}
+                  size="xs"
+                  title="Show/hide or pin columns"
+                >
+                  <Columns3 className="h-3.5 w-3.5" />
+                  Columns
+                  {hiddenCols.size > 0 && (
+                    <Badge variant="staging">
+                      {result.columns.length - hiddenCols.size}/{result.columns.length}
+                    </Badge>
+                  )}
+                </Button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  onCloseAutoFocus={(e) => e.preventDefault()}
+                  className="z-50 w-64 rounded-md border border-border bg-surface p-2 text-xs shadow-xl"
+                >
+                  <div className="mb-1.5 flex items-center gap-1">
+                    <input
+                      value={colChooserSearch}
+                      onChange={(e) => setColChooserSearch(e.target.value)}
+                      onKeyDown={(e) => e.stopPropagation()}
+                      placeholder="Filter columns..."
+                      className="h-6 flex-1 rounded border border-border bg-input px-2 text-[11px] text-foreground focus:border-primary focus:outline-none"
+                    />
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        setHiddenCols(new Set());
+                        setPinnedCols([]);
+                      }}
+                    >
+                      Reset
+                    </Button>
+                  </div>
+                  <div className="max-h-60 space-y-0.5 overflow-y-auto">
+                    {result.columns
+                      .filter((c) =>
+                        !colChooserSearch.trim()
+                          ? true
+                          : c.name.toLowerCase().includes(colChooserSearch.trim().toLowerCase()),
+                      )
+                      .map((c) => {
+                        const visible = !hiddenCols.has(c.name);
+                        const pinned = pinnedCols.includes(c.name);
+                        return (
+                          <div
+                            key={c.name}
+                            className="flex items-center justify-between gap-1 rounded px-1.5 py-1 hover:bg-surface-muted"
+                          >
+                            <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                checked={visible}
+                                onChange={(e) => {
+                                  const next = new Set(hiddenCols);
+                                  if (e.target.checked) next.delete(c.name);
+                                  else next.add(c.name);
+                                  setHiddenCols(next);
+                                }}
+                              />
+                              <span className="truncate">{c.name}</span>
+                            </label>
+                            <button
+                              type="button"
+                              title={pinned ? "Unpin column" : "Pin column to left"}
+                              onClick={() =>
+                                setPinnedCols((prev) =>
+                                  prev.includes(c.name)
+                                    ? prev.filter((x) => x !== c.name)
+                                    : [...prev, c.name],
+                                )
+                              }
+                              className={`rounded p-0.5 ${
+                                pinned
+                                  ? "bg-primary/15 text-primary"
+                                  : "text-muted hover:text-foreground"
+                              }`}
+                            >
+                              <Pin className="h-3 w-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                  </div>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          )}
           {!readOnly && canUseVirtualKey && result && (
             <VirtualKeyPicker
               columns={result.columns}
@@ -773,7 +1160,27 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
           >
             <ChevronLeft className="h-3.5 w-3.5" />
           </Button>
-          <span className="tabular-nums text-[11px] text-foreground">Page {pageIndex + 1}</span>
+          <span className="flex items-center gap-1 tabular-nums text-[11px] text-foreground">
+            <span>Page</span>
+            <input
+              type="number"
+              min={1}
+              aria-label="Go to page number"
+              value={pageJumpDraft}
+              onChange={(e) => setPageJumpDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  const target = Math.max(1, Math.floor(Number(pageJumpDraft) || 1));
+                  guardUnsavedChanges("Jumping to page", () => {
+                    keysetCursorsRef.current.clear();
+                    setPageIndex(target - 1);
+                  });
+                }
+              }}
+              onBlur={() => setPageJumpDraft(String(pageIndex + 1))}
+              className="h-5 w-11 rounded border border-border bg-input px-1 text-center text-[11px] text-foreground focus:border-primary focus:outline-none"
+            />
+          </span>
           <Button
             variant="outline"
             size="xs"
@@ -787,36 +1194,50 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
           </Button>
           <span className="h-4 w-px bg-border" />
           <Button
-            variant={inspectorOpen ? "primary" : "ghost"}
+            variant={rightPanel === "record" ? "primary" : "ghost"}
             size="xs"
-            onClick={() => setInspectorOpen((o) => !o)}
-            title={inspectorOpen ? "Hide Cell Inspector" : "Show Cell Inspector"}
-            aria-label={inspectorOpen ? "Hide Cell Inspector" : "Show Cell Inspector"}
-            aria-pressed={inspectorOpen}
+            onClick={() => setRightPanel((p) => (p === "record" ? "none" : "record"))}
+            title="Toggle Transposed Record View (vertical row editor & FK lookup)"
+            aria-pressed={rightPanel === "record"}
           >
-            {inspectorOpen ? (
+            <List className="h-3.5 w-3.5" />
+            {t("table.record")}
+          </Button>
+          <Button
+            variant={rightPanel === "inspector" ? "primary" : "ghost"}
+            size="xs"
+            onClick={() => setRightPanel((p) => (p === "inspector" ? "none" : "inspector"))}
+            title={rightPanel === "inspector" ? "Hide Cell Inspector" : "Show Cell Inspector"}
+            aria-label={rightPanel === "inspector" ? "Hide Cell Inspector" : "Show Cell Inspector"}
+            aria-pressed={rightPanel === "inspector"}
+          >
+            {rightPanel === "inspector" ? (
               <PanelRightClose className="h-3.5 w-3.5" />
             ) : (
               <PanelRightOpen className="h-3.5 w-3.5" />
             )}
-            Inspector
+            {t("table.inspector")}
           </Button>
         </div>
       </div>
 
-      {/* Excel-like Column Filter Bar with inline validation (U-24) */}
+      {/* Excel-like Column Filter Bar with inline validation & custom WHERE (U-24) */}
       {result && result.columns.length > 0 && (
         <FilterBar
           columns={result.columns}
           filters={filters}
           appliedFilters={appliedFilters}
+          rawWhere={rawWhere}
+          onRawWhereChange={setRawWhere}
           onChange={setFilters}
-          onApply={(overrideFilters) => {
+          onApply={(overrideFilters, overrideRawWhere) => {
             const nextFilters = overrideFilters ?? filters;
+            const nextRawWhere = overrideRawWhere !== undefined ? overrideRawWhere : rawWhere;
             guardUnsavedChanges("Applying filters", () => {
               keysetCursorsRef.current.clear();
               setPageIndex(0);
               setAppliedFilters(nextFilters);
+              setAppliedRawWhere(nextRawWhere);
             });
           }}
         />
@@ -837,6 +1258,8 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
               engine={engine}
               columns={result?.columns ?? EMPTY_COLUMNS}
               rows={result?.rows ?? EMPTY_ROWS}
+              hiddenColumns={hiddenCols}
+              pinnedColumns={pinnedCols}
               sorts={sorts}
               editable={!readOnly && !identityLocked}
               rowIdentity={rowIdentity}
@@ -853,49 +1276,85 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
               onRemoveInsertedRow={handleGridRemoveInsertedRow}
               onUndo={handleGridUndo}
               onSave={handleGridSave}
-              onInspectCell={setInspected}
+              onInspectCell={handleInspectCell}
               onOpenInspector={handleOpenInspector}
+              onOpenRecordView={handleOpenRecordView}
               onForeignKeyJump={handleForeignKeyJump}
+              onShowReferencingRows={handleShowReferencingRows}
+              onQuickFilter={handleQuickFilter}
+              onDuplicateRow={handleDuplicateRow}
             />
           </Panel>
 
-          {inspectorOpen && (
+          {rightPanel !== "none" && (
             <>
               <PanelResizeHandle className="w-1 bg-border hover:bg-primary/60 transition-colors" />
               <Panel id="table-inspector" order={2} defaultSize={30} minSize={20} maxSize={55}>
-                <CellInspector
-                  sessionId={tab.sessionId}
-                  schema={tab.schema ?? null}
-                  table={tableName}
-                  target={inspected}
-                  isDark={isDark}
-                  editable={
-                    !readOnly &&
-                    !identityLocked &&
-                    Boolean(inspected?.rowRef || inspected?.clientRowId)
-                  }
-                  onSaveValue={(newVal) => {
-                    if (!inspected) return;
-                    if (inspected.rowRef) {
-                      recordCellEdit(tab.id, inspected.rowRef, inspected.columnName, newVal);
-                      setInspected({ ...inspected, value: newVal });
-                    } else if (inspected.clientRowId) {
-                      updateInsertedRowCell(tab.id, inspected.clientRowId, inspected.columnName, newVal);
-                      setInspected({ ...inspected, value: newVal });
+                {rightPanel === "record" ? (
+                  <RecordViewDrawer
+                    sessionId={tab.sessionId}
+                    schema={tab.schema ?? null}
+                    columns={result?.columns ?? EMPTY_COLUMNS}
+                    row={recordRowContext}
+                    editable={!readOnly && !identityLocked}
+                    onNavigateRow={(delta) =>
+                      setRecordRowIdx((idx) =>
+                        Math.max(
+                          0,
+                          Math.min(
+                            idx + delta,
+                            (bucket?.inserts.length ?? 0) + (result?.rows.length ?? 0) - 1,
+                          ),
+                        ),
+                      )
                     }
-                  }}
-                  onClose={() => setInspectorOpen(false)}
-                />
+                    onEditField={(colName, newVal) => {
+                      if (!recordRowContext) return;
+                      if (recordRowContext.isInserted && recordRowContext.clientRowId) {
+                        updateInsertedRowCell(tab.id, recordRowContext.clientRowId, colName, newVal);
+                      } else if (recordRowContext.rowRef) {
+                        recordCellEdit(tab.id, recordRowContext.rowRef, colName, newVal);
+                      }
+                    }}
+                    onForeignKeyJump={handleForeignKeyJump}
+                    onShowReferencingRows={handleShowReferencingRows}
+                    onClose={() => setRightPanel("none")}
+                  />
+                ) : (
+                  <CellInspector
+                    sessionId={tab.sessionId}
+                    schema={tab.schema ?? null}
+                    table={tableName}
+                    target={inspected}
+                    isDark={isDark}
+                    editable={
+                      !readOnly &&
+                      !identityLocked &&
+                      Boolean(inspected?.rowRef || inspected?.clientRowId)
+                    }
+                    onSaveValue={(newVal) => {
+                      if (!inspected) return;
+                      if (inspected.rowRef) {
+                        recordCellEdit(tab.id, inspected.rowRef, inspected.columnName, newVal);
+                        setInspected({ ...inspected, value: newVal });
+                      } else if (inspected.clientRowId) {
+                        updateInsertedRowCell(tab.id, inspected.clientRowId, inspected.columnName, newVal);
+                        setInspected({ ...inspected, value: newVal });
+                      }
+                    }}
+                    onClose={() => setRightPanel("none")}
+                  />
+                )}
               </Panel>
             </>
           )}
         </PanelGroup>
 
         <CellInspectorEdgeToggle
-          open={inspectorOpen}
+          open={rightPanel !== "none"}
           hasTarget={Boolean(inspected)}
           columnName={inspected?.columnName}
-          onToggle={() => setInspectorOpen(true)}
+          onToggle={() => setRightPanel("inspector")}
         />
       </div>
 
@@ -934,6 +1393,47 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
         loading={committing}
         onConfirm={handleCommitChangeset}
       />
+      {/* Reverse FK Picker Modal */}
+      <ModalDialog
+        open={reverseFkOpen}
+        onOpenChange={setReverseFkOpen}
+        title={`Referencing Tables — ${tableName}`}
+        description="Choose a child table relationship to open filtered rows referencing this record."
+        className="max-w-lg"
+      >
+        <div className="space-y-1.5">
+          {reverseFkChoices.map((choice) => (
+            <button
+              key={`${choice.childSchema ?? ""}.${choice.childTable}.${choice.fkName}`}
+              type="button"
+              onClick={() => {
+                setReverseFkOpen(false);
+                openTableTab({
+                  sessionId: tab.sessionId,
+                  connectionId: tab.connectionId,
+                  schema: choice.childSchema,
+                  table: choice.childTable,
+                  initialFilters: choice.filters,
+                  preview: false,
+                });
+              }}
+              className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2 text-left text-xs hover:border-primary/60 hover:bg-primary/5"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <Link2 className="h-3.5 w-3.5 shrink-0 text-primary" />
+                <div className="min-w-0">
+                  <div className="truncate font-semibold text-foreground">{choice.summary}</div>
+                  <div className="truncate font-mono text-[10px] text-muted">
+                    FK: {choice.fkName} · Filter:{" "}
+                    {choice.filters.map((f) => `${f.column} ${f.expression}`).join(" AND ")}
+                  </div>
+                </div>
+              </div>
+              <Badge>Open</Badge>
+            </button>
+          ))}
+        </div>
+      </ModalDialog>
     </div>
   );
 }

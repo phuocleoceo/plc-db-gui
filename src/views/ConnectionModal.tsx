@@ -8,6 +8,7 @@ import {
   type DatabaseEngine,
   type EnvironmentTag,
   type SshAuthMethod,
+  type SshConfigHost,
   type SslMode,
 } from "../lib/bindings";
 import { useConnectionStore } from "../stores/useConnectionStore";
@@ -30,7 +31,7 @@ const ENGINES: {
   { value: "oracle", label: "Oracle", defaultPort: 1521 },
   { value: "redis", label: "Redis", defaultPort: 6379 },
   { value: "mongoDb", label: "MongoDB", defaultPort: 27017 },
-  // Not part of the released app: only offered for a connection that already uses them.
+  // Hidden by default when driver is not enabled for this build.
   { value: "duckDb", label: "DuckDB", defaultPort: null, fileBased: true, unavailable: true },
   { value: "clickHouse", label: "ClickHouse", defaultPort: 8123, unavailable: true },
 ];
@@ -99,6 +100,7 @@ export function ConnectionModal() {
   const editing = useUiStore((s) => s.editingConnection);
   const close = useUiStore((s) => s.closeConnectionModal);
   const saveConnection = useConnectionStore((s) => s.saveConnection);
+  const folders = useConnectionStore((s) => s.folders);
 
   const [form, setForm] = useState<ConnectionConfig>(createEmptyConnection());
   const [section, setSection] = useState<"general" | "ssl" | "ssh">("general");
@@ -107,6 +109,13 @@ export function ConnectionModal() {
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [sshHosts, setSshHosts] = useState<SshConfigHost[]>([]);
+
+  useEffect(() => {
+    if (open && section === "ssh" && sshHosts.length === 0) {
+      void api.listSshConfigHosts().then(setSshHosts).catch(() => setSshHosts([]));
+    }
+  }, [open, section, sshHosts.length]);
 
   useEffect(() => {
     if (open) {
@@ -164,7 +173,15 @@ export function ConnectionModal() {
   const handleBrowseFile = async () => {
     const selected = await openFileDialog({
       multiple: false,
-      filters: [{ name: "Database Files", extensions: ["db", "sqlite", "sqlite3"] }],
+      filters:
+        form.engine === "duckDb"
+          ? [
+              {
+                name: "DuckDB / Data Files",
+                extensions: ["duckdb", "ddb", "db", "parquet", "csv"],
+              },
+            ]
+          : [{ name: "Database Files", extensions: ["db", "sqlite", "sqlite3"] }],
     });
     if (typeof selected === "string") {
       setForm((prev) => ({ ...prev, filePath: selected }));
@@ -237,9 +254,9 @@ export function ConnectionModal() {
           value={uriInput}
           onChange={(e) => setUriInput(e.target.value)}
           placeholder="Paste URI (postgres://, mysql://, sqlite://, redis://, mongodb://)..."
-          className="h-6 border-0 bg-transparent px-1 text-[11px] hover:border-transparent focus:ring-0"
+          className="h-6 min-w-0 flex-1 border-0 bg-transparent px-1 text-[11px] hover:border-transparent focus:ring-0"
         />
-        <Button variant="outline" size="xs" onClick={handleParseUri}>
+        <Button variant="outline" size="xs" className="shrink-0 whitespace-nowrap" onClick={handleParseUri}>
           Parse URI
         </Button>
       </div>
@@ -350,6 +367,23 @@ export function ConnectionModal() {
               />
             </div>
           </div>
+
+          {folders.length > 0 && (
+            <div className="col-span-2 space-y-1">
+              <span className="block font-medium text-muted">Folder (Optional)</span>
+              <Select
+                aria-label="Folder"
+                value={form.folderId ?? "__none__"}
+                onValueChange={(val) =>
+                  setForm({ ...form, folderId: val === "__none__" ? null : val })
+                }
+                options={[
+                  { value: "__none__", label: "(No Folder / Root)" },
+                  ...folders.map((f) => ({ value: f.id, label: f.name })),
+                ]}
+              />
+            </div>
+          )}
 
           {isFileBased ? (
             <label className="col-span-2 space-y-1">
@@ -538,7 +572,44 @@ export function ConnectionModal() {
           </div>
 
           {ssh.enabled && (
-            <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-3">
+              {sshHosts.length > 0 && (
+                <div className="flex items-center justify-between gap-2 rounded border border-border bg-surface px-2.5 py-1.5">
+                  <span className="text-[11px] font-medium text-muted">
+                    Import from ~/.ssh/config ({sshHosts.length})
+                  </span>
+                  <Select
+                    aria-label="Import SSH host from ~/.ssh/config"
+                    size="xs"
+                    className="w-52"
+                    value="__pick__"
+                    onValueChange={(alias) => {
+                      const found = sshHosts.find((h) => h.alias === alias);
+                      if (!found) return;
+                      setForm((prev) => ({
+                        ...prev,
+                        sshTunnel: {
+                          ...(prev.sshTunnel ?? createEmptyConnection().sshTunnel!),
+                          enabled: true,
+                          host: found.hostName ?? found.alias,
+                          port: found.port ?? 22,
+                          username: found.user ?? prev.sshTunnel?.username ?? "",
+                          authMethod: found.identityFile ? "privateKey" : "agent",
+                          privateKeyPath: found.identityFile ?? null,
+                        },
+                      }));
+                    }}
+                    options={[
+                      { value: "__pick__", label: "Choose host alias..." },
+                      ...sshHosts.map((h) => ({
+                        value: h.alias,
+                        label: `${h.alias}${h.hostName && h.hostName !== h.alias ? ` (${h.hostName})` : ""}`,
+                      })),
+                    ]}
+                  />
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-3">
               <label className="space-y-1">
                 <span className="font-medium text-muted">SSH Host</span>
                 <Input
@@ -627,6 +698,7 @@ export function ConnectionModal() {
                   </label>
                 </>
               )}
+              </div>
             </div>
           )}
         </div>

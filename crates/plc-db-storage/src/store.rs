@@ -44,6 +44,32 @@ pub struct WorkspaceTabDraft {
     pub updated_at: String,
 }
 
+/// Persisted audit log record for DDL, DML, changesets, drops, truncates, and kills.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditLogRecord {
+    pub id: String,
+    pub timestamp: String,
+    pub connection_name: String,
+    pub environment: String,
+    pub action: String,
+    pub summary: String,
+    pub sql_preview: String,
+    pub status: String,
+    pub detail: Option<String>,
+}
+
+/// Persisted ER diagram layout & table list per connection.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedDiagramData {
+    pub id: String,
+    pub connection_id: String,
+    pub name: String,
+    pub saved_at: String,
+    pub payload_json: String,
+}
+
 /// Local SQLite store for connection metadata, folders, query history,
 /// saved scripts, and auto-saved workspace drafts.
 pub struct LocalStore {
@@ -148,6 +174,33 @@ impl LocalStore {
                 title TEXT NOT NULL,
                 sql TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id TEXT PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                connection_name TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                action TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                sql_preview TEXT NOT NULL,
+                status TEXT NOT NULL,
+                detail TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs (timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS saved_diagrams (
+                id TEXT PRIMARY KEY,
+                connection_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                saved_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_saved_diagrams_conn ON saved_diagrams (connection_id, saved_at DESC);
+
+            CREATE TABLE IF NOT EXISTS starred_history (
+                history_id TEXT PRIMARY KEY,
+                starred_at TEXT NOT NULL
             );
             "#,
         )
@@ -571,6 +624,225 @@ impl LocalStore {
         .map_err(|e| DbError::Storage(e.to_string()))?;
         Ok(())
     }
+
+    // -----------------------------------------------------------------------
+    // Audit Logs
+    // -----------------------------------------------------------------------
+
+    pub fn record_audit_log(&self, entry: &AuditLogRecord) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute(
+            r#"
+            INSERT INTO audit_logs
+                (id, timestamp, connection_name, environment, action, summary, sql_preview, status, detail)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "#,
+            params![
+                entry.id,
+                entry.timestamp,
+                entry.connection_name,
+                entry.environment,
+                entry.action,
+                entry.summary,
+                entry.sql_preview,
+                entry.status,
+                entry.detail,
+            ],
+        )
+        .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_audit_logs(&self, limit: u32) -> DbResult<Vec<AuditLogRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let cap = limit.clamp(1, 5_000) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, timestamp, connection_name, environment, action, summary, sql_preview, status, detail
+                 FROM audit_logs ORDER BY timestamp DESC LIMIT ?1",
+            )
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![cap], |row| {
+                Ok(AuditLogRecord {
+                    id: row.get(0)?,
+                    timestamp: row.get(1)?,
+                    connection_name: row.get(2)?,
+                    environment: row.get(3)?,
+                    action: row.get(4)?,
+                    summary: row.get(5)?,
+                    sql_preview: row.get(6)?,
+                    status: row.get(7)?,
+                    detail: row.get(8)?,
+                })
+            })
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| DbError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_audit_logs(&self) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM audit_logs", [])
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Saved ER Diagrams
+    // -----------------------------------------------------------------------
+
+    pub fn list_saved_diagrams(
+        &self,
+        connection_id: Option<&str>,
+    ) -> DbResult<Vec<SavedDiagramData>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        if let Some(cid) = connection_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, connection_id, name, saved_at, payload_json
+                     FROM saved_diagrams WHERE connection_id = ?1 ORDER BY saved_at DESC",
+                )
+                .map_err(|e| DbError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![cid], |row| {
+                    Ok(SavedDiagramData {
+                        id: row.get(0)?,
+                        connection_id: row.get(1)?,
+                        name: row.get(2)?,
+                        saved_at: row.get(3)?,
+                        payload_json: row.get(4)?,
+                    })
+                })
+                .map_err(|e| DbError::Storage(e.to_string()))?;
+            for item in rows {
+                out.push(item.map_err(|e| DbError::Storage(e.to_string()))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, connection_id, name, saved_at, payload_json
+                     FROM saved_diagrams ORDER BY saved_at DESC",
+                )
+                .map_err(|e| DbError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(SavedDiagramData {
+                        id: row.get(0)?,
+                        connection_id: row.get(1)?,
+                        name: row.get(2)?,
+                        saved_at: row.get(3)?,
+                        payload_json: row.get(4)?,
+                    })
+                })
+                .map_err(|e| DbError::Storage(e.to_string()))?;
+            for item in rows {
+                out.push(item.map_err(|e| DbError::Storage(e.to_string()))?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_saved_diagram(&self, diagram: &SavedDiagramData) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute(
+            r#"
+            INSERT INTO saved_diagrams (id, connection_id, name, saved_at, payload_json)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(id) DO UPDATE SET
+                connection_id = excluded.connection_id,
+                name = excluded.name,
+                saved_at = excluded.saved_at,
+                payload_json = excluded.payload_json
+            "#,
+            params![
+                diagram.id,
+                diagram.connection_id,
+                diagram.name,
+                diagram.saved_at,
+                diagram.payload_json,
+            ],
+        )
+        .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_saved_diagram(&self, id: &str) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM saved_diagrams WHERE id = ?1", params![id])
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Starred Query History
+    // -----------------------------------------------------------------------
+
+    pub fn list_starred_history(&self) -> DbResult<Vec<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT history_id FROM starred_history ORDER BY starred_at DESC")
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| DbError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_starred_history(
+        &self,
+        history_id: &str,
+        starred: bool,
+        starred_at: &str,
+    ) -> DbResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        if starred {
+            conn.execute(
+                "INSERT OR REPLACE INTO starred_history (history_id, starred_at) VALUES (?1, ?2)",
+                params![history_id, starred_at],
+            )
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        } else {
+            conn.execute(
+                "DELETE FROM starred_history WHERE history_id = ?1",
+                params![history_id],
+            )
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -639,6 +911,55 @@ mod tests {
             .unwrap();
         assert_eq!(newest, format!("a-{}", total - 1));
         drop(conn);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_diagrams_and_starred_history_persist_in_sqlite() {
+        let dir = std::env::temp_dir().join(format!("plc-store-extra-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = LocalStore::open_in_dir(dir.clone()).unwrap();
+
+        store
+            .record_audit_log(&AuditLogRecord {
+                id: "a1".into(),
+                timestamp: "2026-06-01T00:00:00Z".into(),
+                connection_name: "local-pg".into(),
+                environment: "dev".into(),
+                action: "DDL".into(),
+                summary: "Created table users".into(),
+                sql_preview: "CREATE TABLE users (id INT)".into(),
+                status: "success".into(),
+                detail: None,
+            })
+            .unwrap();
+        assert_eq!(store.list_audit_logs(50).unwrap().len(), 1);
+        store.clear_audit_logs().unwrap();
+        assert!(store.list_audit_logs(50).unwrap().is_empty());
+
+        store
+            .upsert_saved_diagram(&SavedDiagramData {
+                id: "d1".into(),
+                connection_id: "c1".into(),
+                name: "Core".into(),
+                saved_at: "2026-06-01T00:00:00Z".into(),
+                payload_json: "{\"tables\":[]}".into(),
+            })
+            .unwrap();
+        assert_eq!(store.list_saved_diagrams(Some("c1")).unwrap().len(), 1);
+        store.delete_saved_diagram("d1").unwrap();
+        assert!(store.list_saved_diagrams(Some("c1")).unwrap().is_empty());
+
+        store
+            .set_starred_history("h1", true, "2026-06-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(store.list_starred_history().unwrap(), vec!["h1"]);
+        store
+            .set_starred_history("h1", false, "2026-06-01T00:00:01Z")
+            .unwrap();
+        assert!(store.list_starred_history().unwrap().is_empty());
+
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
