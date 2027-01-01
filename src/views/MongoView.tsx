@@ -1,15 +1,21 @@
 import {
+  Activity,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
   CircleAlert,
   Copy,
+  Download,
   Eye,
+  KeyRound,
+  Layers,
   ListTree,
   Loader2,
   Pencil,
+  Play,
   Plus,
+  RefreshCw,
   Search,
   Table2,
   Trash2,
@@ -18,7 +24,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { JsonEditorDialog } from "../components/Json/JsonEditorDialog";
 import { JsonTreeView } from "../components/Json/JsonTreeView";
-import { Button, Input, Select } from "../components/ui/primitives";
+import { Badge, Button, Input, Select, Switch, Textarea } from "../components/ui/primitives";
 import { api } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { errorText } from "../lib/format";
@@ -65,6 +71,7 @@ export function MongoView({
   const setStatusMessage = useUiStore((s) => s.setStatusMessage);
   const pushToast = useUiStore((s) => s.pushToast);
   const requestDangerConfirm = useUiStore((s) => s.requestDangerConfirm);
+  const openImportExportModal = useUiStore((s) => s.openImportExportModal);
   const session = useConnectionStore((s) => s.activeSessions[tab.sessionId]);
   const readOnly = session?.readOnly ?? false;
 
@@ -73,14 +80,17 @@ export function MongoView({
   const database = tab.database ?? "";
   const collection = tab.table ?? "";
 
-  /** Work in a preview tab makes it permanent, so the next tree click keeps it. */
   const keepTab = () => {
     if (tab.isPreview) pinTab(tab.id);
   };
 
+  // Sub-tabs: Documents / Indexes / Aggregation / Stats
+  const [mongoTab, setMongoTab] = useState<"docs" | "indexes" | "aggregate" | "stats">("docs");
+
   // ─── Documents ─────────────────────────────────────────────────────────────
   const [filterJson, setFilterJson] = useState("{}");
   const [sortJson, setSortJson] = useState("");
+  const [projectionJson, setProjectionJson] = useState("");
   const [pageSize, setPageSize] = useState(50);
   const [page, setPage] = useState(0);
   const [viewMode, setViewMode] = useState<"tree" | "table">("tree");
@@ -89,9 +99,28 @@ export function MongoView({
   const [queryError, setQueryError] = useState<string | null>(null);
   const [editor, setEditor] = useState<EditorState | null>(null);
 
+  // Indexes state
+  const [indexes, setIndexes] = useState<JsonObject[]>([]);
+  const [indexesLoading, setIndexesLoading] = useState(false);
+  const [newIndexKeys, setNewIndexKeys] = useState('{"field": 1}');
+  const [newIndexName, setNewIndexName] = useState("");
+  const [newIndexUnique, setNewIndexUnique] = useState(false);
+
+  // Aggregation state
+  const [pipelineJson, setPipelineJson] = useState(
+    '[\n  { "$match": {} },\n  { "$limit": 20 }\n]',
+  );
+  const [aggDocs, setAggDocs] = useState<JsonValue[] | null>(null);
+  const [aggLoading, setAggLoading] = useState(false);
+  const [aggError, setAggError] = useState<string | null>(null);
+
+  // Collection stats state
+  const [collStats, setCollStats] = useState<JsonObject | null>(null);
+  const [statsLoading, setStatsLoading] = useState(false);
+
   // Inputs are read through refs: typing must not run a find + count per keystroke.
-  const queryRef = useRef({ filterJson, sortJson });
-  queryRef.current = { filterJson, sortJson };
+  const queryRef = useRef({ filterJson, sortJson, projectionJson });
+  queryRef.current = { filterJson, sortJson, projectionJson };
   const loadSeq = useRef(0);
   const [queryVersion, setQueryVersion] = useState(0);
   /** Query (collection + filter) whose total is already known: paging it skips the count. */
@@ -111,6 +140,7 @@ export function MongoView({
         collection,
         filterJson: filter,
         sortJson: queryRef.current.sortJson.trim() || null,
+        projectionJson: queryRef.current.projectionJson.trim() || null,
         limit: pageSize,
         skip: page * pageSize,
         withCount: !counted,
@@ -149,6 +179,99 @@ export function MongoView({
     countedRef.current = null; // explicit Find: refresh the total too
     setPage(0);
     setQueryVersion((v) => v + 1);
+  };
+
+  const loadIndexes = useCallback(async () => {
+    setIndexesLoading(true);
+    try {
+      const raw = await api.mongoRunCommand(
+        tab.sessionId,
+        database,
+        JSON.stringify({ listIndexes: collection }),
+      );
+      const parsed = JSON.parse(raw) as { cursor?: { firstBatch?: JsonObject[] } };
+      setIndexes(parsed.cursor?.firstBatch ?? []);
+    } catch (err) {
+      pushToast({ kind: "error", title: "Failed to load indexes", detail: errorText(err) });
+    } finally {
+      setIndexesLoading(false);
+    }
+  }, [tab.sessionId, database, collection, pushToast]);
+
+  const loadStats = useCallback(async () => {
+    setStatsLoading(true);
+    try {
+      const raw = await api.mongoRunCommand(
+        tab.sessionId,
+        database,
+        JSON.stringify({ collStats: collection }),
+      );
+      const parsed = JSON.parse(raw) as JsonObject;
+      setCollStats(parsed);
+    } catch (err) {
+      pushToast({ kind: "error", title: "Failed to load collection stats", detail: errorText(err) });
+    } finally {
+      setStatsLoading(false);
+    }
+  }, [tab.sessionId, database, collection, pushToast]);
+
+  useEffect(() => {
+    if (mongoTab === "indexes") void loadIndexes();
+    else if (mongoTab === "stats") void loadStats();
+  }, [mongoTab, loadIndexes, loadStats]);
+
+  const handleCreateIndex = async () => {
+    try {
+      const keyObj = JSON.parse(newIndexKeys) as Record<string, unknown>;
+      const indexDef: Record<string, unknown> = { key: keyObj };
+      if (newIndexName.trim()) indexDef.name = newIndexName.trim();
+      else indexDef.name = Object.keys(keyObj).join("_") + "_idx";
+      if (newIndexUnique) indexDef.unique = true;
+      await api.mongoRunCommand(
+        tab.sessionId,
+        database,
+        JSON.stringify({ createIndexes: collection, indexes: [indexDef] }),
+      );
+      pushToast({ kind: "success", title: `Created index "${String(indexDef.name)}"` });
+      setNewIndexName("");
+      await loadIndexes();
+    } catch (err) {
+      pushToast({ kind: "error", title: "Create index failed", detail: errorText(err) });
+    }
+  };
+
+  const handleDropIndex = async (indexName: string) => {
+    try {
+      await api.mongoRunCommand(
+        tab.sessionId,
+        database,
+        JSON.stringify({ dropIndexes: collection, index: indexName }),
+      );
+      pushToast({ kind: "success", title: `Dropped index "${indexName}"` });
+      await loadIndexes();
+    } catch (err) {
+      pushToast({ kind: "error", title: "Drop index failed", detail: errorText(err) });
+    }
+  };
+
+  const handleRunAggregation = async () => {
+    setAggLoading(true);
+    setAggError(null);
+    try {
+      const pipeline = JSON.parse(pipelineJson) as unknown[];
+      if (!Array.isArray(pipeline)) throw new Error("Pipeline must be a JSON array of stages.");
+      const raw = await api.mongoRunCommand(
+        tab.sessionId,
+        database,
+        JSON.stringify({ aggregate: collection, pipeline, cursor: {} }),
+      );
+      const parsed = JSON.parse(raw) as { cursor?: { firstBatch?: JsonValue[] } };
+      setAggDocs(parsed.cursor?.firstBatch ?? []);
+    } catch (err) {
+      setAggError(errorText(err));
+    } finally {
+      setAggLoading(false);
+    }
   };
 
   const totalCount = result?.totalCount ?? null;
@@ -331,104 +454,324 @@ export function MongoView({
       <div className="flex h-full flex-col">
         {/* Query bar */}
         <div className="space-y-1.5 border-b border-border bg-surface px-3 py-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="truncate font-semibold text-foreground">
               <span className="text-muted">{database}.</span>
               {collection}
             </span>
-            <div className="flex-1" />
+
             <div className="flex rounded-md border border-border p-0.5 text-[11px]">
               {(
                 [
-                  ["tree", "JSON", ListTree],
-                  ["table", "Table", Table2],
+                  ["docs", "Documents", ListTree],
+                  ["indexes", "Indexes", KeyRound],
+                  ["aggregate", "Aggregation", Layers],
+                  ["stats", "Stats", Activity],
                 ] as const
-              ).map(([m, label, Icon]) => (
+              ).map(([id, label, Icon]) => (
                 <button
-                  key={m}
+                  key={id}
                   type="button"
-                  onClick={() => setViewMode(m)}
+                  onClick={() => setMongoTab(id)}
                   className={cn(
                     "flex items-center gap-1 rounded px-2 py-0.5 font-medium",
-                    viewMode === m
+                    mongoTab === id
                       ? "bg-primary text-primary-foreground"
                       : "text-muted hover:bg-surface-muted",
                   )}
                 >
-                  <Icon className="h-3.5 w-3.5" /> {label}
+                  <Icon className="h-3 w-3" /> {label}
                 </button>
               ))}
             </div>
-            {!readOnly && (
+
+            <div className="flex-1" />
+
+            {mongoTab === "docs" && (
+              <>
+                <div className="flex rounded-md border border-border p-0.5 text-[11px]">
+                  {(
+                    [
+                      ["tree", "JSON", ListTree],
+                      ["table", "Table", Table2],
+                    ] as const
+                  ).map(([m, label, Icon]) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setViewMode(m)}
+                      className={cn(
+                        "flex items-center gap-1 rounded px-2 py-0.5 font-medium",
+                        viewMode === m
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted hover:bg-surface-muted",
+                      )}
+                    >
+                      <Icon className="h-3.5 w-3.5" /> {label}
+                    </button>
+                  ))}
+                </div>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() =>
+                    openImportExportModal({
+                      mode: "export",
+                      sessionId: tab.sessionId,
+                      schema: database,
+                      table: collection,
+                    })
+                  }
+                >
+                  <Download className="h-3.5 w-3.5" /> Export
+                </Button>
+                {!readOnly && (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() => setEditor({ kind: "insert" })}
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Insert
+                  </Button>
+                )}
+              </>
+            )}
+          </div>
+          {mongoTab === "docs" && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="w-9 shrink-0 font-medium text-muted">Filter</span>
+              <Input
+                value={filterJson}
+                onChange={(e) => {
+                  setFilterJson(e.target.value);
+                  keepTab();
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") runQuery();
+                }}
+                className="min-w-44 flex-1 font-mono"
+                placeholder='{"status": "active", "age": {"$gt": 18}}'
+                spellCheck={false}
+              />
+              <span className="shrink-0 font-medium text-muted">Project</span>
+              <Input
+                value={projectionJson}
+                onChange={(e) => {
+                  setProjectionJson(e.target.value);
+                  keepTab();
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") runQuery();
+                }}
+                className="w-40 font-mono"
+                placeholder='{"name": 1}'
+                spellCheck={false}
+              />
+              <span className="shrink-0 font-medium text-muted">Sort</span>
+              <Input
+                value={sortJson}
+                onChange={(e) => {
+                  setSortJson(e.target.value);
+                  keepTab();
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") runQuery();
+                }}
+                className="w-36 font-mono"
+                placeholder='{"_id": -1}'
+                spellCheck={false}
+              />
+              <Button
+                variant="primary"
+                size="xs"
+                onClick={runQuery}
+                disabled={loading}
+              >
+                {loading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Search className="h-3.5 w-3.5" />
+                )}
+                Find
+              </Button>
+              {(filterJson.trim() !== "{}" ||
+                sortJson.trim() !== "" ||
+                projectionJson.trim() !== "") && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  title="Reset filter, projection & sort"
+                  onClick={() => {
+                    setFilterJson("{}");
+                    setSortJson("");
+                    setProjectionJson("");
+                    queryRef.current = { filterJson: "{}", sortJson: "", projectionJson: "" };
+                    runQuery();
+                  }}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Body per sub-tab */}
+        {mongoTab === "indexes" ? (
+          <div className="min-h-0 flex-1 space-y-4 overflow-auto p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-foreground">
+                Indexes ({indexes.length})
+              </span>
               <Button
                 variant="outline"
                 size="xs"
-                onClick={() => setEditor({ kind: "insert" })}
+                disabled={indexesLoading}
+                onClick={() => void loadIndexes()}
               >
-                <Plus className="h-3.5 w-3.5" /> Insert
+                <RefreshCw className={`h-3.5 w-3.5 ${indexesLoading ? "animate-spin" : ""}`} />
+                Refresh
               </Button>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="w-9 shrink-0 font-medium text-muted">Filter</span>
-            <Input
-              value={filterJson}
-              onChange={(e) => {
-                setFilterJson(e.target.value);
-                keepTab();
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") runQuery();
-              }}
-              className="flex-1 font-mono"
-              placeholder='{"status": "active", "age": {"$gt": 18}}'
-              spellCheck={false}
-            />
-            <span className="shrink-0 font-medium text-muted">Sort</span>
-            <Input
-              value={sortJson}
-              onChange={(e) => {
-                setSortJson(e.target.value);
-                keepTab();
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") runQuery();
-              }}
-              className="w-48 font-mono"
-              placeholder='{"_id": -1}'
-              spellCheck={false}
-            />
-            <Button
-              variant="primary"
-              size="xs"
-              onClick={runQuery}
-              disabled={loading}
-            >
-              {loading ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Search className="h-3.5 w-3.5" />
-              )}
-              Find
-            </Button>
-            {(filterJson.trim() !== "{}" || sortJson.trim() !== "") && (
-              <Button
-                variant="ghost"
-                size="xs"
-                title="Reset filter & sort"
-                onClick={() => {
-                  setFilterJson("{}");
-                  setSortJson("");
-                  queryRef.current = { filterJson: "{}", sortJson: "" };
-                  runQuery();
-                }}
-              >
-                <X className="h-3.5 w-3.5" />
-              </Button>
-            )}
-          </div>
-        </div>
+            </div>
+            <table className="w-full border-collapse border border-border text-left">
+              <thead className="bg-surface text-[11px] uppercase text-muted">
+                <tr>
+                  <th className="border-b border-border px-2.5 py-1.5">Name</th>
+                  <th className="border-b border-border px-2.5 py-1.5">Keys</th>
+                  <th className="border-b border-border px-2.5 py-1.5">Unique</th>
+                  {!readOnly && <th className="border-b border-border px-2.5 py-1.5">Actions</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {indexes.map((idxObj, i) => {
+                  const name = String(idxObj.name ?? i);
+                  return (
+                    <tr key={name} className="border-b border-border/60">
+                      <td className="px-2.5 py-1.5 font-semibold">{name}</td>
+                      <td className="px-2.5 py-1.5 font-mono text-primary">
+                        {JSON.stringify(idxObj.key ?? {})}
+                      </td>
+                      <td className="px-2.5 py-1.5">
+                        {idxObj.unique ? <Badge variant="staging">UNIQUE</Badge> : "NO"}
+                      </td>
+                      {!readOnly && (
+                        <td className="px-2.5 py-1.5">
+                          {name !== "_id_" && (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              onClick={() => void handleDropIndex(name)}
+                            >
+                              <Trash2 className="h-3 w-3 text-danger" />
+                            </Button>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
 
+            {!readOnly && (
+              <div className="flex flex-wrap items-end gap-2 rounded border border-border bg-surface p-3">
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-muted">Index Keys (JSON)</span>
+                  <Input
+                    value={newIndexKeys}
+                    onChange={(e) => setNewIndexKeys(e.target.value)}
+                    placeholder='{"email": 1}'
+                    className="w-56 font-mono"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-muted">Name (optional)</span>
+                  <Input
+                    value={newIndexName}
+                    onChange={(e) => setNewIndexName(e.target.value)}
+                    placeholder="email_1"
+                    className="w-40"
+                  />
+                </label>
+                <div className="flex items-center gap-1.5 pb-1">
+                  <Switch checked={newIndexUnique} onCheckedChange={setNewIndexUnique} />
+                  <span className="text-[11px] text-muted">Unique</span>
+                </div>
+                <Button variant="primary" size="sm" onClick={() => void handleCreateIndex()}>
+                  <Plus className="h-3.5 w-3.5" /> Create Index
+                </Button>
+              </div>
+            )}
+          </div>
+        ) : mongoTab === "aggregate" ? (
+          <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-foreground">
+                Aggregation Pipeline (JSON array of stages)
+              </span>
+              <Button
+                variant="primary"
+                size="xs"
+                disabled={aggLoading}
+                onClick={() => void handleRunAggregation()}
+              >
+                {aggLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+                Run Pipeline
+              </Button>
+            </div>
+            <Textarea
+              value={pipelineJson}
+              onChange={(e) => setPipelineJson(e.target.value)}
+              rows={6}
+              className="font-mono text-xs"
+              spellCheck={false}
+            />
+            {aggError && (
+              <div className="rounded border border-danger/40 bg-danger/10 p-2 text-danger">
+                {aggError}
+              </div>
+            )}
+            {aggDocs && (
+              <div className="min-h-0 flex-1 space-y-2 overflow-auto">
+                <div className="text-[11px] text-muted">
+                  Returned {aggDocs.length} document(s)
+                </div>
+                {aggDocs.map((doc, idx) => (
+                  <div key={idx} className="rounded border border-border bg-surface p-2">
+                    <JsonTreeView value={doc} defaultExpandDepth={2} />
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : mongoTab === "stats" ? (
+          <div className="min-h-0 flex-1 space-y-3 overflow-auto p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-foreground">Collection Statistics</span>
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={statsLoading}
+                onClick={() => void loadStats()}
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${statsLoading ? "animate-spin" : ""}`} />
+                Refresh
+              </Button>
+            </div>
+            {collStats ? (
+              <div className="rounded border border-border bg-surface p-3">
+                <JsonTreeView value={collStats} defaultExpandDepth={2} />
+              </div>
+            ) : (
+              <div className="text-muted">Loading stats...</div>
+            )}
+          </div>
+        ) : (
+        <>
         {/* Results */}
         <div className="relative min-h-0 flex-1 overflow-auto">
           {queryError ? (
@@ -537,6 +880,8 @@ export function MongoView({
             </Button>
           </div>
         </div>
+        </>
+        )}
       </div>
 
       {editor && (

@@ -2,20 +2,28 @@ import {
   Command as CommandIcon,
   Database,
   FileCode2,
+  FolderKanban,
   FolderOpen,
+  Loader2,
   Lock,
   Moon,
   PanelLeftOpen,
   Plus,
+  RefreshCw,
   Rows3,
+  Search,
+  Settings,
   ShieldAlert,
+  ShieldCheck,
   Sun,
+  WifiOff,
 } from "lucide-react";
-import { lazy, memo, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { api, type ConnectionConfig } from "../../lib/bindings";
 import { cn } from "../../lib/cn";
+import { useT } from "../../lib/i18n";
 import { formatShortcut, modKeyLabel } from "../../lib/shortcuts";
 import { useChangesetStore } from "../../stores/useChangesetStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
@@ -27,14 +35,16 @@ import {
   useWorkspaceStore,
   type WorkspaceTab,
 } from "../../stores/useWorkspaceStore";
-import { TableDataTab } from "../../views/TableDataTab";
 import { ObjectTree } from "../ObjectTree/ObjectTree";
-import { Badge, Button } from "../ui/primitives";
+import { Badge, Button, Select } from "../ui/primitives";
 import { StatusBar } from "./StatusBar";
 import { TabBar } from "./TabBar";
 import { errorText } from "../../lib/format";
 
-// U-13: Lazy-load heavy CodeMirror QueryTab and secondary views so cold start remains < 800ms
+// U-13: Lazy-load heavy views so cold start remains < 800ms & main bundle stays lean
+const TableDataTab = lazy(() =>
+  import("../../views/TableDataTab").then((m) => ({ default: m.TableDataTab })),
+);
 const QueryTab = lazy(() =>
   import("../../views/QueryTab").then((m) => ({ default: m.QueryTab })),
 );
@@ -50,6 +60,12 @@ const MongoView = lazy(() =>
 const DiagramTab = lazy(() =>
   import("../../views/DiagramTab").then((m) => ({ default: m.DiagramTab })),
 );
+const ServerMonitorTab = lazy(() =>
+  import("../../views/ServerMonitorTab").then((m) => ({ default: m.ServerMonitorTab })),
+);
+const QueryBuilderTab = lazy(() =>
+  import("../../views/QueryBuilderTab").then((m) => ({ default: m.QueryBuilderTab })),
+);
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -62,7 +78,11 @@ function isEditableTarget(target: EventTarget | null): boolean {
 function renderTabBody(tab: WorkspaceTab, isDark: boolean) {
   switch (tab.kind) {
     case "table":
-      return <TableDataTab tab={tab} isDark={isDark} />;
+      return (
+        <Suspense fallback={<div className="p-4 text-xs text-muted">Loading table grid...</div>}>
+          <TableDataTab tab={tab} isDark={isDark} />
+        </Suspense>
+      );
     case "query":
       return (
         <Suspense fallback={<div className="p-4 text-xs text-muted">Loading SQL editor...</div>}>
@@ -92,6 +112,18 @@ function renderTabBody(tab: WorkspaceTab, isDark: boolean) {
       return (
         <Suspense fallback={<div className="p-4 text-xs text-muted">Loading ER diagram...</div>}>
           <DiagramTab key={tab.id} tab={tab} isDark={isDark} />
+        </Suspense>
+      );
+    case "monitor":
+      return (
+        <Suspense fallback={<div className="p-4 text-xs text-muted">Loading server monitor...</div>}>
+          <ServerMonitorTab key={tab.id} tab={tab} />
+        </Suspense>
+      );
+    case "builder":
+      return (
+        <Suspense fallback={<div className="p-4 text-xs text-muted">Loading query builder...</div>}>
+          <QueryBuilderTab key={tab.id} tab={tab} />
         </Suspense>
       );
   }
@@ -126,9 +158,14 @@ export function AppShell({ isDark }: { isDark: boolean }) {
   const connections = useConnectionStore((s) => s.connections);
   const selectedSessionId = useConnectionStore((s) => s.selectedSessionId);
   const activeSessions = useConnectionStore((s) => s.activeSessions);
+  const staleSessionIds = useConnectionStore((s) => s.staleSessionIds);
+  const reconnectingIds = useConnectionStore((s) => s.reconnectingIds);
   const connect = useConnectionStore((s) => s.connect);
+  const pingSession = useConnectionStore((s) => s.pingSession);
+  const reconnectSession = useConnectionStore((s) => s.reconnectSession);
   const selectSession = useConnectionStore((s) => s.selectSession);
   const saveConnection = useConnectionStore((s) => s.saveConnection);
+  const lastHealthPingRef = useRef<number>(0);
 
   const loadSessionMetadata = useSchemaStore((s) => s.loadSessionMetadata);
 
@@ -136,12 +173,19 @@ export function AppShell({ isDark }: { isDark: boolean }) {
   const toTableChangeSet = useChangesetStore((s) => s.toTableChangeSet);
   const discardDiagramTab = useDiagramStore((s) => s.discardTab);
 
+  const t = useT();
   const setTheme = useUiStore((s) => s.setTheme);
   const density = useUiStore((s) => s.density);
   const setDensity = useUiStore((s) => s.setDensity);
   const sidebarCollapsed = useUiStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useUiStore((s) => s.toggleSidebar);
   const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
+  const setGlobalSearchOpen = useUiStore((s) => s.setGlobalSearchOpen);
+  const setAuditLogOpen = useUiStore((s) => s.setAuditLogOpen);
+  const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
+  const profiles = useUiStore((s) => s.profiles);
+  const activeProfile = useUiStore((s) => s.activeProfile);
+  const setActiveProfile = useUiStore((s) => s.setActiveProfile);
   const openConnectionModal = useUiStore((s) => s.openConnectionModal);
   const openImportExportModal = useUiStore((s) => s.openImportExportModal);
   const requestCloseTabPrompt = useUiStore((s) => s.requestCloseTabPrompt);
@@ -158,6 +202,47 @@ export function AppShell({ isDark }: { isDark: boolean }) {
     activeSession;
 
   const activeConnColor = effectiveSession?.color ?? null;
+  const isEffectiveStale = Boolean(
+    effectiveSession && staleSessionIds[effectiveSession.sessionId],
+  );
+  const isEffectiveReconnecting = Boolean(
+    effectiveSession && reconnectingIds[effectiveSession.sessionId],
+  );
+
+  // Silent healthcheck on window focus / network online (throttled to 30s) to catch dropped idle sessions
+  useEffect(() => {
+    const checkActiveHealth = () => {
+      const sid = effectiveSession?.sessionId;
+      if (!sid || effectiveSession.engine === "sqlite") return;
+      const now = Date.now();
+      if (now - lastHealthPingRef.current < 30_000) return;
+      lastHealthPingRef.current = now;
+      void pingSession(sid);
+    };
+    window.addEventListener("focus", checkActiveHealth);
+    window.addEventListener("online", checkActiveHealth);
+    return () => {
+      window.removeEventListener("focus", checkActiveHealth);
+      window.removeEventListener("online", checkActiveHealth);
+    };
+  }, [effectiveSession?.sessionId, effectiveSession?.engine, pingSession]);
+
+  const handleReconnectEffective = async () => {
+    if (!effectiveSession || isEffectiveReconnecting) return;
+    try {
+      await reconnectSession(effectiveSession.sessionId);
+      pushToast({
+        kind: "success",
+        title: `Reconnected to ${effectiveSession.connectionName}`,
+      });
+    } catch (err) {
+      pushToast({
+        kind: "error",
+        title: `Reconnect failed: ${effectiveSession.connectionName}`,
+        detail: errorText(err),
+      });
+    }
+  };
 
   // U-22: Safe close tab flow (Save / Discard / Cancel when dirty)
   const requestCloseTab = useCallback(
@@ -269,7 +354,10 @@ export function AppShell({ isDark }: { isDark: boolean }) {
       }
 
       const key = e.key.toLowerCase();
-      if (key === "b" && !e.shiftKey) {
+      if (key === "f" && e.shiftKey) {
+        e.preventDefault();
+        useUiStore.getState().setGlobalSearchOpen(true);
+      } else if (key === "b" && !e.shiftKey) {
         e.preventDefault();
         useUiStore.getState().toggleSidebar();
       } else if (key === "w" && activeTabId) {
@@ -418,6 +506,31 @@ export function AppShell({ isDark }: { isDark: boolean }) {
     <div className="flex h-full flex-col">
       <TabBar onRequestCloseTab={requestCloseTab} />
 
+      {/* Stale / Dropped Connection Auto-Reconnect Banner */}
+      {effectiveSession && isEffectiveStale && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-500/12 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-200 select-none">
+          <div className="flex items-center gap-2">
+            <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              <strong>{effectiveSession.connectionName}</strong> — {t("session.staleBanner")}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={isEffectiveReconnecting}
+            onClick={() => void handleReconnectEffective()}
+            className="inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-amber-700 disabled:opacity-50"
+          >
+            {isEffectiveReconnecting ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3 w-3" />
+            )}
+            {isEffectiveReconnecting ? t("session.reconnecting") : t("session.reconnect")}
+          </button>
+        </div>
+      )}
+
       {/* Production Writable Safety Banner */}
       {effectiveSession && effectiveSession.environment === "prod" && !effectiveSession.readOnly && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-red-500/40 bg-red-500/12 px-3 py-1.5 text-[11px] text-red-700 dark:text-red-200 select-none">
@@ -449,16 +562,14 @@ export function AppShell({ isDark }: { isDark: boolean }) {
               <div className="mx-auto mb-2 flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/10 text-primary">
                 <Database className="h-8 w-8" />
               </div>
-              <h2 className="text-base font-semibold text-foreground">Welcome to DB Gui</h2>
-              <p className="text-xs text-muted">
-                Fast, native multi-engine database client built with Rust + Tauri v2.
-              </p>
+              <h2 className="text-base font-semibold text-foreground">{t("app.welcomeTitle")}</h2>
+              <p className="text-xs text-muted">{t("app.welcomeSubtitle")}</p>
             </div>
 
             {/* Quick Actions */}
             <div className="flex flex-wrap items-center justify-center gap-2">
               <Button variant="primary" onClick={() => openConnectionModal(null)}>
-                <Plus className="h-3.5 w-3.5" /> New Connection
+                <Plus className="h-3.5 w-3.5" /> {t("app.newConnection")}
               </Button>
               {connections.length === 0 && (
                 <Button variant="outline" onClick={() => void handleCreateSampleSqlite()}>
@@ -630,21 +741,49 @@ export function AppShell({ isDark }: { isDark: boolean }) {
         </div>
 
         <div className="flex items-center gap-1.5">
+          {profiles.length > 1 && (
+            <div className="flex items-center gap-1" title="Workspace Profile">
+              <FolderKanban className="h-3.5 w-3.5 text-muted" />
+              <Select
+                aria-label="Workspace Profile"
+                size="xs"
+                className="w-28"
+                value={activeProfile ?? "All"}
+                onValueChange={(v) => setActiveProfile(v === "All" ? null : v)}
+                options={[
+                  { value: "All", label: "All Profiles" },
+                  ...profiles.map((p) => ({ value: p, label: p })),
+                ]}
+              />
+            </div>
+          )}
+
           {activeSession && (
-            <Button
-              variant="outline"
-              size="xs"
-              onClick={() =>
-                openQueryTab({
-                  sessionId: activeSession.sessionId,
-                  connectionId: activeSession.connectionId,
-                })
-              }
-              title={`New SQL Query (${formatShortcut("T")})`}
-            >
-              <FileCode2 className="h-3.5 w-3.5 text-primary" />
-              New Query
-            </Button>
+            <>
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() =>
+                  openQueryTab({
+                    sessionId: activeSession.sessionId,
+                    connectionId: activeSession.connectionId,
+                  })
+                }
+                title={`New SQL Query (${formatShortcut("T")})`}
+              >
+                <FileCode2 className="h-3.5 w-3.5 text-primary" />
+                {t("app.newQuery")}
+              </Button>
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => setGlobalSearchOpen(true)}
+                title={`Global Schema & Data Search (Shift+${formatShortcut("F")})`}
+              >
+                <Search className="h-3.5 w-3.5" />
+                {t("app.search")}
+              </Button>
+            </>
           )}
 
           <Button
@@ -654,10 +793,20 @@ export function AppShell({ isDark }: { isDark: boolean }) {
             title={`Command Palette (${formatShortcut("K")})`}
           >
             <CommandIcon className="h-3 w-3 text-muted" />
-            <span>Commands</span>
+            <span>{t("app.commands")}</span>
             <kbd className="ml-1 rounded bg-surface-muted px-1 text-[10px] text-muted">
               {formatShortcut("K")}
             </kbd>
+          </Button>
+
+          <Button
+            variant="ghost"
+            size="xs"
+            aria-label="Open Audit Log"
+            onClick={() => setAuditLogOpen(true)}
+            title={t("app.auditLog")}
+          >
+            <ShieldCheck className="h-3.5 w-3.5" />
           </Button>
 
           {/* U-40: Compact / Comfortable density switcher */}
@@ -669,6 +818,16 @@ export function AppShell({ isDark }: { isDark: boolean }) {
             title={`Density: ${density} (click to toggle)`}
           >
             <Rows3 className="h-3.5 w-3.5" />
+          </Button>
+
+          <Button
+            variant="ghost"
+            size="xs"
+            aria-label="Open Settings"
+            onClick={() => setSettingsOpen(true)}
+            title={t("app.settings")}
+          >
+            <Settings className="h-3.5 w-3.5" />
           </Button>
 
           <Button

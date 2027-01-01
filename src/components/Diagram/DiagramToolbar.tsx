@@ -5,21 +5,25 @@ import {
   ChevronDown,
   Code2,
   Download,
+  FolderOpen,
   GitFork,
   Image as ImageIcon,
   LayoutGrid,
+  Link2,
   Loader2,
   Maximize2,
   MessageSquareText,
   Plus,
   RefreshCw,
+  Save,
   Tag,
+  Trash2,
   Type,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import type { ColumnFilterMode } from "../../diagram/types";
-import type { DiagramDisplayOptions } from "../../stores/useDiagramStore";
+import type { DiagramDisplayOptions, SavedDiagramRecord } from "../../stores/useDiagramStore";
 import { Button, Select } from "../ui/primitives";
 
 export type DiagramExportFormat = "svg" | "png" | "mermaid" | "dbml";
@@ -30,9 +34,15 @@ export interface DiagramToolbarProps {
   loading: boolean;
   hasSelection: boolean;
   zoom: number;
+  readOnly?: boolean;
+  savedDiagrams: SavedDiagramRecord[];
   options: DiagramDisplayOptions;
   onAddTables: () => void;
   onAddRelated: (direction: "parents" | "children" | "both") => void;
+  onAddForeignKey: () => void;
+  onSaveDiagram: () => void;
+  onLoadDiagram: (savedId: string) => void;
+  onDeleteSavedDiagram: (savedId: string) => void;
   onRefresh: () => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
@@ -54,9 +64,15 @@ export function DiagramToolbar({
   loading,
   hasSelection,
   zoom,
+  readOnly = false,
+  savedDiagrams,
   options,
   onAddTables,
   onAddRelated,
+  onAddForeignKey,
+  onSaveDiagram,
+  onLoadDiagram,
+  onDeleteSavedDiagram,
   onRefresh,
   onZoomIn,
   onZoomOut,
@@ -121,6 +137,82 @@ export function DiagramToolbar({
                 <ArrowDownRight className="h-3.5 w-3.5 text-muted" />
                 Referencing Tables (Children)
               </DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
+
+        <Button
+          variant="outline"
+          size="xs"
+          disabled={readOnly || tableCount < 2 || loading}
+          onClick={onAddForeignKey}
+          title={
+            readOnly
+              ? "Connection is read-only"
+              : tableCount < 2
+                ? "Add at least 2 tables to create a foreign key"
+                : "Visually create a Foreign Key between two tables in this diagram"
+          }
+        >
+          <Link2 className="h-3.5 w-3.5 text-primary" />
+          Add FK
+        </Button>
+
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger asChild>
+            <Button variant="outline" size="xs" title="Save or load ER diagrams for this connection">
+              <FolderOpen className="h-3.5 w-3.5" />
+              Saved ({savedDiagrams.length})
+              <ChevronDown className="h-3 w-3 text-muted" />
+            </Button>
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content
+              align="start"
+              sideOffset={4}
+              className="z-50 min-w-56 rounded-md border border-border bg-surface p-1 shadow-lg"
+            >
+              <DropdownMenu.Item
+                disabled={tableCount === 0}
+                className={menuItemClass}
+                onSelect={onSaveDiagram}
+              >
+                <Save className="h-3.5 w-3.5 text-primary" />
+                Save Current Diagram...
+              </DropdownMenu.Item>
+              {savedDiagrams.length > 0 && (
+                <>
+                  <DropdownMenu.Separator className="my-1 h-px bg-border" />
+                  {savedDiagrams.map((d) => (
+                    <div
+                      key={d.id}
+                      className="flex items-center justify-between gap-1 rounded px-2 py-1 text-xs hover:bg-surface-muted"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onLoadDiagram(d.id)}
+                        className="flex min-w-0 flex-1 flex-col text-left"
+                      >
+                        <span className="truncate font-medium text-foreground">{d.name}</span>
+                        <span className="text-[10px] text-muted">
+                          {d.tables.length} tables · {new Date(d.savedAt).toLocaleDateString()}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        title={`Delete saved diagram ${d.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteSavedDiagram(d.id);
+                        }}
+                        className="rounded p-1 text-muted hover:bg-danger/10 hover:text-danger"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </>
+              )}
             </DropdownMenu.Content>
           </DropdownMenu.Portal>
         </DropdownMenu.Root>

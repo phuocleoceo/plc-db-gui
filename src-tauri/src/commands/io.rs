@@ -3,8 +3,9 @@ use crate::state::{blocking, AppState};
 use base64::Engine as _;
 use plc_db_core::{DbError, EnvironmentTag, ErrorPayload};
 use plc_db_io::{
-    export_streaming, import_streaming, preview_import_file, run_sql_file_streaming, ExportRequest,
-    ImportFormat, ImportPreview, ImportRequest, IoProgressEvent, SqlFileRunRequest,
+    export_schema_dump_streaming, export_streaming, import_streaming, preview_import_file,
+    run_sql_file_streaming, ExportRequest, ImportFormat, ImportPreview, ImportRequest,
+    IoProgressEvent, SchemaDumpRequest, SqlFileRunRequest,
 };
 use tauri::ipc::Channel;
 use tauri::State;
@@ -24,6 +25,25 @@ pub async fn export_data(
         .register_execution(&request.session_id, &request.job_id)
         .await;
     let res = export_streaming(session, &request, cancel, |evt| {
+        let _ = on_progress.send(evt);
+    })
+    .await;
+    state.unregister_execution(&request.job_id).await;
+    res.map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn export_schema_dump(
+    state: State<'_, AppState>,
+    request: SchemaDumpRequest,
+    on_progress: Channel<IoProgressEvent>,
+) -> Result<IoProgressEvent, ErrorPayload> {
+    let session = state.get_session(&request.session_id).await?;
+    let cancel = state
+        .register_execution(&request.session_id, &request.job_id)
+        .await;
+    let res = export_schema_dump_streaming(session, &request, cancel, |evt| {
         let _ = on_progress.send(evt);
     })
     .await;
@@ -110,6 +130,17 @@ pub async fn write_export_file(
         };
         std::fs::write(&output_path, bytes)
             .map_err(|e| DbError::Internal(format!("Failed to write {output_path}: {e}")))
+    })
+    .await
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn read_text_file(file_path: String) -> Result<String, ErrorPayload> {
+    blocking(move || {
+        std::fs::read_to_string(&file_path)
+            .map_err(|e| DbError::Io(format!("Failed to read {file_path}: {e}")))
     })
     .await
     .map_err(Into::into)

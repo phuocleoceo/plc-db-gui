@@ -1,8 +1,12 @@
 import { Command } from "cmdk";
 import {
+  Activity,
   Database,
+  DatabaseBackup,
   FileCode2,
   FileUp,
+  GitCompare,
+  GitCompareArrows,
   Keyboard,
   Moon,
   Network,
@@ -11,9 +15,14 @@ import {
   RotateCcw,
   Rows3,
   Search,
+  Settings,
+  ShieldCheck,
+  Sparkles,
   Sun,
   Table2,
   Trash2,
+  Wand2,
+  Wrench,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -29,6 +38,14 @@ export function CommandPalette() {
   const open = useUiStore((s) => s.commandPaletteOpen);
   const setOpen = useUiStore((s) => s.setCommandPaletteOpen);
   const setShortcutsOpen = useUiStore((s) => s.setShortcutsOpen);
+  const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
+  const setSchemaCompareOpen = useUiStore((s) => s.setSchemaCompareOpen);
+  const setGlobalSearchOpen = useUiStore((s) => s.setGlobalSearchOpen);
+  const setDataCompareOpen = useUiStore((s) => s.setDataCompareOpen);
+  const setAuditLogOpen = useUiStore((s) => s.setAuditLogOpen);
+  const openObjectDesignerModal = useUiStore((s) => s.openObjectDesignerModal);
+  const openBackupRestoreModal = useUiStore((s) => s.openBackupRestoreModal);
+  const openCreateTableModal = useUiStore((s) => s.openCreateTableModal);
   const openConnectionModal = useUiStore((s) => s.openConnectionModal);
   const openImportExportModal = useUiStore((s) => s.openImportExportModal);
   const theme = useUiStore((s) => s.theme);
@@ -51,8 +68,11 @@ export function CommandPalette() {
   const schemaBySession = useSchemaStore((s) => s.bySession);
   const tabs = useWorkspaceStore((s) => s.tabs);
   const openTableTab = useWorkspaceStore((s) => s.openTableTab);
+  const openStructureTab = useWorkspaceStore((s) => s.openStructureTab);
   const openQueryTab = useWorkspaceStore((s) => s.openQueryTab);
   const openDiagramTab = useWorkspaceStore((s) => s.openDiagramTab);
+  const openMonitorTab = useWorkspaceStore((s) => s.openMonitorTab);
+  const openQueryBuilderTab = useWorkspaceStore((s) => s.openQueryBuilderTab);
   const closedTabs = useWorkspaceStore((s) => s.closedTabs);
   const reopenLastClosedTab = useWorkspaceStore((s) => s.reopenLastClosedTab);
   const closeAllTabs = useWorkspaceStore((s) => s.closeAllTabs);
@@ -135,19 +155,127 @@ export function CommandPalette() {
                     New SQL Query Tab ({activeSession.connectionName})
                   </Command.Item>
                   {activeSession.engine !== "redis" && activeSession.engine !== "mongoDb" && (
-                    <Command.Item
-                      onSelect={() => {
-                        setOpen(false);
-                        openDiagramTab({
-                          sessionId: activeSession.sessionId,
-                          connectionId: activeSession.connectionId,
-                        });
-                      }}
-                      className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
-                    >
-                      <Network className="h-3.5 w-3.5 text-violet-500" />
-                      New ER Diagram ({activeSession.connectionName})
-                    </Command.Item>
+                    <>
+                      {!activeSession.readOnly && (
+                        <Command.Item
+                          onSelect={() => {
+                            setOpen(false);
+                            openCreateTableModal({
+                              sessionId: activeSession.sessionId,
+                              schema:
+                                schemaBySession[activeSession.sessionId]?.schemas[0]?.name ?? null,
+                            });
+                          }}
+                          className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+                        >
+                          <Plus className="h-3.5 w-3.5 text-primary" />
+                          Create Table ({activeSession.connectionName})
+                        </Command.Item>
+                      )}
+                      <Command.Item
+                        onSelect={() => {
+                          setOpen(false);
+                          openDiagramTab({
+                            sessionId: activeSession.sessionId,
+                            connectionId: activeSession.connectionId,
+                          });
+                        }}
+                        className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+                      >
+                        <Network className="h-3.5 w-3.5 text-violet-500" />
+                        New ER Diagram ({activeSession.connectionName})
+                      </Command.Item>
+                      <Command.Item
+                        onSelect={() => {
+                          setOpen(false);
+                          openMonitorTab({
+                            sessionId: activeSession.sessionId,
+                            connectionId: activeSession.connectionId,
+                            title: `Monitor: ${activeSession.connectionName}`,
+                          });
+                        }}
+                        className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+                      >
+                        <Activity className="h-3.5 w-3.5 text-emerald-500" />
+                        Server Monitor ({activeSession.connectionName})
+                      </Command.Item>
+                      <Command.Item
+                        onSelect={() => {
+                          setOpen(false);
+                          setSchemaCompareOpen(true);
+                        }}
+                        className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+                      >
+                        <GitCompareArrows className="h-3.5 w-3.5 text-violet-500" />
+                        Schema Compare / Diff...
+                      </Command.Item>
+                      <Command.Item
+                        onSelect={() => {
+                          setOpen(false);
+                          setDataCompareOpen(true);
+                        }}
+                        className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+                      >
+                        <GitCompare className="h-3.5 w-3.5 text-primary" />
+                        Data Compare (Row Diff)...
+                      </Command.Item>
+                      <Command.Item
+                        onSelect={() => {
+                          setOpen(false);
+                          setGlobalSearchOpen(true);
+                        }}
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+                      >
+                        <span className="flex items-center gap-2">
+                          <Search className="h-3.5 w-3.5 text-primary" />
+                          Global Schema & Data Search
+                        </span>
+                        <kbd className="text-[10px] text-muted">⇧{formatShortcut("F")}</kbd>
+                      </Command.Item>
+                      <Command.Item
+                        onSelect={() => {
+                          setOpen(false);
+                          openQueryBuilderTab({
+                            sessionId: activeSession.sessionId,
+                            connectionId: activeSession.connectionId,
+                            title: `Query Builder: ${activeSession.connectionName}`,
+                          });
+                        }}
+                        className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+                      >
+                        <Wand2 className="h-3.5 w-3.5 text-primary" />
+                        Visual Query Builder ({activeSession.connectionName})
+                      </Command.Item>
+                      {!activeSession.readOnly && (
+                        <Command.Item
+                          onSelect={() => {
+                            setOpen(false);
+                            openObjectDesignerModal({
+                              sessionId: activeSession.sessionId,
+                              schema:
+                                schemaBySession[activeSession.sessionId]?.schemas[0]?.name ?? null,
+                            });
+                          }}
+                          className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+                        >
+                          <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+                          Visual Object Designer (View / Trigger / Function / Enum)...
+                        </Command.Item>
+                      )}
+                      <Command.Item
+                        onSelect={() => {
+                          setOpen(false);
+                          openBackupRestoreModal({
+                            sessionId: activeSession.sessionId,
+                            connectionId: activeSession.connectionId,
+                          });
+                        }}
+                        className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+                      >
+                        <DatabaseBackup className="h-3.5 w-3.5 text-emerald-500" />
+                        Native Backup & Restore CLI Helper...
+                      </Command.Item>
+                    </>
                   )}
                   <Command.Item
                     onSelect={() => {
@@ -291,6 +419,28 @@ export function CommandPalette() {
               <Command.Item
                 onSelect={() => {
                   setOpen(false);
+                  setAuditLogOpen(true);
+                }}
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+                Open Audit Log
+              </Command.Item>
+
+              <Command.Item
+                onSelect={() => {
+                  setOpen(false);
+                  setSettingsOpen(true);
+                }}
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
+              >
+                <Settings className="h-3.5 w-3.5 text-muted" />
+                Open Settings & Preferences
+              </Command.Item>
+
+              <Command.Item
+                onSelect={() => {
+                  setOpen(false);
                   setShortcutsOpen(true);
                 }}
                 className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
@@ -327,7 +477,26 @@ export function CommandPalette() {
                       <Table2 className="h-3.5 w-3.5 text-muted" />
                       {t.schema ? `${t.schema}.${t.name}` : t.name}
                     </span>
-                    <span className="text-[10px] text-muted">{t.columns.length} cols</span>
+                    <span className="flex items-center gap-2 text-[10px] text-muted">
+                      <span>{t.columns.length} cols</span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOpen(false);
+                          openStructureTab({
+                            sessionId: activeSession.sessionId,
+                            connectionId: activeSession.connectionId,
+                            schema: t.schema ?? null,
+                            table: t.name,
+                          });
+                        }}
+                        className="inline-flex items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-[10px] hover:border-primary hover:text-primary"
+                        title="Open table structure without loading rows"
+                      >
+                        <Wrench className="h-2.5 w-2.5" /> Structure
+                      </button>
+                    </span>
                   </Command.Item>
                 ))}
               </Command.Group>

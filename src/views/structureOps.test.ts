@@ -113,5 +113,20 @@ describe("structureOps comment helpers", () => {
     expect(describeAlterOp({ op: "setTableComment", comment: null })).toBe(
       "Clear table comment",
     );
+    expect(
+      describeAlterOp({ op: "setPrimaryKey", name: "users_pkey", columns: ["id", "tenant_id"] }),
+    ).toBe("Set Primary Key (id, tenant_id)");
+    expect(describeAlterOp({ op: "dropPrimaryKey", name: "users_pkey" })).toBe(
+      'Drop Primary Key "users_pkey"',
+    );
+    expect(
+      describeAlterOp({
+        op: "addUniqueConstraint",
+        constraint: { name: "uq_email", columns: ["email"] },
+      }),
+    ).toBe('Add Unique "uq_email" (email)');
+    expect(describeAlterOp({ op: "dropUniqueConstraint", name: "uq_email" })).toBe(
+      'Drop Unique "uq_email"',
+    );
   });
 });

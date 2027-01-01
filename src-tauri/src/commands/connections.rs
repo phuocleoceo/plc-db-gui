@@ -13,6 +13,16 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+pub struct SshConfigHost {
+    pub alias: String,
+    pub host_name: String,
+    pub port: u16,
+    pub user: Option<String>,
+    pub identity_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct ActiveSessionInfo {
     pub session_id: String,
     pub connection_id: String,
@@ -290,6 +300,148 @@ pub async fn disconnect_session(
     state.result_store.release_session(&session_id).await;
     state.ssh_tunnels.close_tunnel(&session_id).await;
     Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn switch_session_database(
+    state: State<'_, AppState>,
+    session_id: String,
+    database: String,
+) -> Result<ActiveSessionInfo, ErrorPayload> {
+    state.cancel_session_executions(&session_id).await;
+    state.result_store.release_session(&session_id).await;
+    let updated = state
+        .switch_session_database(&session_id, &database)
+        .await
+        .map_err(ErrorPayload::from)?;
+    let sessions = state.sessions.read().await;
+    let entry = sessions
+        .get(&session_id)
+        .ok_or_else(|| ErrorPayload::new("NOT_FOUND", format!("Session {session_id} not found")))?;
+    Ok(ActiveSessionInfo {
+        session_id: entry.session_id.clone(),
+        connection_id: updated.id,
+        connection_name: updated.name,
+        engine: updated.engine,
+        environment: updated.environment,
+        color: updated.color,
+        database: updated.database,
+        read_only: updated.read_only,
+        server_version: entry.server_version.clone(),
+        ssh_tunnel_active: entry.ssh_tunnel_active,
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn ping_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<bool, ErrorPayload> {
+    state
+        .ping_session(&session_id)
+        .await
+        .map_err(ErrorPayload::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn reconnect_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<ActiveSessionInfo, ErrorPayload> {
+    state.cancel_session_executions(&session_id).await;
+    state.result_store.release_session(&session_id).await;
+    let updated = state
+        .reconnect_session(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?;
+    let sessions = state.sessions.read().await;
+    let entry = sessions
+        .get(&session_id)
+        .ok_or_else(|| ErrorPayload::new("NOT_FOUND", format!("Session {session_id} not found")))?;
+    Ok(ActiveSessionInfo {
+        session_id: entry.session_id.clone(),
+        connection_id: updated.id,
+        connection_name: updated.name,
+        engine: updated.engine,
+        environment: updated.environment,
+        color: updated.color,
+        database: updated.database,
+        read_only: updated.read_only,
+        server_version: entry.server_version.clone(),
+        ssh_tunnel_active: entry.ssh_tunnel_active,
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_ssh_config_hosts() -> Result<Vec<SshConfigHost>, ErrorPayload> {
+    blocking(|| {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            return Ok(vec![]);
+        };
+        let path = std::path::PathBuf::from(home).join(".ssh").join("config");
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return Ok(vec![]);
+        };
+        let mut hosts: Vec<SshConfigHost> = Vec::new();
+        let mut current: Option<SshConfigHost> = None;
+
+        for raw_line in content.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let Some(key) = parts.next() else {
+                continue;
+            };
+            let rest = parts.collect::<Vec<_>>().join(" ");
+            if rest.is_empty() {
+                continue;
+            }
+            if key.eq_ignore_ascii_case("Host") {
+                if let Some(prev) = current.take() {
+                    if !prev.alias.contains('*') && !prev.alias.contains('?') {
+                        hosts.push(prev);
+                    }
+                }
+                let first_alias = rest.split_whitespace().next().unwrap_or("").to_string();
+                if !first_alias.is_empty() {
+                    current = Some(SshConfigHost {
+                        alias: first_alias.clone(),
+                        host_name: first_alias,
+                        port: 22,
+                        user: None,
+                        identity_file: None,
+                    });
+                }
+            } else if let Some(entry) = current.as_mut() {
+                if key.eq_ignore_ascii_case("HostName") {
+                    entry.host_name = rest;
+                } else if key.eq_ignore_ascii_case("Port") {
+                    if let Ok(p) = rest.parse::<u16>() {
+                        entry.port = p;
+                    }
+                } else if key.eq_ignore_ascii_case("User") {
+                    entry.user = Some(rest);
+                } else if key.eq_ignore_ascii_case("IdentityFile") {
+                    entry.identity_file = Some(rest);
+                }
+            }
+        }
+        if let Some(last) = current {
+            if !last.alias.contains('*') && !last.alias.contains('?') {
+                hosts.push(last);
+            }
+        }
+        Ok(hosts)
+    })
+    .await
+    .map_err(Into::into)
 }
 
 #[tauri::command]

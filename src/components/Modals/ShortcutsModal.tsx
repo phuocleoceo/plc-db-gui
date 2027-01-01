@@ -13,6 +13,7 @@ function buildShortcutGroups(): ShortcutGroup[] {
       heading: "Navigation & Tabs",
       items: [
         { keys: formatShortcut("K"), desc: "Open Command Palette" },
+        { keys: `Shift+${formatShortcut("F")}`, desc: "Global Schema & Data Search" },
         { keys: formatShortcut("B"), desc: "Toggle Explorer Sidebar" },
         { keys: formatShortcut("T"), desc: "New SQL Query Tab" },
         { keys: formatShortcut("W"), desc: "Close active tab" },

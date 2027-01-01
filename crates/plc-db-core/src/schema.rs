@@ -246,11 +246,22 @@ pub struct TableAlterSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum TableAlterOp {
-    RenameTable { new_name: String },
-    AddColumn { column: ColumnDef },
-    DropColumn { name: String },
-    RenameColumn { old_name: String, new_name: String },
-    AlterColumn { column: ColumnDef },
+    RenameTable {
+        new_name: String,
+    },
+    AddColumn {
+        column: ColumnDef,
+    },
+    DropColumn {
+        name: String,
+    },
+    RenameColumn {
+        old_name: String,
+        new_name: String,
+    },
+    AlterColumn {
+        column: ColumnDef,
+    },
     /// Adds, updates, or clears a column comment (`None` or empty string clears it).
     /// `column` carries the full column definition needed by engines like MySQL
     /// that update comments via `ALTER TABLE ... MODIFY COLUMN`.
@@ -261,11 +272,40 @@ pub enum TableAlterOp {
         column: Option<ColumnDef>,
     },
     /// Adds, updates, or clears a table comment (`None` or empty string clears it).
-    SetTableComment { comment: Option<String> },
-    AddIndex { index: IndexDef },
-    DropIndex { name: String },
-    AddForeignKey { fk: ForeignKeyDef },
-    DropForeignKey { name: String },
+    SetTableComment {
+        comment: Option<String>,
+    },
+    AddIndex {
+        index: IndexDef,
+    },
+    DropIndex {
+        name: String,
+    },
+    AddForeignKey {
+        fk: ForeignKeyDef,
+    },
+    DropForeignKey {
+        name: String,
+    },
+    /// Sets or replaces the table's primary key columns.
+    SetPrimaryKey {
+        #[serde(default)]
+        name: Option<String>,
+        columns: Vec<String>,
+    },
+    /// Drops the table's primary key constraint.
+    DropPrimaryKey {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Adds a unique constraint over one or more columns.
+    AddUniqueConstraint {
+        constraint: UniqueConstraintDef,
+    },
+    /// Drops a named unique constraint.
+    DropUniqueConstraint {
+        name: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -343,6 +383,8 @@ pub struct MongoQueryRequest {
     /// Raw JSON filter document, e.g. `{"status": "active"}`.
     pub filter_json: Option<String>,
     pub sort_json: Option<String>,
+    #[serde(default)]
+    pub projection_json: Option<String>,
     pub limit: u64,
     pub skip: u64,
     /// Count matching documents alongside the page. Paging through the same
