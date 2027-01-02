@@ -25,21 +25,87 @@ export function formatDbValue(val: DbValue | undefined): string {
   }
 }
 
+/** Sentinel used by boolean `<select>` editors to explicitly select SQL NULL (P0-06). */
+export const BOOL_NULL_SENTINEL = "__NULL__";
+
+function inferDbValueFromColumnType(raw: string, columnDataType?: string): DbValue {
+  const dt = (columnDataType ?? "").trim().toLowerCase();
+  if (!dt) return { type: "text", value: raw };
+  if (dt === "bool" || dt === "boolean" || dt === "bit" || dt === "tinyint(1)") {
+    const b = parseBoolText(raw);
+    return b === null ? { type: "text", value: raw } : { type: "bool", value: b };
+  }
+  if (
+    dt.includes("bigint") ||
+    dt.includes("smallint") ||
+    dt.includes("tinyint") ||
+    dt.includes("mediumint") ||
+    dt.includes("serial") ||
+    dt === "int" ||
+    dt === "integer" ||
+    dt === "int2" ||
+    dt === "int4" ||
+    dt === "int8" ||
+    dt.startsWith("int(")
+  ) {
+    return /^-?\d+$/.test(raw.trim()) ? { type: "int64", value: raw.trim() } : { type: "text", value: raw };
+  }
+  if (dt.includes("float") || dt.includes("double") || dt.includes("real") || dt === "binary_double") {
+    const n = Number(raw);
+    return raw.trim() !== "" && Number.isFinite(n)
+      ? { type: "float64", value: n }
+      : { type: "text", value: raw };
+  }
+  if (dt.includes("numeric") || dt.includes("decimal") || dt.includes("money") || dt === "number") {
+    return { type: "decimal", value: raw.trim() };
+  }
+  if (dt.includes("json")) {
+    return { type: "json", value: raw };
+  }
+  if (dt.includes("uuid") || dt === "uniqueidentifier") {
+    return { type: "uuid", value: raw };
+  }
+  if (dt.includes("timestamp") || dt.includes("datetime")) {
+    return { type: "timestamp", value: raw };
+  }
+  if (dt === "date") {
+    return { type: "date", value: raw };
+  }
+  if (dt === "time" || dt.startsWith("time ") || dt.startsWith("time(")) {
+    return { type: "time", value: raw };
+  }
+  return { type: "text", value: raw };
+}
+
 /**
  * Parses an inline edited cell string into a typed `DbValue`.
  *
- * U-27: Never silently turns magic strings like "(NULL)" or "NULL" into SQL NULL!
- * Setting a cell to NULL is always an explicit action (context menu / keyboard shortcut).
- * Empty string produces an empty string `""` (not NULL), unless the cell was originally NULL
- * and the user did not change anything.
+ * U-27 / P0-06: Never silently turns magic strings like "(NULL)" or "NULL" into SQL NULL!
+ * Setting a cell to NULL is always an explicit action (context menu, keyboard shortcut, or
+ * selecting the `BOOL_NULL_SENTINEL` option in a nullable boolean dropdown).
+ * When editing a cell whose original value is NULL, infers the typed `DbValue` from `columnDataType`.
  */
-export function parseEditedCellValue(raw: string, original?: DbValue, dirty = true): DbValue {
+export function parseEditedCellValue(
+  raw: string,
+  original?: DbValue | null,
+  dirty = true,
+  columnDataType?: string,
+  nullable = true,
+): DbValue {
+  if (raw === BOOL_NULL_SENTINEL && nullable) {
+    return { type: "null" };
+  }
   if (!dirty && original?.type === "null" && raw === "") {
     return { type: "null" };
   }
-  switch (original?.type) {
-    case "bool":
+  if (!original || original.type === "null") {
+    return inferDbValueFromColumnType(raw, columnDataType);
+  }
+  switch (original.type) {
+    case "bool": {
+      if (nullable && raw === "") return { type: "null" };
       return { type: "bool", value: raw.toLowerCase() === "true" || raw === "1" };
+    }
     case "int64":
       return { type: "int64", value: raw };
     case "float64": {
@@ -50,6 +116,8 @@ export function parseEditedCellValue(raw: string, original?: DbValue, dirty = tr
       return { type: "decimal", value: raw };
     case "json":
       return { type: "json", value: raw };
+    case "uuid":
+      return { type: "uuid", value: raw };
     // Keep temporal types so engines can emit typed literals (Oracle: TIMESTAMP '…')
     case "date":
     case "time":

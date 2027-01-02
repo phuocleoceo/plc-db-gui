@@ -28,8 +28,10 @@ function measureTextWidth(text: string, font: string): number {
  * (modeled after DbGate's good column sizing pattern, U-08).
  */
 export function computeAutoColumnWidths(columns: ColumnMeta[], rows: DbValue[][]): number[] {
-  const headerFont = "600 12px -apple-system, BlinkMacSystemFont, Inter, sans-serif";
-  const cellFont = "12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+  const uiFontFamily =
+    '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif';
+  const headerFont = `600 11px ${uiFontFamily}`;
+  const cellFont = `11px ${uiFontFamily}`;
   const sampleCount = Math.min(rows.length, SAMPLE_ROWS);
 
   return columns.map((col, colIdx) => {

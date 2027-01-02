@@ -95,7 +95,7 @@ export function JsonTreeView({
     <Ctx.Provider value={ctx}>
       <div
         className={cn(
-          "font-mono text-[11px] leading-4.5 text-foreground",
+          "text-[11px] leading-4.5 text-foreground",
           className,
         )}
       >
@@ -453,7 +453,7 @@ function AddRow({ path, depth }: { path: JsonPath; depth: number }) {
     <button
       type="button"
       onClick={add}
-      className="mt-1 flex items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[11px] text-primary hover:bg-surface-muted"
+      className="mt-1 flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-surface-muted"
       style={{ marginLeft: indent(depth) + 18 }}
     >
       <Plus className="h-3 w-3" />{" "}
@@ -502,7 +502,7 @@ function InlineInput({
         }
       }}
       onBlur={() => finish(true)}
-      className="h-4 min-w-32 max-w-full rounded-sm border border-primary bg-input px-1 font-mono text-[11px] text-foreground outline-none"
+      className="h-4 min-w-32 max-w-full rounded-sm border border-primary bg-input px-1 text-[11px] text-foreground outline-none"
       style={{ width: `${Math.min(Math.max(text.length + 2, 10), 80)}ch` }}
     />
   );

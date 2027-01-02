@@ -166,7 +166,15 @@ export function CellInspector({
   const jsonBaselineRef = useRef<string | null>("");
   /** Tracks the last inspected cell identity so saving the same cell preserves viewMode. */
   const lastCellKeyRef = useRef<string | null>(null);
+  const savedTextBaselineRef = useRef<string>("");
+  const draftDirtyRef = useRef(false);
+  const [discardedNotice, setDiscardedNotice] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  draftDirtyRef.current =
+    Boolean(editable) &&
+    (textDraft !== savedTextBaselineRef.current ||
+      (viewMode === "json" && jsonDraft !== jsonBaselineRef.current));
 
   useEffect(
     () => () => {
@@ -190,6 +198,7 @@ export function CellInspector({
           ? tryFormatJson(raw)
           : raw);
       setTextDraft(raw);
+      savedTextBaselineRef.current = raw;
       setJsonDraft(formatted);
       jsonBaselineRef.current = formatted;
       setSaveError(null);
@@ -219,6 +228,14 @@ export function CellInspector({
     }
 
     const sameCell = lastCellKeyRef.current === cellKey;
+    const prevKey = lastCellKeyRef.current;
+    if (!sameCell && prevKey && draftDirtyRef.current) {
+      setDiscardedNotice(
+        "Switched cells while previous inspector edits were not applied. Click Apply in Cell Inspector before switching cells to save edits.",
+      );
+    } else if (!sameCell) {
+      setDiscardedNotice(null);
+    }
     lastCellKeyRef.current = cellKey;
     initDraftsForValue(target.value, null, sameCell);
     setFullError(null);
@@ -351,6 +368,9 @@ export function CellInspector({
     }
 
     onSaveValue(parseEditedCellValue(rawToSave, activeValue, true));
+    savedTextBaselineRef.current = rawToSave;
+    jsonBaselineRef.current = jsonDraft;
+    setDiscardedNotice(null);
   };
 
   const handleSaveFromModal = (_value: JsonValue, text: string) => {
@@ -447,6 +467,21 @@ export function CellInspector({
       </div>
 
       {/* Mode Switcher & Primary Actions */}
+      {discardedNotice && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 border-b border-warning/40 bg-warning/10 px-2.5 py-1 text-[11px] text-amber-700 dark:text-amber-300"
+        >
+          <span>{discardedNotice}</span>
+          <button
+            type="button"
+            onClick={() => setDiscardedNotice(null)}
+            className="shrink-0 font-medium underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-border px-2.5 py-1.5">
         <div className="flex gap-1" role="tablist" aria-label="Cell view format">
           {(["text", "json", "hex"] as const).map((mode) => (
@@ -659,7 +694,7 @@ export function CellInspector({
           </div>
         ) : viewMode === "hex" ? (
           <div className="h-full overflow-auto p-2.5">
-            <pre className="whitespace-pre font-mono text-[11px] leading-relaxed text-foreground">
+            <pre className="whitespace-pre text-[11px] leading-relaxed text-foreground">
               {hexDump}
             </pre>
           </div>
@@ -722,7 +757,7 @@ export function CellInspector({
               }}
               placeholder={activeValue.type === "null" ? "NULL" : ""}
               spellCheck={false}
-              className="h-full resize-none font-mono"
+              className="h-full resize-none"
             />
           </div>
         )}

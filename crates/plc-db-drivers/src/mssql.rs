@@ -9,9 +9,10 @@ use plc_db_core::{
     CachedColumnMeta, CellInspectorPayload, CheckedStatement, ColumnDef, ColumnMeta,
     ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
     DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
-    PrimaryKeyDef, QueryResult, RowBatch, RowBatcher, RowLocator, SchemaCache, SchemaInfo, SslMode,
-    TableCountResult, TableDataRequest, TableKind, TableRef, TableStructure, TableSummary,
-    LARGE_CELL_PREVIEW_BYTES,
+    PartitionInfo, PrimaryKeyDef, QueryResult, RoutineDef, RowBatch, RowBatcher, RowLocator,
+    SchemaCache, SchemaInfo, SequenceDef, SslMode, TableCountResult, TableDataRequest, TableKind,
+    TableRef, TableStructure, TableSummary, TransactionState, TriggerDef, TypeDef,
+    UniqueConstraintDef, LARGE_CELL_PREVIEW_BYTES,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset,
@@ -262,16 +263,38 @@ impl MssqlSession {
                 });
             }
 
+            drop(stream);
+
             if out.is_empty() {
+                // Capture actual affected row count from SQL Server's @@ROWCOUNT (P2-03).
+                let affected = if !is_repeatable_read(sql) {
+                    match client
+                        .simple_query("SELECT CAST(@@ROWCOUNT AS BIGINT)")
+                        .await
+                    {
+                        Ok(s) => s
+                            .into_first_result()
+                            .await
+                            .ok()
+                            .and_then(|rows| rows.first().and_then(|r| r.get::<i64, _>(0)))
+                            .map(|n| n.max(0) as u64)
+                            .unwrap_or(0),
+                        Err(_) => 0,
+                    }
+                } else {
+                    0
+                };
                 out.push(QueryResult {
                     columns: vec![],
                     rows: vec![],
-                    rows_affected: Some(0),
+                    rows_affected: Some(affected),
                     total_rows: None,
                     total_rows_estimated: false,
                     elapsed_ms: start.elapsed().as_millis() as u64,
                     has_more: false,
-                    message: Some("Command completed successfully".into()),
+                    message: Some(format!(
+                        "Command completed successfully ({affected} row(s) affected)"
+                    )),
                     result_id: None,
                     row_identity_mode: None,
                     row_identity_columns: vec![],
@@ -755,7 +778,13 @@ impl DbSession for MssqlSession {
         let client = live(&mut guard)?;
         let rows = client
             .simple_query(
-                "SELECT name FROM sys.schemas WHERE principal_id = 1 OR name = 'dbo' ORDER BY name",
+                "SELECT name FROM sys.schemas \
+                 WHERE name NOT IN ( \
+                     'sys', 'INFORMATION_SCHEMA', 'guest', \
+                     'db_owner', 'db_accessadmin', 'db_securityadmin', 'db_ddladmin', \
+                     'db_backupoperator', 'db_datareader', 'db_datawriter', \
+                     'db_denydatareader', 'db_denydatawriter' \
+                 ) ORDER BY name",
             )
             .await
             .map_err(map_tds_err)?
@@ -782,8 +811,16 @@ impl DbSession for MssqlSession {
         let client = live(&mut guard)?;
         let rows = client
             .query(
-                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE \
-                 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = @P1 ORDER BY TABLE_TYPE, TABLE_NAME",
+                "SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.TABLE_TYPE, \
+                        CAST(CASE WHEN EXISTS ( \
+                            SELECT 1 FROM sys.partitions p \
+                            WHERE p.object_id = o.object_id AND p.index_id IN (0, 1) \
+                            GROUP BY p.object_id HAVING COUNT(*) > 1 \
+                        ) THEN 1 ELSE 0 END AS BIT) \
+                 FROM INFORMATION_SCHEMA.TABLES t \
+                 LEFT JOIN sys.schemas s ON s.name = t.TABLE_SCHEMA \
+                 LEFT JOIN sys.objects o ON o.schema_id = s.schema_id AND o.name = t.TABLE_NAME \
+                 WHERE t.TABLE_SCHEMA = @P1 ORDER BY t.TABLE_TYPE, t.TABLE_NAME",
                 &[&target_schema],
             )
             .await
@@ -798,6 +835,7 @@ impl DbSession for MssqlSession {
                 let s = r.get::<&str, _>(0).unwrap_or("dbo").to_string();
                 let n = r.get::<&str, _>(1).unwrap_or_default().to_string();
                 let t = r.get::<&str, _>(2).unwrap_or("BASE TABLE");
+                let is_part = r.get::<bool, _>(3).unwrap_or(false);
                 TableSummary {
                     schema: Some(s),
                     name: n,
@@ -808,7 +846,155 @@ impl DbSession for MssqlSession {
                     },
                     row_count_estimate: None,
                     comment: None,
+                    is_partitioned: is_part,
+                    partition_parent: None,
                 }
+            })
+            .collect())
+    }
+
+    async fn list_triggers(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+    ) -> DbResult<Vec<TriggerDef>> {
+        let target_schema = schema.unwrap_or("dbo");
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
+        let rows = client
+            .query(
+                "SELECT tr.name, OBJECT_NAME(tr.parent_id), \
+                        CASE WHEN tr.is_instead_of_trigger = 1 THEN 'INSTEAD OF' ELSE 'AFTER' END, \
+                        OBJECT_DEFINITION(tr.object_id) \
+                 FROM sys.triggers tr \
+                 JOIN sys.objects o ON o.object_id = tr.parent_id \
+                 JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 WHERE s.name = @P1 AND tr.is_ms_shipped = 0 \
+                 ORDER BY tr.name",
+                &[&target_schema],
+            )
+            .await
+            .map_err(map_tds_err)?
+            .into_first_result()
+            .await
+            .map_err(map_tds_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| TriggerDef {
+                name: r.get::<&str, _>(0).unwrap_or_default().to_string(),
+                table_name: r.get::<&str, _>(1).unwrap_or_default().to_string(),
+                timing: r.get::<&str, _>(2).unwrap_or("AFTER").to_string(),
+                event: String::new(),
+                definition: r.get::<&str, _>(3).map(ToString::to_string),
+            })
+            .collect())
+    }
+
+    async fn list_routines(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+    ) -> DbResult<Vec<RoutineDef>> {
+        let target_schema = schema.unwrap_or("dbo");
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
+        let rows = client
+            .query(
+                "SELECT s.name, o.name, \
+                        CASE o.type WHEN 'P' THEN 'PROCEDURE' ELSE 'FUNCTION' END \
+                 FROM sys.objects o \
+                 JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 WHERE s.name = @P1 AND o.type IN ('P', 'FN', 'IF', 'TF') AND o.is_ms_shipped = 0 \
+                 ORDER BY o.name",
+                &[&target_schema],
+            )
+            .await
+            .map_err(map_tds_err)?
+            .into_first_result()
+            .await
+            .map_err(map_tds_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| RoutineDef {
+                schema: r.get::<&str, _>(0).map(ToString::to_string),
+                name: r.get::<&str, _>(1).unwrap_or_default().to_string(),
+                kind: r.get::<&str, _>(2).unwrap_or("PROCEDURE").to_string(),
+                return_type: None,
+            })
+            .collect())
+    }
+
+    async fn list_sequences(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+    ) -> DbResult<Vec<SequenceDef>> {
+        let target_schema = schema.unwrap_or("dbo");
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
+        let rows = client
+            .query(
+                "SELECT s.name, seq.name, TYPE_NAME(seq.system_type_id), \
+                        CAST(seq.start_value AS NVARCHAR(64)), \
+                        CAST(seq.increment AS NVARCHAR(64)), \
+                        CAST(seq.current_value AS NVARCHAR(64)), \
+                        CAST(seq.is_cycling AS BIT) \
+                 FROM sys.sequences seq \
+                 JOIN sys.schemas s ON s.schema_id = seq.schema_id \
+                 WHERE s.name = @P1 \
+                 ORDER BY seq.name",
+                &[&target_schema],
+            )
+            .await
+            .map_err(map_tds_err)?
+            .into_first_result()
+            .await
+            .map_err(map_tds_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| SequenceDef {
+                schema: r.get::<&str, _>(0).map(ToString::to_string),
+                name: r.get::<&str, _>(1).unwrap_or_default().to_string(),
+                data_type: r.get::<&str, _>(2).map(ToString::to_string),
+                start_value: r.get::<&str, _>(3).map(ToString::to_string),
+                increment_by: r.get::<&str, _>(4).map(ToString::to_string),
+                last_value: r.get::<&str, _>(5).map(ToString::to_string),
+                is_cycle: r.get::<bool, _>(6),
+            })
+            .collect())
+    }
+
+    async fn list_types(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+    ) -> DbResult<Vec<TypeDef>> {
+        let target_schema = schema.unwrap_or("dbo");
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
+        let rows = client
+            .query(
+                "SELECT s.name, t.name, \
+                        CASE WHEN t.is_table_type = 1 THEN 'TABLE TYPE' ELSE 'ALIAS' END, \
+                        TYPE_NAME(t.system_type_id) \
+                 FROM sys.types t \
+                 JOIN sys.schemas s ON s.schema_id = t.schema_id \
+                 WHERE s.name = @P1 AND t.is_user_defined = 1 \
+                 ORDER BY t.name",
+                &[&target_schema],
+            )
+            .await
+            .map_err(map_tds_err)?
+            .into_first_result()
+            .await
+            .map_err(map_tds_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| TypeDef {
+                schema: r.get::<&str, _>(0).map(ToString::to_string),
+                name: r.get::<&str, _>(1).unwrap_or_default().to_string(),
+                kind: r.get::<&str, _>(2).unwrap_or("ALIAS").to_string(),
+                definition: r.get::<&str, _>(3).map(ToString::to_string),
             })
             .collect())
     }
@@ -827,8 +1013,17 @@ impl DbSession for MssqlSession {
         // also blocked every other operation for 4 round-trips).
         let sets = client
             .query(
-                "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE, c.COLUMN_DEFAULT, c.ORDINAL_POSITION, \
-                        CAST(ep.value AS NVARCHAR(MAX)) AS COLUMN_COMMENT \
+                "SELECT c.COLUMN_NAME, \
+                        CASE \
+                            WHEN c.CHARACTER_MAXIMUM_LENGTH IS NOT NULL THEN \
+                                c.DATA_TYPE + '(' + CASE WHEN c.CHARACTER_MAXIMUM_LENGTH = -1 THEN 'MAX' ELSE CAST(c.CHARACTER_MAXIMUM_LENGTH AS NVARCHAR(10)) END + ')' \
+                            WHEN c.DATA_TYPE IN ('decimal', 'numeric') AND c.NUMERIC_PRECISION IS NOT NULL THEN \
+                                c.DATA_TYPE + '(' + CAST(c.NUMERIC_PRECISION AS NVARCHAR(10)) + ',' + CAST(ISNULL(c.NUMERIC_SCALE, 0) AS NVARCHAR(10)) + ')' \
+                            ELSE c.DATA_TYPE \
+                        END, \
+                        c.IS_NULLABLE, c.COLUMN_DEFAULT, c.ORDINAL_POSITION, \
+                        CAST(ep.value AS NVARCHAR(MAX)) AS COLUMN_COMMENT, \
+                        CAST(ISNULL(sc.is_identity, 0) AS BIT) \
                  FROM INFORMATION_SCHEMA.COLUMNS c \
                  LEFT JOIN sys.schemas s ON s.name = c.TABLE_SCHEMA \
                  LEFT JOIN sys.objects o ON o.schema_id = s.schema_id AND o.name = c.TABLE_NAME \
@@ -837,7 +1032,7 @@ impl DbSession for MssqlSession {
                    ON ep.major_id = o.object_id AND ep.minor_id = sc.column_id \
                   AND ep.class = 1 AND ep.name = 'MS_Description' \
                  WHERE c.TABLE_SCHEMA = @P1 AND c.TABLE_NAME = @P2 ORDER BY c.ORDINAL_POSITION; \
-                 SELECT kcu.COLUMN_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' AND tc.TABLE_SCHEMA = @P1 AND tc.TABLE_NAME = @P2; \
+                 SELECT kcu.COLUMN_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' AND tc.TABLE_SCHEMA = @P1 AND tc.TABLE_NAME = @P2 ORDER BY kcu.ORDINAL_POSITION; \
                  SELECT fk.name, c1.name, s2.name, t2.name, c2.name, fk.update_referential_action_desc, fk.delete_referential_action_desc \
                  FROM sys.foreign_keys fk \
                  JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id \
@@ -858,12 +1053,22 @@ impl DbSession for MssqlSession {
                  LEFT JOIN sys.extended_properties ep \
                    ON ep.major_id = o.object_id AND ep.minor_id = 0 \
                   AND ep.class = 1 AND ep.name = 'MS_Description' \
-                 WHERE t.TABLE_SCHEMA = @P1 AND t.TABLE_NAME = @P2",
+                 WHERE t.TABLE_SCHEMA = @P1 AND t.TABLE_NAME = @P2; \
+                 SELECT p.partition_number, ps.name, pf.name, CAST(rv.value AS NVARCHAR(256)), p.rows \
+                 FROM sys.partitions p \
+                 JOIN sys.indexes i ON i.object_id = p.object_id AND i.index_id = p.index_id \
+                 JOIN sys.tables t ON t.object_id = p.object_id \
+                 JOIN sys.schemas s ON s.schema_id = t.schema_id \
+                 LEFT JOIN sys.partition_schemes ps ON ps.data_space_id = i.data_space_id \
+                 LEFT JOIN sys.partition_functions pf ON pf.function_id = ps.function_id \
+                 LEFT JOIN sys.partition_range_values rv ON rv.function_id = pf.function_id AND rv.boundary_id = p.partition_number \
+                 WHERE s.name = @P1 AND t.name = @P2 AND p.index_id IN (0, 1) AND ps.data_space_id IS NOT NULL \
+                 ORDER BY p.partition_number",
                 &[&target_schema, &table],
             )
             .await
             .map_err(map_tds_err)?;
-        let mut sets = collect_result_sets(sets, 6).await?;
+        let mut sets = collect_result_sets(sets, 7).await?;
         let col_rows = sets.next().unwrap_or_default();
 
         let pk_rows = sets.next().unwrap_or_default();
@@ -885,13 +1090,14 @@ impl DbSession for MssqlSession {
                     .get::<&str, _>(5)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
+                let is_identity = r.get::<bool, _>(6).unwrap_or(false);
                 ColumnDef {
                     is_primary_key: pk_cols.contains(&name),
                     name,
                     data_type,
                     nullable,
                     default_value,
-                    is_auto_increment: false,
+                    is_auto_increment: is_identity,
                     comment,
                     ordinal_position: pos,
                 }
@@ -925,6 +1131,7 @@ impl DbSession for MssqlSession {
         let idx_rows = sets.next().unwrap_or_default();
         let idx_col_rows = sets.next().unwrap_or_default();
         let type_rows = sets.next().unwrap_or_default();
+        let part_rows = sets.next().unwrap_or_default();
 
         // Key columns (no INCLUDE columns) in key order, per index name.
         let mut idx_cols: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -972,6 +1179,41 @@ impl DbSession for MssqlSession {
             })
         };
 
+        let partition_strategy = part_rows.first().and_then(|r| {
+            let ps = r.get::<&str, _>(1)?;
+            let pf = r.get::<&str, _>(2);
+            Some(match pf {
+                Some(f) => format!("SCHEME {ps} ({f})"),
+                None => format!("SCHEME {ps}"),
+            })
+        });
+        let partitions: Vec<PartitionInfo> = part_rows
+            .into_iter()
+            .map(|r| {
+                let num = r.get::<i32, _>(0).unwrap_or(1);
+                let scheme = r.get::<&str, _>(1).map(ToString::to_string);
+                let boundary = r.get::<&str, _>(3).map(|b| format!("<= {b}"));
+                let row_est = r.get::<i64, _>(4).map(|n| n.max(0) as u64);
+                PartitionInfo {
+                    schema: Some(target_schema.to_string()),
+                    name: format!("Partition #{num}"),
+                    strategy: scheme,
+                    expression: boundary,
+                    row_count_estimate: row_est,
+                    is_table: false,
+                }
+            })
+            .collect();
+
+        let unique_constraints: Vec<UniqueConstraintDef> = indexes
+            .iter()
+            .filter(|i| i.is_unique && !i.is_primary)
+            .map(|i| UniqueConstraintDef {
+                name: i.name.clone(),
+                columns: i.columns.clone(),
+            })
+            .collect();
+
         Ok(TableStructure {
             schema: Some(target_schema.to_string()),
             name: table.to_string(),
@@ -980,11 +1222,14 @@ impl DbSession for MssqlSession {
             primary_key,
             foreign_keys,
             indexes,
-            unique_constraints: vec![],
+            unique_constraints,
             triggers: vec![],
             comment: table_comment,
             // `%%physloc%%` is undocumented: tables without a key match by value.
             hidden_row_id: None,
+            partition_strategy,
+            partitions,
+            partition_parent: None,
         })
     }
 
@@ -1028,10 +1273,80 @@ impl DbSession for MssqlSession {
 
     async fn get_ddl(
         &self,
-        _object_type: &str,
+        object_type: &str,
         schema: Option<&str>,
         name: &str,
     ) -> DbResult<String> {
+        let lower = object_type.to_ascii_lowercase();
+        if lower == "sequence" {
+            let target_schema = schema.unwrap_or("dbo");
+            let mut guard = self.lock_client().await?;
+            let client = live(&mut guard)?;
+            let rows = client
+                .query(
+                    "SELECT TYPE_NAME(seq.system_type_id), \
+                            CAST(seq.start_value AS NVARCHAR(64)), \
+                            CAST(seq.increment AS NVARCHAR(64)), \
+                            CAST(seq.minimum_value AS NVARCHAR(64)), \
+                            CAST(seq.maximum_value AS NVARCHAR(64)), \
+                            CAST(seq.is_cycling AS BIT) \
+                     FROM sys.sequences seq \
+                     JOIN sys.schemas s ON s.schema_id = seq.schema_id \
+                     WHERE s.name = @P1 AND seq.name = @P2",
+                    &[&target_schema, &name],
+                )
+                .await
+                .map_err(map_tds_err)?
+                .into_first_result()
+                .await
+                .map_err(map_tds_err)?;
+            let q = SqlDialect::Mssql.quote_table(Some(target_schema), name);
+            if let Some(r) = rows.first() {
+                let dt = r.get::<&str, _>(0).unwrap_or("bigint");
+                let start = r.get::<&str, _>(1).unwrap_or("1");
+                let inc = r.get::<&str, _>(2).unwrap_or("1");
+                let min = r.get::<&str, _>(3);
+                let max = r.get::<&str, _>(4);
+                let cyc = r.get::<bool, _>(5).unwrap_or(false);
+                let mut ddl = format!(
+                    "CREATE SEQUENCE {q}\n  AS {dt}\n  START WITH {start}\n  INCREMENT BY {inc}"
+                );
+                if let Some(m) = min {
+                    ddl.push_str(&format!("\n  MINVALUE {m}"));
+                }
+                if let Some(m) = max {
+                    ddl.push_str(&format!("\n  MAXVALUE {m}"));
+                }
+                ddl.push_str(&format!("\n  {};", if cyc { "CYCLE" } else { "NO CYCLE" }));
+                return Ok(ddl);
+            }
+            return Ok(format!("CREATE SEQUENCE {q};"));
+        }
+        if matches!(
+            lower.as_str(),
+            "view" | "procedure" | "function" | "trigger"
+        ) {
+            let full = match schema.filter(|s| !s.is_empty()) {
+                Some(s) => format!("[{}].[{}]", s.replace(']', "]]"), name.replace(']', "]]")),
+                None => format!("[{}]", name.replace(']', "]]")),
+            };
+            let mut guard = self.lock_client().await?;
+            let client = live(&mut guard)?;
+            let rows = client
+                .query("SELECT OBJECT_DEFINITION(OBJECT_ID(@P1))", &[&full])
+                .await
+                .map_err(map_tds_err)?
+                .into_first_result()
+                .await
+                .map_err(map_tds_err)?;
+            if let Some(def) = rows
+                .first()
+                .and_then(|r| r.get::<&str, _>(0))
+                .filter(|d| !d.trim().is_empty())
+            {
+                return Ok(def.to_string());
+            }
+        }
         let structure = self.get_table_structure(schema, name).await?;
         let spec = plc_db_core::CreateTableSpec {
             schema: structure.schema,
@@ -1042,6 +1357,37 @@ impl DbSession for MssqlSession {
             comment: structure.comment,
         };
         Ok(plc_db_sql::build_create_table_sql(&spec, SqlDialect::Mssql).join(";\n") + ";")
+    }
+
+    async fn schema_fingerprints(
+        &self,
+        _database: Option<&str>,
+    ) -> DbResult<Option<std::collections::HashMap<String, String>>> {
+        let mut guard = self.lock_client().await?;
+        let client = live(&mut guard)?;
+        let rows = client
+            .simple_query(
+                "SELECT s.name, o.name, CONVERT(NVARCHAR(30), o.modify_date, 126) \
+                 FROM sys.objects o \
+                 JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0",
+            )
+            .await
+            .map_err(map_tds_err)?
+            .into_first_result()
+            .await
+            .map_err(map_tds_err)?;
+        let mut map = std::collections::HashMap::with_capacity(rows.len());
+        for r in rows {
+            if let (Some(s), Some(n), Some(m)) = (
+                r.get::<&str, _>(0),
+                r.get::<&str, _>(1),
+                r.get::<&str, _>(2),
+            ) {
+                map.insert(format!("{s}.{n}"), m.to_string());
+            }
+        }
+        Ok(Some(map))
     }
 
     async fn build_schema_cache(&self, database: Option<&str>) -> DbResult<SchemaCache> {
@@ -1092,6 +1438,8 @@ impl DbSession for MssqlSession {
                     },
                     row_count_estimate: None,
                     comment: None,
+                    is_partitioned: false,
+                    partition_parent: None,
                 }
             })
             .collect();
@@ -1187,6 +1535,15 @@ impl DbSession for MssqlSession {
         result.map(|_| ())
     }
 
+    fn transaction_state(&self) -> TransactionState {
+        let active = self.in_transaction.load(Ordering::Relaxed);
+        TransactionState {
+            manual: active,
+            pending: active,
+            pending_statements: u32::from(active),
+        }
+    }
+
     async fn begin_transaction(&self) -> DbResult<bool> {
         let mut guard = self.lock_client().await?;
         let client = live(&mut guard)?;
@@ -1209,6 +1566,16 @@ impl DbSession for MssqlSession {
         rollback_scope(live(&mut guard)?, TxScope::Own).await;
         self.in_transaction.store(false, Ordering::Relaxed);
         Ok(())
+    }
+
+    async fn set_auto_commit(&self, auto_commit: bool) -> DbResult<TransactionState> {
+        let active = self.in_transaction.load(Ordering::Relaxed);
+        if !auto_commit && !active {
+            let _ = self.begin_transaction().await?;
+        } else if auto_commit && active {
+            self.commit().await?;
+        }
+        Ok(self.transaction_state())
     }
 
     async fn execute_checked_transaction(
@@ -1408,6 +1775,15 @@ impl DbSession for MssqlSession {
         }
 
         let count_sql = build_count_sql(schema, table, where_clause, SqlDialect::Mssql);
+        let spans = plc_db_sql::split_sql_statements(&count_sql, SqlDialect::Mssql);
+        if spans.len() != 1 {
+            return Err(DbError::QueryFailed {
+                message: "Count query must be a single SQL statement.".into(),
+                line: None,
+                col: None,
+                detail: None,
+            });
+        }
         let timeout_clamped = timeout_ms.clamp(200, 30_000);
         let mut guard = self.lock_client_raw().await?;
         let discardable = self.can_discard_connection();
@@ -1416,22 +1792,32 @@ impl DbSession for MssqlSession {
             clear_rowcount(client, &self.rowcount_dirty)
                 .await
                 .map_err(map_tds_err)?;
-            let stream = client
-                .simple_query(&format!(
-                    "SET LOCK_TIMEOUT {timeout_clamped}; {count_sql}; SET LOCK_TIMEOUT -1"
-                ))
+            client
+                .simple_query(format!("SET LOCK_TIMEOUT {timeout_clamped}"))
+                .await
+                .map_err(map_tds_err)?
+                .into_results()
                 .await
                 .map_err(map_tds_err)?;
-            let rows = stream.into_first_result().await.map_err(map_tds_err)?;
-            let cnt = rows
-                .first()
-                .and_then(|r| {
-                    r.get::<i32, _>(0)
-                        .map(i64::from)
-                        .or_else(|| r.get::<i64, _>(0))
-                })
-                .unwrap_or(0);
-            Ok::<u64, DbError>(cnt.max(0) as u64)
+            let count_res = async {
+                let stream = client.simple_query(&count_sql).await.map_err(map_tds_err)?;
+                let rows = stream.into_first_result().await.map_err(map_tds_err)?;
+                let cnt = rows
+                    .first()
+                    .and_then(|r| {
+                        r.get::<i32, _>(0)
+                            .map(i64::from)
+                            .or_else(|| r.get::<i64, _>(0))
+                    })
+                    .unwrap_or(0);
+                Ok::<u64, DbError>(cnt.max(0) as u64)
+            }
+            .await;
+            let _ = match client.simple_query("SET LOCK_TIMEOUT -1").await {
+                Ok(s) => s.into_results().await.ok(),
+                Err(_) => None,
+            };
+            count_res
         };
 
         match tokio::time::timeout(Duration::from_millis(timeout_clamped), query_fut).await {

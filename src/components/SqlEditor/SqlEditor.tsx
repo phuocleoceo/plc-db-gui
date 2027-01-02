@@ -1,5 +1,5 @@
-import { autocompletion } from "@codemirror/autocomplete";
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { autocompletion, closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
+import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import {
   MSSQL,
   PLSQL,
@@ -9,14 +9,17 @@ import {
   StandardSQL,
   sql as sqlLang,
 } from "@codemirror/lang-sql";
+import { bracketMatching, foldGutter, foldKeymap, indentOnInput, indentUnit } from "@codemirror/language";
 import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
-import { searchKeymap } from "@codemirror/search";
+import { highlightSelectionMatches, searchKeymap } from "@codemirror/search";
 import { Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
 import {
   Decoration,
   type DecorationSet,
   EditorView,
+  highlightActiveLine,
+  highlightActiveLineGutter,
   keymap,
   lineNumbers,
   placeholder,
@@ -116,6 +119,50 @@ function dialectForEngine(engine: DatabaseEngine) {
   }
 }
 
+const EMPTY_ERRORS: SqlErrorDiagnostic[] = [];
+
+function buildIdeChromeTheme(isDark: boolean) {
+  return [
+    ...(isDark ? [oneDark] : []),
+    EditorView.theme(
+      {
+        "&": {
+          height: "100%",
+          backgroundColor: "var(--background)",
+          color: "var(--foreground)",
+        },
+        ".cm-gutters": {
+          backgroundColor: "var(--surface)",
+          color: "var(--muted)",
+          borderRight: "1px solid var(--border)",
+        },
+        ".cm-activeLine": {
+          backgroundColor: "color-mix(in srgb, var(--primary) 7%, transparent)",
+        },
+        ".cm-activeLineGutter": {
+          backgroundColor: "color-mix(in srgb, var(--primary) 12%, transparent)",
+          color: "var(--foreground)",
+        },
+        ".cm-selectionMatch": {
+          backgroundColor: "color-mix(in srgb, var(--primary) 22%, transparent)",
+          borderRadius: "2px",
+        },
+        ".cm-matchingBracket": {
+          backgroundColor: "color-mix(in srgb, var(--primary) 28%, transparent)",
+          outline: "1px solid color-mix(in srgb, var(--primary) 55%, transparent)",
+        },
+        ".cm-scroller": { overflow: "auto" },
+        ".cm-exec-flash": {
+          backgroundColor: "color-mix(in srgb, var(--primary) 28%, transparent)",
+          borderRadius: "2px",
+          transition: "background-color 250ms ease-out",
+        },
+      },
+      { dark: isDark },
+    ),
+  ];
+}
+
 /** Memoized: only re-renders when its own props change (e.g. `value`), not on every parent render. */
 export const SqlEditor = memo(function SqlEditor({
   value,
@@ -123,9 +170,9 @@ export const SqlEditor = memo(function SqlEditor({
   engine,
   schemaCache,
   isDark,
-  fontSize = 13,
+  fontSize = 11,
   accentColor,
-  errors = [],
+  errors = EMPTY_ERRORS,
   onRunCurrent,
   onRunAll,
   onCancel,
@@ -135,10 +182,14 @@ export const SqlEditor = memo(function SqlEditor({
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const customSnippets = useUiStore((s) => s.customSnippets);
+  const editorTabSize = useUiStore((s) => s.editorTabSize);
+  const editorWordWrap = useUiStore((s) => s.editorWordWrap);
+  const editorShowLineNumbers = useUiStore((s) => s.editorShowLineNumbers);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const themeCompartment = useRef(new Compartment());
   const schemaCompartment = useRef(new Compartment());
   const fontCompartment = useRef(new Compartment());
+  const prefsCompartment = useRef(new Compartment());
   const completionIndexRef = useRef<PrecomputedCompletions | null>(null);
   /** Inputs the current completion index was compiled for (avoids compiling twice on mount). */
   const compiledForRef = useRef<{
@@ -267,10 +318,23 @@ export const SqlEditor = memo(function SqlEditor({
       },
     ]);
 
+    const buildPrefsExt = () => [
+      ...(editorShowLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : []),
+      ...(editorWordWrap ? [EditorView.lineWrapping] : []),
+      EditorState.tabSize.of(editorTabSize),
+      indentUnit.of(" ".repeat(editorTabSize)),
+    ];
+
     const state = EditorState.create({
       doc: value,
       extensions: [
-        lineNumbers(),
+        prefsCompartment.current.of(buildPrefsExt()),
+        foldGutter(),
+        highlightActiveLine(),
+        bracketMatching(),
+        closeBrackets(),
+        indentOnInput(),
+        highlightSelectionMatches(),
         history(),
         flashRangeField,
         placeholder(
@@ -286,9 +350,16 @@ export const SqlEditor = memo(function SqlEditor({
           }),
           buildSqlHoverExtension(schemaCache, engine),
         ]),
-        themeCompartment.current.of(isDark ? oneDark : []),
+        themeCompartment.current.of(buildIdeChromeTheme(isDark)),
         customKeymap,
-        keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
+        keymap.of([
+          indentWithTab,
+          ...closeBracketsKeymap,
+          ...foldKeymap,
+          ...defaultKeymap,
+          ...historyKeymap,
+          ...searchKeymap,
+        ]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
             const text = update.state.doc.toString();
@@ -296,18 +367,12 @@ export const SqlEditor = memo(function SqlEditor({
             callbacksRef.current.onChange(text);
           }
         }),
-        EditorView.theme({
-          "&": { height: "100%" },
-          ".cm-scroller": { overflow: "auto", fontFamily: "var(--font-mono)" },
-          ".cm-exec-flash": {
-            backgroundColor: "color-mix(in srgb, var(--primary) 28%, transparent)",
-            borderRadius: "2px",
-            transition: "background-color 250ms ease-out",
-          },
-        }),
         fontCompartment.current.of(
           EditorView.theme({
-            "&": { fontSize: `${fontSize}px` },
+            "&": { fontSize: `${fontSize}px`, fontFamily: "var(--font-sans)" },
+            ".cm-scroller": { fontFamily: "var(--font-sans)", lineHeight: "1.5" },
+            ".cm-tooltip": { fontFamily: "var(--font-sans)" },
+            ".cm-tooltip.cm-tooltip-autocomplete > ul": { fontFamily: "var(--font-sans)" },
           }),
         ),
       ],
@@ -345,22 +410,39 @@ export const SqlEditor = memo(function SqlEditor({
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: themeCompartment.current.reconfigure(isDark ? oneDark : []),
+      effects: themeCompartment.current.reconfigure(buildIdeChromeTheme(isDark)),
     });
   }, [isDark]);
 
-  // Sync editor font size dynamically from Settings
+  // Sync editor font size dynamically from Settings (P3-01)
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
       effects: fontCompartment.current.reconfigure(
         EditorView.theme({
-          "&": { fontSize: `${fontSize}px` },
+          "&": { fontSize: `${fontSize}px`, fontFamily: "var(--font-sans)" },
+          ".cm-scroller": { fontFamily: "var(--font-sans)", lineHeight: "1.5" },
+          ".cm-tooltip": { fontFamily: "var(--font-sans)" },
+          ".cm-tooltip.cm-tooltip-autocomplete > ul": { fontFamily: "var(--font-sans)" },
         }),
       ),
     });
   }, [fontSize]);
+
+  // Sync tab size, word wrap, and line numbers dynamically (P3-01)
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: prefsCompartment.current.reconfigure([
+        ...(editorShowLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : []),
+        ...(editorWordWrap ? [EditorView.lineWrapping] : []),
+        EditorState.tabSize.of(editorTabSize),
+        indentUnit.of(" ".repeat(editorTabSize)),
+      ]),
+    });
+  }, [editorShowLineNumbers, editorWordWrap, editorTabSize]);
 
   // U-10: Recompute completion index & hover extension ONLY when schemaCache/engine/snippets change
   useEffect(() => {

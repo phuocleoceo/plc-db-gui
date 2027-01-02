@@ -87,6 +87,32 @@ impl LocalStore {
         Self::open_in_dir(data_dir)
     }
 
+    /// Opens the local store, backing up and recreating the SQLite file if it is corrupted (P1-10).
+    pub fn open_default_with_recovery() -> DbResult<Self> {
+        match Self::open_default() {
+            Ok(store) => Ok(store),
+            Err(first_err) => {
+                tracing::error!(
+                    "Local store open/migration failed ({first_err}); attempting corrupt DB recovery"
+                );
+                let dirs = ProjectDirs::from("dev", "plcdbgui", "plc-db-gui").ok_or(first_err)?;
+                let data_dir = dirs.data_local_dir().to_path_buf();
+                let db_path = data_dir.join("plc_db_gui_store.sqlite");
+                if db_path.exists() {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let backup = data_dir.join(format!("plc_db_gui_store.sqlite.corrupt.{ts}"));
+                    let _ = fs::rename(&db_path, &backup);
+                    let _ = fs::remove_file(data_dir.join("plc_db_gui_store.sqlite-wal"));
+                    let _ = fs::remove_file(data_dir.join("plc_db_gui_store.sqlite-shm"));
+                }
+                Self::open_in_dir(data_dir)
+            }
+        }
+    }
+
     pub fn open_in_dir(data_dir: PathBuf) -> DbResult<Self> {
         fs::create_dir_all(&data_dir)?;
         let db_path = data_dir.join("plc_db_gui_store.sqlite");
@@ -112,7 +138,8 @@ impl LocalStore {
     }
 
     fn migrate(&self) -> DbResult<()> {
-        let conn = self
+        const CURRENT_SCHEMA_VERSION: i32 = 2;
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| DbError::Storage(e.to_string()))?;
@@ -124,7 +151,20 @@ impl LocalStore {
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
+            "#,
+        )
+        .map_err(|e| DbError::Storage(format!("Local store pragma setup failed: {e}")))?;
 
+        let user_version: i32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
+
+        if user_version < CURRENT_SCHEMA_VERSION {
+            let tx = conn
+                .transaction()
+                .map_err(|e| DbError::Storage(format!("Migration transaction failed: {e}")))?;
+            tx.execute_batch(
+                r#"
             CREATE TABLE IF NOT EXISTS connection_folders (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -203,8 +243,13 @@ impl LocalStore {
                 starred_at TEXT NOT NULL
             );
             "#,
-        )
-        .map_err(|e| DbError::Storage(format!("Local store migration failed: {e}")))?;
+            )
+            .map_err(|e| DbError::Storage(format!("Local store migration failed: {e}")))?;
+            tx.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))
+                .map_err(|e| DbError::Storage(format!("Failed to bump user_version: {e}")))?;
+            tx.commit()
+                .map_err(|e| DbError::Storage(format!("Migration commit failed: {e}")))?;
+        }
         Ok(())
     }
 
@@ -403,6 +448,7 @@ impl LocalStore {
                 r#"
                 DELETE FROM query_history
                 WHERE connection_id = ?1
+                  AND id NOT IN (SELECT history_id FROM starred_history)
                   AND executed_at < (
                     SELECT executed_at FROM query_history
                     WHERE connection_id = ?1
@@ -653,6 +699,20 @@ impl LocalStore {
             ],
         )
         .map_err(|e| DbError::Storage(e.to_string()))?;
+
+        // Retain at most 10,000 newest audit rows (P1-10).
+        const MAX_AUDIT_LOGS: i64 = 10_000;
+        let _ = conn.execute(
+            r#"
+            DELETE FROM audit_logs
+            WHERE id NOT IN (
+                SELECT id FROM audit_logs
+                ORDER BY timestamp DESC
+                LIMIT ?1
+            )
+            "#,
+            params![MAX_AUDIT_LOGS],
+        );
         Ok(())
     }
 

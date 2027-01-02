@@ -9,9 +9,11 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  Square,
+  Trash2,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api, type DatabaseEngine, type SchemaCache } from "../../lib/bindings";
 import { errorText } from "../../lib/format";
 import { useUiStore } from "../../stores/useUiStore";
@@ -27,7 +29,8 @@ interface AiMessage {
 interface AiAssistantDrawerProps {
   engine: DatabaseEngine;
   schemaCache: SchemaCache | null;
-  currentSql: string;
+  currentSql?: string;
+  getCurrentSql?: () => string;
   explainPlan?: string | null;
   lastError?: string | null;
   onInsertSql: (sql: string) => void;
@@ -64,6 +67,7 @@ export function AiAssistantDrawer({
   engine,
   schemaCache,
   currentSql,
+  getCurrentSql,
   explainPlan,
   lastError,
   onInsertSql,
@@ -78,10 +82,14 @@ export function AiAssistantDrawer({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+
+  const resolveCurrentSql = () => (getCurrentSql ? getCurrentSql() : (currentSql ?? ""));
 
   const sendPrompt = async (userText: string) => {
     const trimmed = userText.trim();
-    if (!trimmed || !aiConfig.enabled) return;
+    if (!trimmed || !aiConfig.enabled || loading) return;
+    const seq = ++requestSeqRef.current;
 
     const userMsg: AiMessage = {
       id: `u-${Date.now()}`,
@@ -116,6 +124,7 @@ export function AiAssistantDrawer({
       });
 
       const assistantText = resp.content;
+      if (requestSeqRef.current !== seq) return;
       if (!assistantText.trim()) {
         throw new Error("Empty response from AI provider.");
       }
@@ -130,10 +139,25 @@ export function AiAssistantDrawer({
         },
       ]);
     } catch (err) {
+      if (requestSeqRef.current !== seq) return;
       setError(errorText(err));
     } finally {
-      setLoading(false);
+      if (requestSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
+  };
+
+  const handleCancelRequest = () => {
+    requestSeqRef.current += 1;
+    setLoading(false);
+  };
+
+  const handleClearChat = () => {
+    requestSeqRef.current += 1;
+    setLoading(false);
+    setMessages([]);
+    setError(null);
   };
 
   return (
@@ -145,6 +169,16 @@ export function AiAssistantDrawer({
           {aiConfig.enabled && <Badge variant="dev">{aiConfig.provider}</Badge>}
         </div>
         <div className="flex items-center gap-1">
+          {messages.length > 0 && (
+            <button
+              type="button"
+              onClick={handleClearChat}
+              title="Clear chat history"
+              className="rounded p-1 text-muted hover:bg-surface-muted hover:text-foreground"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
@@ -191,14 +225,16 @@ export function AiAssistantDrawer({
             <Button
               variant="outline"
               size="xs"
-              disabled={loading || !currentSql.trim()}
-              onClick={() =>
+              disabled={loading}
+              onClick={() => {
+                const liveSql = resolveCurrentSql();
+                if (!liveSql.trim()) return;
                 void sendPrompt(
-                  `Explain what this ${engine} SQL query does and suggest any index or rewrite optimizations:\n\n\`\`\`sql\n${currentSql.slice(0, 4000)}\n\`\`\`${
+                  `Explain what this ${engine} SQL query does and suggest any index or rewrite optimizations:\n\n\`\`\`sql\n${liveSql.slice(0, 4000)}\n\`\`\`${
                     explainPlan ? `\n\nExplain Plan:\n${explainPlan.slice(0, 2000)}` : ""
                   }`,
-                )
-              }
+                );
+              }}
             >
               <Sparkles className="h-3 w-3" />
               Explain / Optimize
@@ -208,11 +244,12 @@ export function AiAssistantDrawer({
                 variant="outline"
                 size="xs"
                 disabled={loading}
-                onClick={() =>
+                onClick={() => {
+                  const liveSql = resolveCurrentSql();
                   void sendPrompt(
-                    `Fix this ${engine} SQL error:\nError: ${lastError}\n\nSQL:\n\`\`\`sql\n${currentSql.slice(0, 4000)}\n\`\`\``,
-                  )
-                }
+                    `Fix this ${engine} SQL error:\nError: ${lastError}\n\nSQL:\n\`\`\`sql\n${liveSql.slice(0, 4000)}\n\`\`\``,
+                  );
+                }}
               >
                 Fix Last Error
               </Button>
@@ -239,7 +276,7 @@ export function AiAssistantDrawer({
                   <div className="mb-1 text-[10px] font-semibold uppercase text-muted">
                     {m.role === "user" ? "You" : aiConfig.model}
                   </div>
-                  <div className="whitespace-pre-wrap break-words font-sans leading-relaxed">
+                  <div className="whitespace-pre-wrap break-words leading-relaxed">
                     {m.content}
                   </div>
                   {m.sqlBlock && (
@@ -304,25 +341,32 @@ export function AiAssistantDrawer({
                 onKeyDown={(e) => {
                   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                     e.preventDefault();
-                    void sendPrompt(prompt);
+                    if (!loading) void sendPrompt(prompt);
                   }
                 }}
                 placeholder="Describe the SQL query you need (Cmd/Ctrl+Enter to send)..."
                 className="resize-none text-xs"
               />
               <div className="flex items-center justify-between">
-                <span className="truncate font-mono text-[10px] text-muted">
+                <span className="truncate text-[10px] text-muted">
                   {aiConfig.model}
                 </span>
-                <Button
-                  variant="primary"
-                  size="xs"
-                  disabled={loading || !prompt.trim()}
-                  onClick={() => void sendPrompt(prompt)}
-                >
-                  <Send className="h-3 w-3" />
-                  Send
-                </Button>
+                {loading ? (
+                  <Button variant="outline" size="xs" onClick={handleCancelRequest}>
+                    <Square className="h-3 w-3" />
+                    Cancel
+                  </Button>
+                ) : (
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    disabled={!prompt.trim()}
+                    onClick={() => void sendPrompt(prompt)}
+                  >
+                    <Send className="h-3 w-3" />
+                    Send
+                  </Button>
+                )}
               </div>
             </div>
           </div>

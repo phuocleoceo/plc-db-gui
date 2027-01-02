@@ -1,4 +1,3 @@
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { Bot, Code2, Download, FolderKanban, KeyRound, Plus, Settings2, Trash2, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Badge, Button, Input, ModalDialog, Select, Switch, Textarea } from "../ui/primitives";
@@ -33,6 +32,12 @@ export function SettingsModal() {
   const setLanguage = useUiStore((s) => s.setLanguage);
   const editorFontSize = useUiStore((s) => s.editorFontSize);
   const setEditorFontSize = useUiStore((s) => s.setEditorFontSize);
+  const editorTabSize = useUiStore((s) => s.editorTabSize);
+  const setEditorTabSize = useUiStore((s) => s.setEditorTabSize);
+  const editorWordWrap = useUiStore((s) => s.editorWordWrap);
+  const setEditorWordWrap = useUiStore((s) => s.setEditorWordWrap);
+  const editorShowLineNumbers = useUiStore((s) => s.editorShowLineNumbers);
+  const setEditorShowLineNumbers = useUiStore((s) => s.setEditorShowLineNumbers);
   const defaultRowLimit = useUiStore((s) => s.defaultRowLimit);
   const setDefaultRowLimit = useUiStore((s) => s.setDefaultRowLimit);
   const defaultPageSize = useUiStore((s) => s.defaultPageSize);
@@ -75,10 +80,11 @@ export function SettingsModal() {
   }, [open, tab]);
 
   const handleExportConnections = async () => {
-    const chosen = await saveDialog({
-      defaultPath: "plc-db-gui-connections.json",
-      filters: [{ name: "JSON", extensions: ["json"] }],
-    });
+    const chosen = await api.pickSaveFile(
+      "plc-db-gui-connections.json",
+      "JSON",
+      ["json"],
+    );
     if (!chosen) return;
     try {
       const sanitizedConnections = connections.map((c) => ({
@@ -107,11 +113,8 @@ export function SettingsModal() {
   };
 
   const handleImportConnections = async () => {
-    const chosen = await openDialog({
-      multiple: false,
-      filters: [{ name: "JSON", extensions: ["json"] }],
-    });
-    if (typeof chosen !== "string") return;
+    const chosen = await api.pickOpenFile("JSON", ["json"]);
+    if (!chosen) return;
     try {
       const text = await api.readTextFile(chosen);
       const parsed = JSON.parse(text) as Partial<ExportedConnectionsBundle>;
@@ -224,19 +227,50 @@ export function SettingsModal() {
               </div>
             </div>
 
-            <div className="grid grid-cols-4 gap-3">
+            <div className="grid grid-cols-3 gap-3">
               <div className="space-y-1">
-                <span className="block font-medium text-muted">Editor Font</span>
+                <span className="block font-medium text-muted">Editor Font Size</span>
                 <Select
                   aria-label="Editor Font Size"
                   value={String(editorFontSize)}
                   onValueChange={(v) => setEditorFontSize(Number(v))}
-                  options={[11, 12, 13, 14, 15, 16, 18].map((n) => ({
+                  options={[10, 11, 12, 13, 14, 15, 16, 18].map((n) => ({
                     value: String(n),
                     label: `${n} px`,
                   }))}
                 />
               </div>
+              <div className="space-y-1">
+                <span className="block font-medium text-muted">Tab Size</span>
+                <Select
+                  aria-label="Editor Tab Size"
+                  value={String(editorTabSize)}
+                  onValueChange={(v) => setEditorTabSize(Number(v))}
+                  options={[
+                    { value: "2", label: "2 spaces" },
+                    { value: "4", label: "4 spaces" },
+                  ]}
+                />
+              </div>
+              <div className="space-y-1">
+                <span className="block font-medium text-muted">Timeout Guard</span>
+                <Select
+                  aria-label="Query Timeout Guard"
+                  value={String(queryTimeoutSeconds)}
+                  onValueChange={(v) => setQueryTimeoutSeconds(Number(v))}
+                  options={[
+                    { value: "0", label: "No Limit" },
+                    { value: "15", label: "15 seconds" },
+                    { value: "30", label: "30 seconds" },
+                    { value: "60", label: "60 seconds" },
+                    { value: "120", label: "2 minutes" },
+                    { value: "300", label: "5 minutes" },
+                  ]}
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1">
                 <span className="block font-medium text-muted">Row Limit</span>
                 <Select
@@ -261,20 +295,24 @@ export function SettingsModal() {
                   }))}
                 />
               </div>
-              <div className="space-y-1">
-                <span className="block font-medium text-muted">Timeout Guard</span>
-                <Select
-                  aria-label="Query Timeout Guard"
-                  value={String(queryTimeoutSeconds)}
-                  onValueChange={(v) => setQueryTimeoutSeconds(Number(v))}
-                  options={[
-                    { value: "0", label: "No Limit" },
-                    { value: "15", label: "15 seconds" },
-                    { value: "30", label: "30 seconds" },
-                    { value: "60", label: "60 seconds" },
-                    { value: "120", label: "2 minutes" },
-                    { value: "300", label: "5 minutes" },
-                  ]}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="flex items-center justify-between rounded border border-border bg-surface-muted/40 px-3 py-2">
+                <div>
+                  <div className="font-medium text-foreground">Word Wrap</div>
+                  <div className="text-[11px] text-muted">Wrap long SQL lines in editor</div>
+                </div>
+                <Switch checked={editorWordWrap} onCheckedChange={setEditorWordWrap} />
+              </div>
+              <div className="flex items-center justify-between rounded border border-border bg-surface-muted/40 px-3 py-2">
+                <div>
+                  <div className="font-medium text-foreground">Line Numbers</div>
+                  <div className="text-[11px] text-muted">Show gutter line numbers</div>
+                </div>
+                <Switch
+                  checked={editorShowLineNumbers}
+                  onCheckedChange={setEditorShowLineNumbers}
                 />
               </div>
             </div>
@@ -454,7 +492,7 @@ export function SettingsModal() {
                 value={snipBody}
                 onChange={(e) => setSnipBody(e.target.value)}
                 placeholder="SELECT * FROM users WHERE active = true LIMIT 100;"
-                className="font-mono text-xs"
+                className="text-xs"
               />
               <div className="flex justify-end">
                 <Button
@@ -495,7 +533,7 @@ export function SettingsModal() {
                         <Badge variant="dev">{sn.trigger}</Badge>
                         <span className="font-medium text-foreground">{sn.label}</span>
                       </div>
-                      <pre className="mt-1 line-clamp-2 font-mono text-[10.5px] text-muted">
+                      <pre className="mt-1 line-clamp-2 text-[10.5px] text-muted">
                         {sn.sql}
                       </pre>
                     </div>

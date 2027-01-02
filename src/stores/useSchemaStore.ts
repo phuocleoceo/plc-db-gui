@@ -6,9 +6,11 @@ import {
   type RoutineDef,
   type SchemaCache,
   type SchemaInfo,
+  type SequenceDef,
   type TableStructure,
   type TableSummary,
   type TriggerDef,
+  type TypeDef,
 } from "../lib/bindings";
 import { errorText } from "../lib/format";
 import { useConnectionStore } from "./useConnectionStore";
@@ -20,6 +22,8 @@ export interface SessionMetadata {
   tablesBySchema: Record<string, TableSummary[]>;
   triggersBySchema?: Record<string, TriggerDef[]>;
   routinesBySchema?: Record<string, RoutineDef[]>;
+  sequencesBySchema?: Record<string, SequenceDef[]>;
+  typesBySchema?: Record<string, TypeDef[]>;
   structuresByTable?: Record<string, TableStructure>;
   cache: SchemaCache | null;
   loading: boolean;
@@ -44,6 +48,16 @@ interface SchemaStoreState {
     database: string | null,
     schema: string | null,
   ) => Promise<RoutineDef[]>;
+  loadSequencesForSchema: (
+    sessionId: string,
+    database: string | null,
+    schema: string | null,
+  ) => Promise<SequenceDef[]>;
+  loadTypesForSchema: (
+    sessionId: string,
+    database: string | null,
+    schema: string | null,
+  ) => Promise<TypeDef[]>;
   loadTableStructureCached: (
     sessionId: string,
     schema: string | null,
@@ -156,10 +170,12 @@ export const useSchemaStore = create<SchemaStoreState>((set, get) => ({
         bySession: {
           ...state.bySession,
           [sessionId]: {
-            databases: state.bySession[sessionId]?.databases ?? [],
-            schemas: state.bySession[sessionId]?.schemas ?? [],
-            tablesBySchema: state.bySession[sessionId]?.tablesBySchema ?? {},
-            cache: state.bySession[sessionId]?.cache ?? null,
+            ...(state.bySession[sessionId] ?? {
+              databases: [],
+              schemas: [],
+              tablesBySchema: {},
+              cache: null,
+            }),
             loading: true,
           },
         },
@@ -221,18 +237,22 @@ export const useSchemaStore = create<SchemaStoreState>((set, get) => ({
 
         // Show the tree now: the autocomplete cache below reads every column, which
         // takes far longer on large schemas (and Oracle serves one call at a time).
-        set((state) => ({
-          bySession: {
-            ...state.bySession,
-            [sessionId]: {
-              databases,
-              schemas,
-              tablesBySchema: { ...state.bySession[sessionId]?.tablesBySchema, ...loaded },
-              cache: state.bySession[sessionId]?.cache ?? null,
-              loading: true,
+        set((state) => {
+          const prev = state.bySession[sessionId];
+          return {
+            bySession: {
+              ...state.bySession,
+              [sessionId]: {
+                ...prev,
+                databases,
+                schemas,
+                tablesBySchema: { ...prev?.tablesBySchema, ...loaded },
+                cache: prev?.cache ?? null,
+                loading: true,
+              },
             },
-          },
-        }));
+          };
+        });
 
         const rawCache = await api
           .getSchemaCache(sessionId, null, forceRefresh)
@@ -300,25 +320,30 @@ export const useSchemaStore = create<SchemaStoreState>((set, get) => ({
     const existing = inflightTables.get(inflightKey);
     if (existing) return existing;
 
+    const gen = generationBySession.get(sessionId);
     const promise = (async () => {
       try {
         const tables = await api.listTables(sessionId, database, schema);
-        const cur = get().bySession[sessionId];
-        set((state) => ({
-          bySession: {
-            ...state.bySession,
-            [sessionId]: {
-              databases: cur?.databases ?? [],
-              schemas: cur?.schemas ?? [],
-              cache: cur?.cache ?? null,
-              loading: false,
-              tablesBySchema: {
-                ...(cur?.tablesBySchema ?? {}),
-                [key]: tables,
+        if (gen !== undefined && generationBySession.get(sessionId) !== gen) {
+          return tables;
+        }
+        set((state) => {
+          const cur = state.bySession[sessionId];
+          if (!cur) return state;
+          return {
+            bySession: {
+              ...state.bySession,
+              [sessionId]: {
+                ...cur,
+                loading: false,
+                tablesBySchema: {
+                  ...cur.tablesBySchema,
+                  [key]: tables,
+                },
               },
             },
-          },
-        }));
+          };
+        });
         return tables;
       } finally {
         inflightTables.delete(inflightKey);
@@ -365,6 +390,44 @@ export const useSchemaStore = create<SchemaStoreState>((set, get) => ({
       };
     });
     return routines;
+  },
+
+  loadSequencesForSchema: async (sessionId, database, schema) => {
+    const key = schema ?? database ?? "default";
+    const sequences = await api.listSequences(sessionId, database, schema);
+    set((state) => {
+      const cur = state.bySession[sessionId];
+      if (!cur) return state;
+      return {
+        bySession: {
+          ...state.bySession,
+          [sessionId]: {
+            ...cur,
+            sequencesBySchema: { ...(cur.sequencesBySchema ?? {}), [key]: sequences },
+          },
+        },
+      };
+    });
+    return sequences;
+  },
+
+  loadTypesForSchema: async (sessionId, database, schema) => {
+    const key = schema ?? database ?? "default";
+    const types = await api.listTypes(sessionId, database, schema);
+    set((state) => {
+      const cur = state.bySession[sessionId];
+      if (!cur) return state;
+      return {
+        bySession: {
+          ...state.bySession,
+          [sessionId]: {
+            ...cur,
+            typesBySchema: { ...(cur.typesBySchema ?? {}), [key]: types },
+          },
+        },
+      };
+    });
+    return types;
   },
 
   loadTableStructureCached: async (sessionId, schema, table, forceRefresh = false) => {

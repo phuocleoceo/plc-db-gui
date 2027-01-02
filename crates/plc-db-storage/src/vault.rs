@@ -11,6 +11,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use tracing::warn;
+use zeroize::Zeroize;
 
 const SERVICE_NAME: &str = "dev.plcdbgui.credentials";
 
@@ -84,11 +85,17 @@ fn decode_b64(raw: &str, what: &str) -> DbResult<Vec<u8>> {
         .map_err(|e| DbError::Vault(format!("Invalid vault {what}: {e}")))
 }
 
-/// Writes a private file (0600) in one step: a crash leaves the old content.
+/// Writes a private file (0600 on Unix) in one step: a crash leaves the old content.
 fn write_private(path: &Path, contents: &[u8], replace: bool) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     tmp.write_all(contents)?;
     tmp.as_file().sync_all()?;
     let saved = if replace {
@@ -97,6 +104,135 @@ fn write_private(path: &Path, contents: &[u8], replace: bool) -> std::io::Result
         tmp.persist_noclobber(path)
     };
     saved.map(|_| ()).map_err(|e| e.error)
+}
+
+#[cfg(windows)]
+fn dpapi_protect(plain: &[u8]) -> DbResult<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let mut in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(plain.len())
+            .map_err(|_| DbError::Vault("Vault key too large for DPAPI".into()))?,
+        pbData: plain.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &mut in_blob,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return Err(DbError::Vault(
+            "Windows DPAPI CryptProtectData failed".into(),
+        ));
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let protected = slice.to_vec();
+    unsafe {
+        LocalFree(out_blob.pbData as _);
+    }
+    Ok(protected)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(protected: &[u8]) -> DbResult<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let mut in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(protected.len())
+            .map_err(|_| DbError::Vault("Protected key too large for DPAPI".into()))?,
+        pbData: protected.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &mut in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return Err(DbError::Vault(
+            "Windows DPAPI CryptUnprotectData failed".into(),
+        ));
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let plain = slice.to_vec();
+    unsafe {
+        LocalFree(out_blob.pbData as _);
+    }
+    Ok(plain)
+}
+
+fn encode_key_file(key: &[u8; 32]) -> DbResult<String> {
+    #[cfg(windows)]
+    {
+        let mut protected = dpapi_protect(key)?;
+        let b64 = format!(
+            "dpapi:{}",
+            base64::engine::general_purpose::STANDARD.encode(&protected)
+        );
+        protected.zeroize();
+        Ok(b64)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(base64::engine::general_purpose::STANDARD.encode(key))
+    }
+}
+
+fn decode_key_file(raw: &str) -> DbResult<([u8; 32], bool)> {
+    let trimmed = raw.trim();
+    #[cfg(windows)]
+    {
+        if let Some(b64) = trimmed.strip_prefix("dpapi:") {
+            let protected = decode_b64(b64, "dpapi key")?;
+            let mut plain = dpapi_unprotect(&protected)?;
+            let arr: [u8; 32] = plain
+                .as_slice()
+                .try_into()
+                .map_err(|_| DbError::Vault("Invalid vault key length".into()))?;
+            plain.zeroize();
+            return Ok((arr, false));
+        }
+        let mut decoded = decode_b64(trimmed, "key")?;
+        let arr: [u8; 32] = decoded
+            .as_slice()
+            .try_into()
+            .map_err(|_| DbError::Vault("Invalid vault key length".into()))?;
+        decoded.zeroize();
+        return Ok((arr, true));
+    }
+    #[cfg(not(windows))]
+    {
+        let mut decoded = decode_b64(trimmed, "key")?;
+        let arr: [u8; 32] = decoded
+            .as_slice()
+            .try_into()
+            .map_err(|_| DbError::Vault("Invalid vault key length".into()))?;
+        decoded.zeroize();
+        Ok((arr, false))
+    }
 }
 
 impl EncryptedFileVault {
@@ -111,15 +247,21 @@ impl EncryptedFileVault {
     }
 
     fn load_key(&self) -> DbResult<Option<[u8; 32]>> {
-        let raw = match fs::read_to_string(&self.key_path) {
+        let mut raw = match fs::read_to_string(&self.key_path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(DbError::Vault(format!("Failed to read vault key: {e}"))),
         };
-        decode_b64(&raw, "key")?
-            .try_into()
-            .map(Some)
-            .map_err(|_| DbError::Vault("Invalid vault key length".into()))
+        let decoded = decode_key_file(&raw);
+        raw.zeroize();
+        let (key, needs_upgrade) = decoded?;
+        if needs_upgrade {
+            if let Ok(mut encoded) = encode_key_file(&key) {
+                let _ = write_private(&self.key_path, encoded.as_bytes(), true);
+                encoded.zeroize();
+            }
+        }
+        Ok(Some(key))
     }
 
     fn load_or_create_key(&self) -> DbResult<[u8; 32]> {
@@ -128,14 +270,21 @@ impl EncryptedFileVault {
         }
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
-        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
-        match write_private(&self.key_path, encoded.as_bytes(), false) {
+        let mut encoded = encode_key_file(&key)?;
+        let res = write_private(&self.key_path, encoded.as_bytes(), false);
+        encoded.zeroize();
+        match res {
             Ok(()) => Ok(key),
             // Another instance was faster: use its key.
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => self
-                .load_key()?
-                .ok_or_else(|| DbError::Vault("The vault key disappeared".into())),
-            Err(e) => Err(DbError::Vault(format!("Failed to create vault key: {e}"))),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                key.zeroize();
+                self.load_key()?
+                    .ok_or_else(|| DbError::Vault("The vault key disappeared".into()))
+            }
+            Err(e) => {
+                key.zeroize();
+                Err(DbError::Vault(format!("Failed to create vault key: {e}")))
+            }
         }
     }
 
@@ -154,7 +303,7 @@ impl EncryptedFileVault {
             Err(e) => return Err(DbError::Vault(format!("Failed to read vault file: {e}"))),
         };
         let env: EncryptedVaultFile = serde_json::from_str(&raw)?;
-        let key = match &env.salt_b64 {
+        let mut key = match &env.salt_b64 {
             Some(salt) => self.legacy_key(&decode_b64(salt, "salt")?)?,
             None => self.load_key()?.ok_or_else(|| {
                 DbError::Vault(format!(
@@ -165,14 +314,19 @@ impl EncryptedFileVault {
         };
         let nonce = decode_b64(&env.nonce_b64, "nonce")?;
         if nonce.len() != 12 {
+            key.zeroize();
             return Err(DbError::Vault("Invalid vault nonce length".into()));
         }
         let ciphertext = decode_b64(&env.ciphertext_b64, "ciphertext")?;
-        let plaintext = Aes256Gcm::new_from_slice(&key)
-            .map_err(|e| DbError::Vault(format!("Cipher init failed: {e}")))?
+        let cipher = Aes256Gcm::new_from_slice(&key)
+            .map_err(|e| DbError::Vault(format!("Cipher init failed: {e}")));
+        key.zeroize();
+        let mut plaintext = cipher?
             .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
             .map_err(|_| DbError::Vault("Vault decryption failed".into()))?;
-        let map: HashMap<String, String> = serde_json::from_slice(&plaintext)?;
+        let parsed = serde_json::from_slice::<HashMap<String, String>>(&plaintext);
+        plaintext.zeroize();
+        let map = parsed?;
         if env.salt_b64.is_some() {
             // Move files of earlier versions to the random key.
             if let Err(err) = self.write_map(&map) {
@@ -183,14 +337,18 @@ impl EncryptedFileVault {
     }
 
     fn write_map(&self, map: &HashMap<String, String>) -> DbResult<()> {
-        let key = self.load_or_create_key()?;
+        let mut key = self.load_or_create_key()?;
         let mut nonce = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce);
-        let plaintext = serde_json::to_vec(map)?;
-        let ciphertext = Aes256Gcm::new_from_slice(&key)
-            .map_err(|e| DbError::Vault(format!("Cipher init failed: {e}")))?
+        let mut plaintext = serde_json::to_vec(map)?;
+        let cipher = Aes256Gcm::new_from_slice(&key)
+            .map_err(|e| DbError::Vault(format!("Cipher init failed: {e}")));
+        key.zeroize();
+        let encrypted = cipher?
             .encrypt(Nonce::from_slice(&nonce), plaintext.as_ref())
-            .map_err(|_| DbError::Vault("Vault encryption failed".into()))?;
+            .map_err(|_| DbError::Vault("Vault encryption failed".into()));
+        plaintext.zeroize();
+        let ciphertext = encrypted?;
         let env = EncryptedVaultFile {
             salt_b64: None,
             nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce),

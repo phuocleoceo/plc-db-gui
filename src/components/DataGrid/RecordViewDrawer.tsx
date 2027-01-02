@@ -10,7 +10,7 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type ColumnMeta, type DbValue } from "../../lib/bindings";
 import { cn } from "../../lib/cn";
 import { errorText, formatDbValue, parseEditedCellValue } from "../../lib/format";
@@ -18,6 +18,81 @@ import type { RowRef } from "../../stores/useChangesetStore";
 import { Badge, Button, Input } from "../ui/primitives";
 
 const NULL_VALUE: DbValue = { type: "null" };
+
+/** Debounced/blur-committed text field so typing in RecordViewDrawer groups Undo entries (P0-06 / P1-07). */
+function RecordTextFieldInput({
+  value,
+  isNull,
+  original,
+  dataType,
+  nullable,
+  onCommit,
+}: {
+  value: string;
+  isNull: boolean;
+  original: DbValue;
+  dataType: string;
+  nullable: boolean;
+  onCommit: (next: DbValue) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  const [dirty, setDirty] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setDraft(value);
+    setDirty(false);
+  }, [value, isNull]);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  const flush = useCallback(
+    (raw: string, isDirty: boolean) => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (!isDirty) return;
+      if (raw === "" && isNull) return;
+      setDirty(false);
+      onCommit(parseEditedCellValue(raw, original, true, dataType, nullable));
+    },
+    [dataType, isNull, nullable, onCommit, original],
+  );
+
+  return (
+    <input
+      type="text"
+      value={draft}
+      placeholder={isNull ? "NULL" : ""}
+      onChange={(e) => {
+        const next = e.target.value;
+        setDraft(next);
+        setDirty(true);
+        if (timerRef.current) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => {
+          flush(next, true);
+        }, 400);
+      }}
+      onBlur={() => flush(draft, dirty)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          flush(draft, dirty);
+        }
+      }}
+      className={cn(
+        "h-7 w-full rounded border border-border bg-input px-2 text-xs text-foreground focus:border-primary focus:outline-none",
+        isNull && !dirty && "italic placeholder:text-muted",
+      )}
+    />
+  );
+}
 
 export interface RecordViewRowContext {
   displayRowIndex: number;
@@ -261,7 +336,7 @@ export function RecordViewDrawer({
                   <span className="truncate font-semibold text-foreground" title={col.name}>
                     {col.name}
                   </span>
-                  <span className="truncate font-mono text-[10px] text-muted">{col.dataType}</span>
+                  <span className="truncate text-[10px] text-muted">{col.dataType}</span>
                   {col.fkRefTable && col.fkRefColumn && (
                     <Badge variant="default" className="text-[9px]">
                       FK → {col.fkRefTable}
@@ -321,27 +396,21 @@ export function RecordViewDrawer({
                   }}
                   className="h-7 w-full rounded border border-border bg-input px-2 text-xs text-foreground focus:border-primary focus:outline-none"
                 >
-                  <option value="">NULL</option>
+                  {col.nullable && <option value="">NULL</option>}
                   <option value="true">true</option>
                   <option value="false">false</option>
                 </select>
               ) : canEditField ? (
-                <input
-                  type="text"
+                <RecordTextFieldInput
                   value={strVal}
-                  placeholder={isNull ? "NULL" : ""}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    if (next === "" && isNull) return;
-                    onEditField(col.name, parseEditedCellValue(next, val, false));
-                  }}
-                  className={cn(
-                    "h-7 w-full rounded border border-border bg-input px-2 font-mono text-xs text-foreground focus:border-primary focus:outline-none",
-                    isNull && "italic placeholder:text-muted",
-                  )}
+                  isNull={isNull}
+                  original={val}
+                  dataType={col.dataType}
+                  nullable={col.nullable}
+                  onCommit={(nextVal) => onEditField(col.name, nextVal)}
                 />
               ) : (
-                <div className="rounded border border-border/60 bg-surface/60 px-2 py-1 font-mono text-[11px] text-foreground break-all">
+                <div className="rounded border border-border/60 bg-surface/60 px-2 py-1 text-[11px] text-foreground break-all">
                   {isNull ? <span className="italic text-muted">NULL</span> : strVal}
                 </div>
               )}
@@ -425,7 +494,7 @@ export function RecordViewDrawer({
                             }}
                             className="flex w-full items-center justify-between gap-2 px-2 py-1 text-left text-[11px] hover:bg-primary/10"
                           >
-                            <span className="font-mono font-semibold text-primary">
+                            <span className="font-semibold text-primary">
                               {formatDbValue(refVal)}
                             </span>
                             {previewParts.length > 0 && (

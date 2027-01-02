@@ -2,7 +2,7 @@ import { Copy, FileCode2, GitCompareArrows, Loader2, Square } from "lucide-react
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Badge, Button, Input, ModalDialog, Select } from "../components/ui/primitives";
 import { api, type ColumnMeta, type ColumnSort, type DatabaseEngine, type DbValue } from "../lib/bindings";
-import { errorText, formatDbValue } from "../lib/format";
+import { errorText, formatDbValue, sqlLiteral as formatDialectSqlLiteral } from "../lib/format";
 import { quoteIdent, quoteTable } from "../lib/sqlHelpers";
 import { useConnectionStore } from "../stores/useConnectionStore";
 import { useSchemaStore } from "../stores/useSchemaStore";
@@ -16,13 +16,16 @@ interface RowDiffEntry {
   sql: string;
 }
 
-function sqlLiteral(val: DbValue): string {
-  if (val.type === "null") return "NULL";
-  if (val.type === "bool") return val.value ? "TRUE" : "FALSE";
-  if (val.type === "int64" || val.type === "decimal" || val.type === "float64") {
-    return String(val.value);
-  }
-  return `'${formatDbValue(val).replace(/'/g, "''")}'`;
+function serializeTypedKeyPart(val: DbValue): unknown {
+  if (val.type === "null") return { t: "null" };
+  if (val.type === "bytes") return { t: "bytes", v: val.value.base64 };
+  if (val.type === "truncated") return { t: "truncated", v: val.value.preview, n: val.value.total_bytes };
+  if (val.type === "array") return { t: "array", v: val.value.map(serializeTypedKeyPart) };
+  return { t: val.type, v: val.value };
+}
+
+function isUnsafeCompareValue(val: DbValue): boolean {
+  return val.type === "truncated" || val.type === "bytes";
 }
 
 export function DataCompareModal() {
@@ -54,8 +57,11 @@ export function DataCompareModal() {
   const [error, setError] = useState<string | null>(null);
   const cancelledRef = useRef(false);
 
+  const prevOpenRef = useRef(false);
   useEffect(() => {
-    if (!open) return;
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!justOpened) return;
     setError(null);
     setDiffs(null);
     if (sqlSessions.length > 0 && !srcSessionId) {
@@ -185,7 +191,11 @@ export function DataCompareModal() {
         return m;
       };
       const keyOf = (rowMap: Map<string, DbValue>) =>
-        effectiveKeys.map((k) => formatDbValue(rowMap.get(k) ?? { type: "null" })).join("|");
+        JSON.stringify(
+          effectiveKeys.map((k) => serializeTypedKeyPart(rowMap.get(k) ?? { type: "null" })),
+        );
+      const displayKeyOf = (rowMap: Map<string, DbValue>) =>
+        effectiveKeys.map((k) => formatDbValue(rowMap.get(k) ?? { type: "null" })).join(", ");
 
       const srcMap = new Map<string, Map<string, DbValue>>();
       for (const r of srcPage.rows) {
@@ -202,13 +212,15 @@ export function DataCompareModal() {
         .map((c) => c.name)
         .filter((name) => dstPage.columns.some((dc) => dc.name === name));
 
+      let skippedTruncatedCount = 0;
+
       const whereClause = (rowMap: Map<string, DbValue>) =>
         effectiveKeys
           .map((k) => {
             const v = rowMap.get(k) ?? { type: "null" };
             return v.type === "null"
               ? `${quoteIdent(dstEngine, k)} IS NULL`
-              : `${quoteIdent(dstEngine, k)} = ${sqlLiteral(v)}`;
+              : `${quoteIdent(dstEngine, k)} = ${formatDialectSqlLiteral(v, dstEngine)}`;
           })
           .join(" AND ");
 
@@ -217,40 +229,84 @@ export function DataCompareModal() {
       // Added or Modified
       for (const [key, sRow] of srcMap) {
         const dRow = dstMap.get(key);
+        const labelKey = displayKeyOf(sRow);
         if (!dRow) {
+          const hasTruncated = commonCols.some(
+            (c) => (sRow.get(c) ?? { type: "null" }).type === "truncated",
+          );
+          if (hasTruncated) {
+            skippedTruncatedCount += 1;
+            out.push({
+              key: labelKey,
+              status: "added",
+              changes: [
+                {
+                  column: effectiveKeys.join(","),
+                  before: "(missing)",
+                  after: `${labelKey} (contains truncated value — fetch full cell before syncing)`,
+                },
+              ],
+              sql: `-- Skipped INSERT for (${labelKey}): row contains truncated preview values`,
+            });
+            continue;
+          }
           const colsSql = commonCols.map((c) => quoteIdent(dstEngine, c)).join(", ");
           const valsSql = commonCols
-            .map((c) => sqlLiteral(sRow.get(c) ?? { type: "null" }))
+            .map((c) => formatDialectSqlLiteral(sRow.get(c) ?? { type: "null" }, dstEngine))
             .join(", ");
           out.push({
-            key,
+            key: labelKey,
             status: "added",
-            changes: [{ column: effectiveKeys.join(","), before: "(missing)", after: key }],
+            changes: [{ column: effectiveKeys.join(","), before: "(missing)", after: labelKey }],
             sql: `INSERT INTO ${dstQualified} (${colsSql}) VALUES (${valsSql})`,
           });
         } else {
           const changes: { column: string; before: string; after: string }[] = [];
           const sets: string[] = [];
+          let rowHasTruncated = false;
           for (const col of commonCols) {
             const sv = sRow.get(col) ?? { type: "null" };
             const dv = dRow.get(col) ?? { type: "null" };
-            const sStr = sv.type === "null" ? "NULL" : formatDbValue(sv);
-            const dStr = dv.type === "null" ? "NULL" : formatDbValue(dv);
-            if (sStr !== dStr) {
+            const sKey = JSON.stringify(serializeTypedKeyPart(sv));
+            const dKey = JSON.stringify(serializeTypedKeyPart(dv));
+            if (sKey !== dKey) {
+              const sStr = sv.type === "null" ? "NULL" : formatDbValue(sv);
+              const dStr = dv.type === "null" ? "NULL" : formatDbValue(dv);
+              if (sv.type === "truncated" || dv.type === "truncated") {
+                rowHasTruncated = true;
+                skippedTruncatedCount += 1;
+                changes.push({
+                  column: col,
+                  before: dStr,
+                  after: `${sStr} [truncated — skipped in SQL]`,
+                });
+                continue;
+              }
               changes.push({ column: col, before: dStr, after: sStr });
-              sets.push(`${quoteIdent(dstEngine, col)} = ${sqlLiteral(sv)}`);
+              sets.push(`${quoteIdent(dstEngine, col)} = ${formatDialectSqlLiteral(sv, dstEngine)}`);
             }
           }
           if (changes.length > 0) {
             out.push({
-              key,
+              key: labelKey,
               status: "modified",
               changes,
-              sql: `UPDATE ${dstQualified} SET ${sets.join(", ")} WHERE ${whereClause(dRow)}`,
+              sql:
+                sets.length > 0
+                  ? `${rowHasTruncated ? "-- Warning: truncated column(s) omitted\n" : ""}UPDATE ${dstQualified} SET ${sets.join(", ")} WHERE ${whereClause(dRow)}`
+                  : `-- Skipped UPDATE for (${labelKey}): only truncated columns differed`,
             });
           }
         }
       }
+      if (skippedTruncatedCount > 0) {
+        pushToast({
+          kind: "warning",
+          title: "Truncated values detected during comparison",
+          detail: `${skippedTruncatedCount} truncated cell(s) were omitted from generated sync SQL to prevent data corruption.`,
+        });
+      }
+      void isUnsafeCompareValue;
 
       // Removed (extra in target)
       for (const [key, dRow] of dstMap) {
@@ -426,7 +482,7 @@ export function DataCompareModal() {
               diffs.slice(0, 200).map((d, i) => (
                 <div key={`${d.key}-${i}`} className="rounded border border-border bg-surface p-2">
                   <div className="flex items-center justify-between">
-                    <span className="font-mono font-semibold text-foreground">Key: {d.key}</span>
+                    <span className="font-semibold text-foreground">Key: {d.key}</span>
                     <Badge
                       variant={
                         d.status === "added"
@@ -443,7 +499,7 @@ export function DataCompareModal() {
                           : "~ UPDATE"}
                     </Badge>
                   </div>
-                  <div className="mt-1 space-y-0.5 font-mono text-[11px] text-muted">
+                  <div className="mt-1 space-y-0.5 text-[11px] text-muted">
                     {d.changes.map((c, ci) => (
                       <div key={ci}>
                         <strong>{c.column}</strong>: {c.before} →{" "}

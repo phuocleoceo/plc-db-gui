@@ -264,7 +264,7 @@ export function AddTablesModal({
                       ) : (
                         <Table2 className="h-3.5 w-3.5 shrink-0 text-muted" />
                       )}
-                      <span className="truncate font-mono">
+                      <span className="truncate">
                         {item.schema && (
                           <span className="text-muted">{item.schema}.</span>
                         )}

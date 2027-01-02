@@ -56,6 +56,8 @@ pub fn build_specta() -> Builder<tauri::Wry> {
         commands::metadata::list_tables,
         commands::metadata::list_triggers,
         commands::metadata::list_routines,
+        commands::metadata::list_sequences,
+        commands::metadata::list_types,
         commands::metadata::get_table_structure,
         commands::metadata::list_referencing_tables,
         commands::metadata::get_ddl,
@@ -65,10 +67,12 @@ pub fn build_specta() -> Builder<tauri::Wry> {
         commands::metadata::mongo_list_collections,
         // Queries, Streaming Execution, Result Store, Explain, Cancel, NoSQL Ops
         commands::query::execute_script,
-        // Manual transactions (Oracle)
+        // Manual transactions (multi-engine SQL)
         commands::transaction::get_transaction_state,
+        commands::transaction::begin_transaction,
         commands::transaction::commit_transaction,
         commands::transaction::rollback_transaction,
+        commands::transaction::set_auto_commit,
         commands::query::get_result_rows,
         commands::query::fetch_more_result_rows,
         commands::query::release_result,
@@ -111,6 +115,8 @@ pub fn build_specta() -> Builder<tauri::Wry> {
         commands::io::preview_import,
         commands::io::import_data,
         commands::io::run_sql_file,
+        commands::io::pick_open_file,
+        commands::io::pick_save_file,
         commands::io::write_export_file,
         commands::io::read_text_file,
         // History, Saved Scripts & Auto-Saved Drafts
@@ -136,6 +142,9 @@ pub fn build_specta() -> Builder<tauri::Wry> {
         commands::ai::has_ai_api_key,
         commands::ai::delete_ai_api_key,
         commands::ai::ai_chat_completion,
+        // Native Backup & Restore CLI Runner (P3-08)
+        commands::backup::detect_native_backup_tools,
+        commands::backup::run_native_backup_restore,
     ])
 }
 

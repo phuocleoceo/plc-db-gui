@@ -7,6 +7,11 @@ import {
 } from "../lib/bindings";
 import { withHostKeyTrust } from "../lib/sshTrust";
 import { errorText } from "../lib/format";
+import { useUiStore } from "./useUiStore";
+import {
+  registerWorkspaceSessionLookup,
+  useWorkspaceStore,
+} from "./useWorkspaceStore";
 
 interface ConnectionState {
   connections: ConnectionConfig[];
@@ -96,6 +101,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
 
   deleteConnection: async (connectionId) => {
     await api.deleteConnection(connectionId);
+    useWorkspaceStore.getState().closeTabsForConnection(connectionId);
     set((state) => ({
       connections: state.connections.filter((c) => c.id !== connectionId),
     }));
@@ -165,6 +171,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
 
   disconnect: async (sessionId) => {
     await api.disconnectSession(sessionId);
+    useWorkspaceStore.getState().closeTabsForSession(sessionId);
     set((state) => {
       const next = { ...state.activeSessions };
       delete next[sessionId];
@@ -252,3 +259,14 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   getSessionByConnection: (connectionId) =>
     Object.values(get().activeSessions).find((s) => s.connectionId === connectionId),
 }));
+
+registerWorkspaceSessionLookup(
+  () => useConnectionStore.getState().activeSessions,
+  (title) => {
+    useUiStore.getState().pushToast({
+      kind: "warning",
+      title: `Cannot reopen "${title}"`,
+      detail: "Its database connection is currently disconnected.",
+    });
+  },
+);

@@ -14,7 +14,7 @@ import {
   Trash2,
   Wrench,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { EXPORT_SKIP } from "../../diagram/export";
 import type { DiagramEdge, DiagramNode, Point, Positions, Viewport } from "../../diagram/types";
@@ -302,7 +302,8 @@ export function DiagramCanvas({
   const menuItemClass =
     "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-surface-muted";
 
-  const gridPatternId = `diagram-grid-${sessionId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const uniqueGridId = useId();
+  const gridPatternId = `diagram-grid-${uniqueGridId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
   return (
     <div

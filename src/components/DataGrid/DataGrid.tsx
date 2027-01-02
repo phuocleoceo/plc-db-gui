@@ -34,6 +34,7 @@ import {
 } from "../../lib/bindings";
 import { cn } from "../../lib/cn";
 import {
+  BOOL_NULL_SENTINEL,
   formatDbValue,
   formatGridSelection,
   parseEditedCellValue,
@@ -113,6 +114,10 @@ interface DataGridProps {
   hiddenColumns?: ReadonlySet<string>;
   /** Optional column names pinned to the left edge in display order. */
   pinnedColumns?: string[];
+  /** Optional persisted column widths keyed by column name. */
+  initialColumnWidths?: Record<string, number>;
+  /** Called when the user resizes a column so widths can be persisted. */
+  onColumnWidthsChange?: (widthsByName: Record<string, number>) => void;
   /** Quick filter from a cell context menu (e.g. `=value`, `!=value`, `NULL`). */
   onQuickFilter?: (column: string, expression: string) => void;
   /** Duplicate an existing row into a new inserted row draft. */
@@ -143,6 +148,8 @@ interface GridCellProps {
   colIdx: number;
   width: number;
   left: number;
+  stickyLeft?: number | null;
+  isLastPinned?: boolean;
   value: DbValue | undefined;
   dataType: string;
   isSelected: boolean;
@@ -153,9 +160,10 @@ interface GridCellProps {
   editDraft: string;
   fkRefTable?: string | null;
   fkRefColumn?: string | null;
+  nullable?: boolean;
   /** Edit handlers are only passed to the cell being edited. */
   onDraftChange?: (next: string) => void;
-  onCommitEdit?: () => void;
+  onCommitEdit?: (moveDir?: 1 | -1) => void;
   onCancelEdit?: () => void;
   onForeignKeyJump?: (refTable: string, refColumn: string, value: DbValue) => void;
 }
@@ -165,8 +173,11 @@ const GridCell = React.memo(function GridCell({
   colIdx,
   width,
   left,
+  stickyLeft = null,
+  isLastPinned = false,
   value,
   dataType,
+  nullable = true,
   isSelected,
   isFocused,
   isModified,
@@ -190,6 +201,7 @@ const GridCell = React.memo(function GridCell({
     lowerType === "bit" ||
     lowerType === "tinyint(1)";
   const isDateCol = value?.type === "date" || lowerType === "date";
+  const isSticky = stickyLeft !== null;
 
   return (
     <div
@@ -198,15 +210,28 @@ const GridCell = React.memo(function GridCell({
       aria-selected={isSelected}
       data-row={rowIdx}
       data-col={colIdx}
-      style={{
-        position: "absolute",
-        top: 0,
-        left,
-        width,
-        height: "100%",
-      }}
+      style={
+        isSticky
+          ? {
+              position: "sticky",
+              left: stickyLeft,
+              width,
+              height: "100%",
+              zIndex: 8,
+              flexShrink: 0,
+            }
+          : {
+              position: "absolute",
+              top: 0,
+              left,
+              width,
+              height: "100%",
+            }
+      }
       className={cn(
         "border-r border-border/60",
+        isSticky && "bg-background",
+        isLastPinned && "shadow-[2px_0_6px_-2px_rgba(0,0,0,0.22)]",
         isFindMatch && "bg-yellow-400/25",
         isModified && "bg-amber-500/20",
         isSelected && "bg-primary/15",
@@ -217,14 +242,25 @@ const GridCell = React.memo(function GridCell({
         isBoolCol ? (
           <select
             autoFocus
-            value={editDraft.toLowerCase() === "true" || editDraft === "1" ? "true" : editDraft.toLowerCase() === "false" || editDraft === "0" ? "false" : ""}
+            value={
+              editDraft === BOOL_NULL_SENTINEL || editDraft === ""
+                ? BOOL_NULL_SENTINEL
+                : editDraft.toLowerCase() === "true" || editDraft === "1"
+                  ? "true"
+                  : editDraft.toLowerCase() === "false" || editDraft === "0"
+                    ? "false"
+                    : BOOL_NULL_SENTINEL
+            }
             onChange={(e) => onDraftChange?.(e.target.value)}
-            onBlur={onCommitEdit}
+            onBlur={() => onCommitEdit?.()}
             onKeyDown={(e) => {
               e.stopPropagation();
               if (e.key === "Enter") {
                 e.preventDefault();
                 onCommitEdit?.();
+              } else if (e.key === "Tab") {
+                e.preventDefault();
+                onCommitEdit?.(e.shiftKey ? -1 : 1);
               } else if (e.key === "Escape") {
                 e.preventDefault();
                 onCancelEdit?.();
@@ -232,7 +268,7 @@ const GridCell = React.memo(function GridCell({
             }}
             className="h-full w-full bg-background px-1 text-xs text-foreground outline-2 outline-primary"
           >
-            <option value="">NULL</option>
+            {nullable && <option value={BOOL_NULL_SENTINEL}>NULL</option>}
             <option value="true">true</option>
             <option value="false">false</option>
           </select>
@@ -242,12 +278,15 @@ const GridCell = React.memo(function GridCell({
             type={isDateCol && (/^\d{4}-\d{2}-\d{2}$/.test(editDraft) || editDraft === "") ? "date" : "text"}
             value={editDraft}
             onChange={(e) => onDraftChange?.(e.target.value)}
-            onBlur={onCommitEdit}
+            onBlur={() => onCommitEdit?.()}
             onKeyDown={(e) => {
               e.stopPropagation();
               if (e.key === "Enter") {
                 e.preventDefault();
                 onCommitEdit?.();
+              } else if (e.key === "Tab") {
+                e.preventDefault();
+                onCommitEdit?.(e.shiftKey ? -1 : 1);
               } else if (e.key === "Escape") {
                 e.preventDefault();
                 onCancelEdit?.();
@@ -323,6 +362,8 @@ export const DataGrid = React.memo(function DataGrid({
   onForeignKeyJump,
   hiddenColumns,
   pinnedColumns,
+  initialColumnWidths,
+  onColumnWidthsChange,
   onQuickFilter,
   onDuplicateRow,
   onOpenRecordView,
@@ -407,14 +448,58 @@ export const DataGrid = React.memo(function DataGrid({
   );
   const [widthOverrides, setWidthOverrides] = useState<Record<number, number>>({});
   useEffect(() => {
-    setWidthOverrides({});
-  }, [columnKey]);
+    if (!initialColumnWidths) {
+      setWidthOverrides({});
+      return;
+    }
+    const next: Record<number, number> = {};
+    visibleColumns.forEach((c, idx) => {
+      const saved = initialColumnWidths[c.name];
+      if (typeof saved === "number" && saved >= 64 && saved <= 800) {
+        next[idx] = saved;
+      }
+    });
+    setWidthOverrides(next);
+  }, [columnKey, initialColumnWidths, visibleColumns]);
+
+  // Reset stale selection / inline edit when dataset or columns change (P3-05)
+  useEffect(() => {
+    setSelection(EMPTY_SELECTION);
+    editingCellRef.current = null;
+    setEditingCell(null);
+  }, [resultId, columnKey]);
 
   const effectiveWidths = useMemo(
     () => baseWidths.map((w, idx) => widthOverrides[idx] ?? w),
     [baseWidths, widthOverrides],
   );
   const colLayout = useMemo(() => buildColumnPrefixLayout(effectiveWidths), [effectiveWidths]);
+
+  // Count how many leading visible columns are pinned so they render sticky left (P3-05)
+  const pinnedCount = useMemo(() => {
+    if (!pinnedColumns || pinnedColumns.length === 0) return 0;
+    const pinnedSet = new Set(pinnedColumns);
+    let count = 0;
+    for (let i = 0; i < visibleColumns.length; i += 1) {
+      if (pinnedSet.has(visibleColumns[i].name)) count += 1;
+      else break;
+    }
+    return count;
+  }, [pinnedColumns, visibleColumns]);
+
+  const pinnedLeftOffsets = useMemo(() => {
+    const offsets: number[] = [];
+    let acc = ROW_NUM_COL_WIDTH;
+    for (let i = 0; i < pinnedCount; i += 1) {
+      offsets.push(acc);
+      acc += effectiveWidths[i] ?? 150;
+    }
+    return offsets;
+  }, [pinnedCount, effectiveWidths]);
+  const pinnedTotalWidth = useMemo(
+    () => effectiveWidths.slice(0, pinnedCount).reduce((sum, w) => sum + w, 0),
+    [effectiveWidths, pinnedCount],
+  );
 
   const identityMode: RowIdentityMode | null = rowIdentity?.mode ?? null;
   const identityColumns = rowIdentity?.columns;
@@ -638,7 +723,16 @@ export const DataGrid = React.memo(function DataGrid({
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
       if (resizeRafRef.current !== null) cancelAnimationFrame(resizeRafRef.current);
+      const finalWidth = pendingW;
       applyPending();
+      if (onColumnWidthsChange && finalWidth !== null) {
+        const colName = visibleColumns[colIdx]?.name;
+        if (colName) {
+          const map: Record<string, number> = { ...(initialColumnWidths ?? {}) };
+          map[colName] = finalWidth;
+          onColumnWidthsChange(map);
+        }
+      }
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
@@ -679,21 +773,43 @@ export const DataGrid = React.memo(function DataGrid({
   );
 
   // Latest value helpers for the stable edit callbacks below
-  const editHelpersRef = useRef({ getDisplayCellValue, commitCellValue });
-  editHelpersRef.current = { getDisplayCellValue, commitCellValue };
+  const editHelpersRef = useRef({ getDisplayCellValue, commitCellValue, visibleColumns });
+  editHelpersRef.current = { getDisplayCellValue, commitCellValue, visibleColumns };
 
-  const commitInlineEdit = useCallback(() => {
-    const current = editingCellRef.current;
-    if (!current) return;
-    // Guard against a second commit (Enter followed by blur) before re-render
-    editingCellRef.current = null;
-    const { row, col, draft, dirty } = current;
-    const currentVal = editHelpersRef.current.getDisplayCellValue(row, col);
-    setEditingCell(null);
-    if (!dirty) return;
-    const parsed = parseEditedCellValue(draft, currentVal, dirty);
-    editHelpersRef.current.commitCellValue(row, col, parsed);
-  }, []);
+  const commitInlineEdit = useCallback(
+    (moveDir?: 1 | -1) => {
+      const current = editingCellRef.current;
+      if (!current) return;
+      // Guard against a second commit (Enter/Tab followed by blur) before re-render
+      editingCellRef.current = null;
+      const { row, col, draft, dirty } = current;
+      const currentVal = editHelpersRef.current.getDisplayCellValue(row, col);
+      const colMeta = editHelpersRef.current.visibleColumns[col];
+      setEditingCell(null);
+      if (dirty) {
+        const parsed = parseEditedCellValue(
+          draft,
+          currentVal,
+          dirty,
+          colMeta?.dataType,
+          colMeta?.nullable ?? true,
+        );
+        editHelpersRef.current.commitCellValue(row, col, parsed);
+      }
+      if (moveDir) {
+        const nextCol = Math.max(
+          0,
+          Math.min(editHelpersRef.current.visibleColumns.length - 1, col + moveDir),
+        );
+        if (nextCol !== col) {
+          setSelection(selectSingleCell(row, nextCol));
+          colVirtualizer.scrollToIndex(nextCol, { align: "auto" });
+          requestAnimationFrame(() => scrollRef.current?.focus());
+        }
+      }
+    },
+    [colVirtualizer],
+  );
 
   const changeInlineDraft = useCallback((draft: string) => {
     setEditingCell((prev) => (prev ? { ...prev, draft, dirty: true } : null));
@@ -705,7 +821,7 @@ export const DataGrid = React.memo(function DataGrid({
   }, []);
 
   const beginEditCell = useCallback(
-    (rowIdx: number, colIdx: number) => {
+    (rowIdx: number, colIdx: number, initialChar?: string) => {
       if (!editable) return;
       const model = resolveRow(rowIdx);
       if (model.loading) return;
@@ -714,8 +830,13 @@ export const DataGrid = React.memo(function DataGrid({
       setEditingCell({
         row: rowIdx,
         col: colIdx,
-        draft: !val || val.type === "null" ? "" : formatDbValue(val),
-        dirty: false,
+        draft:
+          initialChar !== undefined
+            ? initialChar
+            : !val || val.type === "null"
+              ? ""
+              : formatDbValue(val),
+        dirty: initialChar !== undefined,
       });
     },
     [editable, resolveRow, getDisplayCellValue],
@@ -957,6 +1078,12 @@ export const DataGrid = React.memo(function DataGrid({
           onEditCells?.(edits);
           setStatusMessage(`Pasted ${edits.length} cell(s)`);
         }
+      }).catch((err) => {
+        pushToast({
+          kind: "error",
+          title: "Clipboard paste failed",
+          detail: errorText(err),
+        });
       });
       return;
     }
@@ -985,6 +1112,21 @@ export const DataGrid = React.memo(function DataGrid({
     if (e.key === "Enter" || e.key === "F2") {
       e.preventDefault();
       beginEditCell(focus.row, focus.col);
+      return;
+    }
+
+    // Printable keypress on focused editable cell starts inline edit immediately (P3-05)
+    if (
+      editable &&
+      selection.focus &&
+      !mod &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      e.key.length === 1
+    ) {
+      e.preventDefault();
+      beginEditCell(focus.row, focus.col, e.key);
       return;
     }
 
@@ -1067,38 +1209,45 @@ export const DataGrid = React.memo(function DataGrid({
     inspectCellAt(match.row, match.col);
   };
 
-  // Selection summary stats when > 1 cell is selected
+  // Selection summary stats when > 1 cell is selected (deduplicated across overlapping ranges, P3-05)
   const selectionStats = useMemo(() => {
-    const total = countSelectedCells(selection);
-    if (total <= 1 || total > 5000) return total > 1 ? { total, numericCount: 0, sum: 0, min: 0, max: 0 } : null;
-    const { rowIndices, colIndices } = collectSelectedIndices(
-      selection,
-      totalDisplayRows,
-      visibleColCount,
-    );
+    const rawTotal = countSelectedCells(selection);
+    if (rawTotal <= 1) return null;
+    if (rawTotal > 5000) return { total: rawTotal, numericCount: 0, sum: 0, min: 0, max: 0 };
+    const seen = new Set<string>();
     let numericCount = 0;
     let sum = 0;
     let min = Number.POSITIVE_INFINITY;
     let max = Number.NEGATIVE_INFINITY;
-    for (const r of rowIndices) {
-      for (const c of colIndices) {
-        const v = getDisplayCellValue(r, c);
-        if (!v) continue;
-        let num: number | null = null;
-        if (v.type === "float64") num = v.value;
-        else if (v.type === "int64" || v.type === "decimal") {
-          const parsed = Number(v.value);
-          if (Number.isFinite(parsed)) num = parsed;
-        }
-        if (num !== null) {
-          numericCount += 1;
-          sum += num;
-          if (num < min) min = num;
-          if (num > max) max = num;
+    for (const raw of selection.ranges) {
+      const r1 = Math.max(0, Math.min(raw.r1, raw.r2));
+      const r2 = Math.min(totalDisplayRows - 1, Math.max(raw.r1, raw.r2));
+      const c1 = Math.max(0, Math.min(raw.c1, raw.c2));
+      const c2 = Math.min(visibleColCount - 1, Math.max(raw.c1, raw.c2));
+      for (let r = r1; r <= r2; r += 1) {
+        for (let c = c1; c <= c2; c += 1) {
+          const key = `${r}:${c}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const v = getDisplayCellValue(r, c);
+          if (!v) continue;
+          let num: number | null = null;
+          if (v.type === "float64") num = v.value;
+          else if (v.type === "int64" || v.type === "decimal") {
+            const parsed = Number(v.value);
+            if (Number.isFinite(parsed)) num = parsed;
+          }
+          if (num !== null) {
+            numericCount += 1;
+            sum += num;
+            if (num < min) min = num;
+            if (num > max) max = num;
+          }
         }
       }
     }
-    return { total, numericCount, sum, min, max };
+    if (seen.size <= 1) return null;
+    return { total: seen.size, numericCount, sum, min, max };
   }, [selection, totalDisplayRows, visibleColCount, getDisplayCellValue]);
 
   const contextCellVal = contextCell
@@ -1214,16 +1363,87 @@ export const DataGrid = React.memo(function DataGrid({
                 #
               </button>
 
+              {/* Sticky Pinned Column Headers (P3-05) */}
+              {Array.from({ length: pinnedCount }, (_, colIdx) => {
+                const col = visibleColumns[colIdx];
+                const sortEntry = sorts.find((s) => s.column === col.name);
+                const width = effectiveWidths[colIdx];
+                const isLastPinned = colIdx === pinnedCount - 1;
+                return (
+                  <div
+                    key={`pin-hdr-${colIdx}:${col.name}`}
+                    role="columnheader"
+                    aria-colindex={colIdx + 2}
+                    style={{
+                      position: "sticky",
+                      left: pinnedLeftOffsets[colIdx],
+                      width,
+                      height: headerHeight,
+                      zIndex: 25,
+                      flexShrink: 0,
+                    }}
+                    className={cn(
+                      "flex items-center border-r border-border bg-surface px-2 text-foreground",
+                      isLastPinned && "shadow-[2px_0_6px_-2px_rgba(0,0,0,0.22)]",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        if (e.altKey) {
+                          setSelection((prev) =>
+                            selectEntireColumn(prev, colIdx, totalDisplayRows, isModKey(e)),
+                          );
+                        } else if (onToggleSort) {
+                          onToggleSort(col.name, e.shiftKey);
+                        } else {
+                          setSelection((prev) =>
+                            selectEntireColumn(prev, colIdx, totalDisplayRows, isModKey(e)),
+                          );
+                        }
+                      }}
+                      className="flex w-full items-center justify-between gap-1 text-left focus-visible:ring-2 focus-visible:ring-primary/50 rounded"
+                      title={`${col.name} (${col.dataType}) [Pinned]`}
+                    >
+                      <span className="flex items-center gap-1 truncate font-semibold">
+                        {col.isPrimaryKey && (
+                          <KeyRound className="h-3 w-3 shrink-0 text-amber-500" />
+                        )}
+                        <span className="truncate">{col.name}</span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-0.5 text-[10px] text-muted">
+                        {sortEntry?.direction === "asc" && (
+                          <ArrowUp className="h-3 w-3 text-primary" />
+                        )}
+                        {sortEntry?.direction === "desc" && (
+                          <ArrowDown className="h-3 w-3 text-primary" />
+                        )}
+                      </span>
+                    </button>
+                    <div
+                      role="separator"
+                      aria-orientation="vertical"
+                      onMouseDown={(e) => {
+                        e.stopPropagation();
+                        startResizeColumn(colIdx, e.clientX);
+                      }}
+                      className="absolute right-0 top-0 h-full w-1.5 cursor-col-resize hover:bg-primary/60"
+                    />
+                  </div>
+                );
+              })}
+
               <div className="relative h-full flex-1">
                 {virtualCols.map((vCol) => {
+                  if (vCol.index < pinnedCount) return null;
                   const col = visibleColumns[vCol.index];
                   const sortEntry = sorts.find((s) => s.column === col.name);
-                  const left = colLayout.offsets[vCol.index];
+                  const left = colLayout.offsets[vCol.index] - pinnedTotalWidth;
                   const width = effectiveWidths[vCol.index];
 
                   return (
                     <div
-                      key={col.name}
+                      key={`${vCol.index}:${col.name}`}
                       role="columnheader"
                       aria-colindex={vCol.index + 2}
                       style={{
@@ -1349,6 +1569,52 @@ export const DataGrid = React.memo(function DataGrid({
                       {isInserted ? "+" : model.existingIdx + 1}
                     </button>
 
+                    {/* Sticky Pinned Cells (P3-05) */}
+                    {!model.loading &&
+                      Array.from({ length: pinnedCount }, (_, displayColIdx) => {
+                        const realColIdx = visibleColIndices[displayColIdx];
+                        const col = columns[realColIdx];
+                        const baseVal = model.cells?.[realColIdx] ?? NULL_VALUE;
+                        const patch =
+                          model.kind === "existing" && model.rowKey
+                            ? updatesByRow[model.rowKey]?.changes[col.name]
+                            : undefined;
+                        const displayVal = patch ?? baseVal;
+                        const isSelected = isCellSelected(selection, vRow.index, displayColIdx);
+                        const isFocused =
+                          selection.focus?.row === vRow.index &&
+                          selection.focus?.col === displayColIdx;
+                        const isEditing =
+                          editingCell?.row === vRow.index && editingCell?.col === displayColIdx;
+
+                        return (
+                          <GridCell
+                            key={`pin-${displayColIdx}:${col.name}`}
+                            rowIdx={vRow.index}
+                            colIdx={displayColIdx}
+                            width={effectiveWidths[displayColIdx]}
+                            left={0}
+                            stickyLeft={pinnedLeftOffsets[displayColIdx]}
+                            isLastPinned={displayColIdx === pinnedCount - 1}
+                            value={displayVal}
+                            dataType={col.dataType}
+                            nullable={col.nullable}
+                            isSelected={isSelected}
+                            isFocused={isFocused}
+                            isModified={patch !== undefined}
+                            isFindMatch={findMatchSet.has(`${vRow.index}:${displayColIdx}`)}
+                            isEditing={isEditing}
+                            editDraft={isEditing ? editingCell.draft : ""}
+                            fkRefTable={col.fkRefTable}
+                            fkRefColumn={col.fkRefColumn}
+                            onDraftChange={isEditing ? changeInlineDraft : undefined}
+                            onCommitEdit={isEditing ? commitInlineEdit : undefined}
+                            onCancelEdit={isEditing ? cancelInlineEdit : undefined}
+                            onForeignKeyJump={onForeignKeyJump}
+                          />
+                        );
+                      })}
+
                     {/* Virtualized Cells */}
                     <div className="relative h-full flex-1">
                       {model.loading ? (
@@ -1357,6 +1623,7 @@ export const DataGrid = React.memo(function DataGrid({
                         </div>
                       ) : (
                         virtualCols.map((vCol) => {
+                          if (vCol.index < pinnedCount) return null;
                           const displayColIdx = vCol.index;
                           const realColIdx = visibleColIndices[displayColIdx];
                           const col = columns[realColIdx];
@@ -1375,13 +1642,14 @@ export const DataGrid = React.memo(function DataGrid({
 
                           return (
                             <GridCell
-                              key={col.name}
+                              key={`${vCol.index}:${col.name}`}
                               rowIdx={vRow.index}
                               colIdx={displayColIdx}
                               width={effectiveWidths[displayColIdx]}
-                              left={colLayout.offsets[displayColIdx]}
+                              left={colLayout.offsets[displayColIdx] - pinnedTotalWidth}
                               value={displayVal}
                               dataType={col.dataType}
+                              nullable={col.nullable}
                               isSelected={isSelected}
                               isFocused={isFocused}
                               isModified={patch !== undefined}

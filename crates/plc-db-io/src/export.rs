@@ -231,6 +231,19 @@ impl ExportWriter {
                 self.bytes += line.len() as u64;
             }
             Sink::Xlsx(wb, next_row) => {
+                const XLSX_MAX_ROWS: u32 = 1_048_576;
+                const XLSX_MAX_COLS: usize = 16_384;
+                const MAX_SAFE_IEEE754_INT: i64 = 9_007_199_254_740_991; // 2^53 - 1
+                if *next_row >= XLSX_MAX_ROWS {
+                    return Err(DbError::Io(format!(
+                        "XLSX row limit exceeded ({XLSX_MAX_ROWS} rows max); use CSV or NDJSON for larger exports."
+                    )));
+                }
+                if row.len() > XLSX_MAX_COLS {
+                    return Err(DbError::Io(format!(
+                        "XLSX column limit exceeded ({XLSX_MAX_COLS} columns max)."
+                    )));
+                }
                 let ws = first_sheet(wb)?;
                 for (col, cell) in row.iter().enumerate() {
                     let col = col as u16;
@@ -239,7 +252,20 @@ impl ExportWriter {
                         DbValue::Bool(b) => {
                             ws.write_boolean(*next_row, col, *b).map_err(io_err)?;
                         }
-                        DbValue::Float64(f) => {
+                        DbValue::Int64(s) => {
+                            if let Ok(n) = s.trim().parse::<i64>() {
+                                if (-MAX_SAFE_IEEE754_INT..=MAX_SAFE_IEEE754_INT).contains(&n) {
+                                    ws.write_number(*next_row, col, n as f64).map_err(io_err)?;
+                                } else {
+                                    self.bytes += s.len() as u64;
+                                    ws.write_string(*next_row, col, s).map_err(io_err)?;
+                                }
+                            } else {
+                                self.bytes += s.len() as u64;
+                                ws.write_string(*next_row, col, s).map_err(io_err)?;
+                            }
+                        }
+                        DbValue::Float64(f) if f.is_finite() => {
                             ws.write_number(*next_row, col, *f).map_err(io_err)?;
                         }
                         other => {
@@ -365,7 +391,8 @@ async fn read_rows(
 }
 
 /// Streams rows from `session` directly to `request.output_path`, holding only a
-/// few batches in memory whatever the size of the result.
+/// few batches in memory whatever the size of the result. All synchronous disk I/O
+/// (CSV / JSON / SQL / XLSX serialization & flush) runs on `spawn_blocking` (P1-01).
 pub async fn export_streaming<F>(
     session: Arc<dyn DbSession>,
     request: &ExportRequest,
@@ -381,86 +408,200 @@ where
         .clone()
         .unwrap_or_else(|| "exported_data".into());
     let dialect = SqlDialect::from(session.engine());
-    let mut writer = ExportWriter::create(request, table.clone(), dialect)?;
-    if request.format == ExportFormat::SqlInsert
+    let ddl_prefix = if request.format == ExportFormat::SqlInsert
         && request.include_ddl
         && request.table.is_some()
         && request.custom_sql.is_none()
         && session.engine().is_sql()
     {
-        if let Ok(ddl) = session
+        session
             .get_ddl("table", request.schema.as_deref(), &table)
             .await
-        {
-            writer.write_ddl(&ddl)?;
+            .ok()
+    } else {
+        None
+    };
+
+    let (tx, mut rx) = mpsc::channel::<RowBatch>(32);
+    let (prog_tx, mut prog_rx) = mpsc::channel::<(u64, u64)>(16);
+
+    let req_clone = request.clone();
+    let table_clone = table.clone();
+    let cancel_writer = cancel.clone();
+    let writer_handle = tokio::task::spawn_blocking(move || -> DbResult<(u64, u64, bool)> {
+        let mut writer = ExportWriter::create(&req_clone, table_clone, dialect)?;
+        if let Some(ddl) = ddl_prefix.as_deref() {
+            writer.write_ddl(ddl)?;
         }
-    }
-    let event = |writer: &ExportWriter, status, message: Option<String>| IoProgressEvent {
-        job_id: request.job_id.clone(),
-        rows_processed: writer.rows,
-        bytes_processed: writer.bytes,
-        total_bytes: None,
-        elapsed_ms: start.elapsed().as_millis() as u64,
-        status,
-        message,
-        error: None,
-    };
-
-    let (tx, mut rx) = mpsc::channel::<RowBatch>(2);
-    let (read, written) = {
-        let writer = &mut writer;
-        let on_progress = &mut on_progress;
-        let event = &event;
-        let write_rows = async move {
-            let mut last_emit = Instant::now();
-            // Returning early on an error drops `rx`, which stops the reader.
-            while let Some(batch) = rx.recv().await {
-                writer.write_batch(&batch)?;
-                if last_emit.elapsed() >= Duration::from_millis(100) {
-                    let message = format!("Exported {} rows...", writer.rows);
-                    on_progress(event(writer, IoJobStatus::Running, Some(message)));
-                    last_emit = Instant::now();
-                }
+        let mut last_emit = Instant::now();
+        while let Some(batch) = rx.blocking_recv() {
+            if cancel_writer.is_cancelled() {
+                return Err(DbError::Cancelled);
             }
-            Ok::<(), DbError>(())
-        };
-        tokio::join!(
-            read_rows(&session, request, &table, &cancel, tx),
-            write_rows
-        )
-    };
-
-    let result = written.and(read).and_then(|()| {
-        if cancel.is_cancelled() {
+            writer.write_batch(&batch)?;
+            if last_emit.elapsed() >= Duration::from_millis(100) {
+                let _ = prog_tx.try_send((writer.rows, writer.bytes));
+                last_emit = Instant::now();
+            }
+        }
+        if cancel_writer.is_cancelled() {
             return Err(DbError::Cancelled);
         }
-        if writer.headers.is_none() {
-            return Err(DbError::Io("Query returned no result set".into()));
+        let has_headers = writer.headers.is_some();
+        if !has_headers {
+            return Ok((writer.rows, writer.bytes, false));
         }
-        writer.finish()
+        writer.finish()?;
+        Ok((writer.rows, writer.bytes, true))
     });
-    match result {
-        Ok(()) => {
-            let message = format!("Exported {} rows successfully", writer.rows);
-            let mut evt = event(&writer, IoJobStatus::Completed, Some(message));
-            evt.total_bytes = Some(writer.bytes);
+
+    let job_id = request.job_id.clone();
+    let make_evt =
+        |rows: u64, bytes: u64, status: IoJobStatus, message: Option<String>| IoProgressEvent {
+            job_id: job_id.clone(),
+            rows_processed: rows,
+            bytes_processed: bytes,
+            total_bytes: None,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            status,
+            message,
+            error: None,
+        };
+
+    let progress_pump = async {
+        let mut latest = (0u64, 0u64);
+        while let Some((rows, bytes)) = prog_rx.recv().await {
+            latest = (rows, bytes);
+            on_progress(make_evt(
+                rows,
+                bytes,
+                IoJobStatus::Running,
+                Some(format!("Exported {rows} rows...")),
+            ));
+        }
+        latest
+    };
+
+    let (read_res, (last_rows, last_bytes)) = tokio::join!(
+        read_rows(&session, request, &table, &cancel, tx),
+        progress_pump
+    );
+
+    let write_res = writer_handle
+        .await
+        .map_err(|e| DbError::Internal(format!("Export writer task panicked: {e}")))?;
+
+    let final_res = match (read_res, write_res) {
+        (Ok(()), Ok((rows, bytes, true))) => Ok((rows, bytes)),
+        (Ok(()), Ok((_, _, false))) => Err(DbError::Io("Query returned no result set".into())),
+        (Err(e), _) => Err(e),
+        (Ok(()), Err(e)) => Err(e),
+    };
+
+    match final_res {
+        Ok((rows, bytes)) => {
+            let message = format!("Exported {rows} rows successfully");
+            let mut evt = make_evt(rows, bytes, IoJobStatus::Completed, Some(message));
+            evt.total_bytes = Some(bytes);
             on_progress(evt.clone());
             Ok(evt)
         }
         Err(DbError::Cancelled) => {
-            let message = Some("Export cancelled".into());
-            let evt = event(&writer, IoJobStatus::Cancelled, message);
+            let evt = make_evt(
+                last_rows,
+                last_bytes,
+                IoJobStatus::Cancelled,
+                Some("Export cancelled".into()),
+            );
             on_progress(evt.clone());
             Ok(evt)
         }
         Err(err) => {
-            // U-45: Never silently finish as "Completed" on stream/write failure
-            let mut evt = event(&writer, IoJobStatus::Failed, None);
+            let mut evt = make_evt(last_rows, last_bytes, IoJobStatus::Failed, None);
             evt.error = Some(err.to_string());
             on_progress(evt);
             Err(err)
         }
     }
+}
+
+/// Orders dump tables topologically by foreign-key dependencies (parents first,
+/// views last) using Kahn's algorithm so restored SQL dumps satisfy FK constraints (P3-08).
+async fn order_tables_for_dump(
+    session: &Arc<dyn DbSession>,
+    tables: &[SchemaDumpTable],
+) -> Vec<SchemaDumpTable> {
+    if tables.len() <= 1 || !session.engine().is_sql() {
+        return tables.to_vec();
+    }
+    let key_of = |schema: Option<&str>, name: &str| {
+        format!(
+            "{}.{}",
+            schema.unwrap_or("").to_ascii_lowercase(),
+            name.to_ascii_lowercase()
+        )
+    };
+    let mut table_indices: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (i, t) in tables.iter().enumerate() {
+        if !t.is_view {
+            table_indices.insert(key_of(t.schema.as_deref(), &t.name), i);
+        }
+    }
+
+    let mut in_degree = vec![0usize; tables.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); tables.len()];
+
+    for (i, t) in tables.iter().enumerate() {
+        if t.is_view {
+            continue;
+        }
+        if let Ok(st) = session
+            .get_table_structure(t.schema.as_deref(), &t.name)
+            .await
+        {
+            let mut seen_parents = std::collections::HashSet::new();
+            for fk in st.foreign_keys {
+                let ref_schema = fk.ref_schema.as_deref().or(t.schema.as_deref());
+                let parent_key = key_of(ref_schema, &fk.ref_table);
+                if let Some(&parent_idx) = table_indices.get(&parent_key) {
+                    if parent_idx != i && seen_parents.insert(parent_idx) {
+                        dependents[parent_idx].push(i);
+                        in_degree[i] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut queue: std::collections::VecDeque<usize> = (0..tables.len())
+        .filter(|&i| !tables[i].is_view && in_degree[i] == 0)
+        .collect();
+    let mut ordered = Vec::with_capacity(tables.len());
+    let mut visited = vec![false; tables.len()];
+
+    while let Some(u) = queue.pop_front() {
+        visited[u] = true;
+        ordered.push(tables[u].clone());
+        for &v in &dependents[u] {
+            in_degree[v] = in_degree[v].saturating_sub(1);
+            if in_degree[v] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+    // Append any cycle participants in original order, followed by views.
+    for (i, t) in tables.iter().enumerate() {
+        if !t.is_view && !visited[i] {
+            ordered.push(t.clone());
+        }
+    }
+    for t in tables {
+        if t.is_view {
+            ordered.push(t.clone());
+        }
+    }
+    ordered
 }
 
 /// Streams a multi-table SQL dump (optional DDL + optional INSERT statements)
@@ -504,7 +645,9 @@ where
             error: None,
         };
 
-    for (idx, tbl) in request.tables.iter().enumerate() {
+    let ordered_tables = order_tables_for_dump(&session, &request.tables).await;
+
+    for (idx, tbl) in ordered_tables.iter().enumerate() {
         if cancel.is_cancelled() {
             let evt = make_evt(
                 total_rows,

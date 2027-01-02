@@ -9,7 +9,8 @@ use crate::{
     schema::{
         retain_fingerprints, DatabaseInfo, MongoCollectionInfo, MongoDocumentsPage,
         MongoQueryRequest, RedisKeyDetail, RedisKeyInfo, RedisValuePayload, RoutineDef,
-        SchemaCache, SchemaInfo, TableRef, TableStructure, TableSummary, TriggerDef,
+        SchemaCache, SchemaInfo, SequenceDef, TableRef, TableStructure, TableSummary, TriggerDef,
+        TypeDef,
     },
     value::{CellInspectorPayload, DbValue},
 };
@@ -119,6 +120,22 @@ pub trait DbSession: Send + Sync {
         _database: Option<&str>,
         _schema: Option<&str>,
     ) -> DbResult<Vec<RoutineDef>> {
+        Ok(vec![])
+    }
+
+    async fn list_sequences(
+        &self,
+        _database: Option<&str>,
+        _schema: Option<&str>,
+    ) -> DbResult<Vec<SequenceDef>> {
+        Ok(vec![])
+    }
+
+    async fn list_types(
+        &self,
+        _database: Option<&str>,
+        _schema: Option<&str>,
+    ) -> DbResult<Vec<TypeDef>> {
         Ok(vec![])
     }
 
@@ -366,6 +383,14 @@ pub trait DbSession: Send + Sync {
         Err(DbError::Unsupported {
             engine: self.engine().display_name().into(),
             operation: "manual ROLLBACK".into(),
+        })
+    }
+
+    /// Toggles auto-commit mode for sessions that support manual transactions.
+    async fn set_auto_commit(&self, _auto_commit: bool) -> DbResult<TransactionState> {
+        Err(DbError::Unsupported {
+            engine: self.engine().display_name().into(),
+            operation: "set_auto_commit".into(),
         })
     }
 

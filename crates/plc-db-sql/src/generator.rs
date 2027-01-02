@@ -500,6 +500,15 @@ pub fn build_changeset_plan(
         if upd.changes.is_empty() {
             continue;
         }
+        if let Some((col, _)) = upd
+            .changes
+            .iter()
+            .find(|(_, val)| matches!(val, DbValue::Truncated { .. }))
+        {
+            return Err(DbError::InvalidChangeset(format!(
+                "Cannot update column '{col}' with a truncated preview value; fetch the full cell first."
+            )));
+        }
         let row_where = build_row_where(&ctx, &upd.primary_key, upd.row_locator.as_ref())?;
         skipped_columns.extend(row_where.skipped);
         let sets: Vec<String> = upd
@@ -535,6 +544,15 @@ pub fn build_changeset_plan(
                 ins.client_row_id
             ));
             continue;
+        }
+        if let Some((col, _)) = ins
+            .values
+            .iter()
+            .find(|(_, val)| matches!(val, DbValue::Truncated { .. }))
+        {
+            return Err(DbError::InvalidChangeset(format!(
+                "Cannot insert column '{col}' with a truncated preview value."
+            )));
         }
         let cols: Vec<String> = ins.values.keys().cloned().collect();
         let vals: Vec<DbValue> = ins.values.values().cloned().collect();
@@ -1072,10 +1090,10 @@ pub fn build_create_table_sql(spec: &CreateTableSpec, dialect: SqlDialect) -> Ve
             cols.join(", "),
             ref_cols.join(", ")
         );
-        if let Some(on_del) = &fk.on_delete {
+        if let Some(on_del) = fk.on_delete.as_deref().and_then(sanitize_fk_action) {
             fk_sql.push_str(&format!(" ON DELETE {on_del}"));
         }
-        if let Some(on_upd) = &fk.on_update {
+        if let Some(on_upd) = fk.on_update.as_deref().and_then(sanitize_fk_action) {
             fk_sql.push_str(&format!(" ON UPDATE {on_upd}"));
         }
         parts.push(fk_sql);
@@ -1148,9 +1166,13 @@ pub fn build_alter_table_sql(spec: &TableAlterSpec, dialect: SqlDialect) -> Vec<
         match op {
             TableAlterOp::RenameTable { new_name } => match dialect {
                 SqlDialect::Mssql => {
+                    let qualified_old = match spec.schema.as_deref().filter(|s| !s.is_empty()) {
+                        Some(sch) => format!("{sch}.{}", spec.table),
+                        None => spec.table.clone(),
+                    };
                     statements.push(format!(
                         "EXEC sp_rename {}, {}",
-                        dialect.quote_string(&spec.table),
+                        dialect.quote_string(&qualified_old),
                         dialect.quote_string(new_name)
                     ));
                 }
@@ -1193,9 +1215,13 @@ pub fn build_alter_table_sql(spec: &TableAlterSpec, dialect: SqlDialect) -> Vec<
             }
             TableAlterOp::RenameColumn { old_name, new_name } => match dialect {
                 SqlDialect::Mssql => {
+                    let qualified_col = match spec.schema.as_deref().filter(|s| !s.is_empty()) {
+                        Some(sch) => format!("{sch}.{}.{old_name}", spec.table),
+                        None => format!("{}.{old_name}", spec.table),
+                    };
                     statements.push(format!(
                         "EXEC sp_rename {}, {}, 'COLUMN'",
-                        dialect.quote_string(&format!("{}.{old_name}", spec.table)),
+                        dialect.quote_string(&qualified_col),
                         dialect.quote_string(new_name)
                     ));
                 }
@@ -1210,9 +1236,9 @@ pub fn build_alter_table_sql(spec: &TableAlterSpec, dialect: SqlDialect) -> Vec<
             TableAlterOp::AlterColumn { column } => match dialect {
                 SqlDialect::Postgres => {
                     let col = dialect.quote_ident(&column.name);
+                    let safe_type = sanitize_ddl_fragment(&column.data_type);
                     statements.push(format!(
-                        "ALTER TABLE {target} ALTER COLUMN {col} TYPE {}",
-                        column.data_type
+                        "ALTER TABLE {target} ALTER COLUMN {col} TYPE {safe_type}"
                     ));
                     let null_action = if column.nullable {
                         "DROP NOT NULL"
@@ -1222,9 +1248,18 @@ pub fn build_alter_table_sql(spec: &TableAlterSpec, dialect: SqlDialect) -> Vec<
                     statements.push(format!(
                         "ALTER TABLE {target} ALTER COLUMN {col} {null_action}"
                     ));
-                    if let Some(def) = &column.default_value {
+                    if let Some(def) = column
+                        .default_value
+                        .as_deref()
+                        .map(sanitize_ddl_fragment)
+                        .filter(|d| !d.is_empty())
+                    {
                         statements.push(format!(
                             "ALTER TABLE {target} ALTER COLUMN {col} SET DEFAULT {def}"
+                        ));
+                    } else {
+                        statements.push(format!(
+                            "ALTER TABLE {target} ALTER COLUMN {col} DROP DEFAULT"
                         ));
                     }
                     if column.comment.is_some() {
@@ -1247,11 +1282,35 @@ pub fn build_alter_table_sql(spec: &TableAlterSpec, dialect: SqlDialect) -> Vec<
                 }
                 SqlDialect::Mssql => {
                     let null_kw = if column.nullable { "NULL" } else { "NOT NULL" };
+                    let safe_type = sanitize_ddl_fragment(&column.data_type);
                     statements.push(format!(
-                        "ALTER TABLE {target} ALTER COLUMN {} {} {null_kw}",
+                        "ALTER TABLE {target} ALTER COLUMN {} {safe_type} {null_kw}",
                         dialect.quote_ident(&column.name),
-                        column.data_type
                     ));
+                    if let Some(def) = column
+                        .default_value
+                        .as_deref()
+                        .map(sanitize_ddl_fragment)
+                        .filter(|d| !d.is_empty())
+                    {
+                        let sch_str = mssql_nstr(
+                            spec.schema
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("dbo"),
+                        );
+                        let tbl_str = mssql_nstr(&spec.table);
+                        let col_str = mssql_nstr(&column.name);
+                        let col_ident = dialect.quote_ident(&column.name);
+                        statements.push(format!(
+                            "DECLARE @df SYSNAME; \
+                             SELECT @df = dc.name FROM sys.default_constraints dc \
+                             JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id \
+                             WHERE dc.parent_object_id = OBJECT_ID({sch_str} + N'.' + {tbl_str}) AND c.name = {col_str}; \
+                             IF @df IS NOT NULL EXEC(N'ALTER TABLE {target} DROP CONSTRAINT [' + REPLACE(@df, ']', ']]') + N']'); \
+                             ALTER TABLE {target} ADD DEFAULT ({def}) FOR {col_ident}"
+                        ));
+                    }
                     if column.comment.is_some() {
                         statements.push(build_column_comment_sql(
                             spec.schema.as_deref(),
@@ -1332,6 +1391,12 @@ pub fn build_alter_table_sql(spec: &TableAlterSpec, dialect: SqlDialect) -> Vec<
                         dialect.quote_ident(name)
                     ));
                 }
+                SqlDialect::Postgres | SqlDialect::Oracle | SqlDialect::DuckDb => {
+                    statements.push(format!(
+                        "DROP INDEX {}",
+                        dialect.quote_table(spec.schema.as_deref(), name)
+                    ));
+                }
                 _ => {
                     statements.push(format!("DROP INDEX {}", dialect.quote_ident(name)));
                 }
@@ -1344,12 +1409,19 @@ pub fn build_alter_table_sql(spec: &TableAlterSpec, dialect: SqlDialect) -> Vec<
                     .map(|c| dialect.quote_ident(c))
                     .collect();
                 let ref_target = dialect.quote_table(fk.ref_schema.as_deref(), &fk.ref_table);
-                statements.push(format!(
+                let mut fk_sql = format!(
                     "ALTER TABLE {target} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {ref_target} ({})",
                     dialect.quote_ident(&fk.name),
                     cols.join(", "),
                     ref_cols.join(", ")
-                ));
+                );
+                if let Some(on_del) = fk.on_delete.as_deref().and_then(sanitize_fk_action) {
+                    fk_sql.push_str(&format!(" ON DELETE {on_del}"));
+                }
+                if let Some(on_upd) = fk.on_update.as_deref().and_then(sanitize_fk_action) {
+                    fk_sql.push_str(&format!(" ON UPDATE {on_upd}"));
+                }
+                statements.push(fk_sql);
             }
             TableAlterOp::DropForeignKey { name } => match dialect {
                 SqlDialect::MySql => {
@@ -1684,13 +1756,58 @@ fn format_mysql_default(data_type: &str, raw: &str) -> String {
     SqlDialect::MySql.quote_string(trimmed)
 }
 
+fn sanitize_fk_action(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "CASCADE" => Some("CASCADE"),
+        "SET NULL" => Some("SET NULL"),
+        "SET DEFAULT" => Some("SET DEFAULT"),
+        "RESTRICT" => Some("RESTRICT"),
+        "NO ACTION" => Some("NO ACTION"),
+        _ => None,
+    }
+}
+
+/// Strips SQL statement terminators (`;`) and comment openers outside single-quoted
+/// strings from user-edited DDL fragments (`data_type`, `default_value`) so a single
+/// column field can never inject a stacked statement.
+fn sanitize_ddl_fragment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut in_quote = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            out.push(ch);
+            if in_quote && chars.peek() == Some(&'\'') {
+                out.push(chars.next().unwrap());
+            } else {
+                in_quote = !in_quote;
+            }
+        } else if !in_quote
+            && (ch == ';'
+                || (ch == '-' && chars.peek() == Some(&'-'))
+                || (ch == '/' && chars.peek() == Some(&'*')))
+        {
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
 fn format_column_def(col: &ColumnDef, dialect: SqlDialect) -> String {
-    let mut parts = vec![dialect.quote_ident(&col.name), col.data_type.clone()];
+    let safe_type = sanitize_ddl_fragment(&col.data_type);
+    let safe_default = col
+        .default_value
+        .as_deref()
+        .map(sanitize_ddl_fragment)
+        .filter(|d| !d.is_empty());
+    let mut parts = vec![dialect.quote_ident(&col.name), safe_type];
     if dialect == SqlDialect::Oracle {
         // Oracle grammar: <type> [DEFAULT expr | GENERATED … AS IDENTITY] [NOT NULL]
         if col.is_auto_increment {
             parts.push("GENERATED BY DEFAULT AS IDENTITY".into());
-        } else if let Some(def) = col.default_value.as_deref().filter(|d| !d.is_empty()) {
+        } else if let Some(def) = safe_default.as_deref() {
             parts.push(format!("DEFAULT {def}"));
         }
         parts.push(if col.nullable { "NULL" } else { "NOT NULL" }.into());
@@ -1706,7 +1823,7 @@ fn format_column_def(col: &ColumnDef, dialect: SqlDialect) -> String {
             _ => {}
         }
     }
-    if let Some(def) = col.default_value.as_deref().filter(|d| !d.is_empty()) {
+    if let Some(def) = safe_default.as_deref() {
         if dialect == SqlDialect::MySql {
             parts.push(format!(
                 "DEFAULT {}",
@@ -1770,7 +1887,9 @@ pub fn build_create_schema_sql(schema: &str, dialect: SqlDialect) -> String {
     let ident = dialect.quote_ident(schema);
     match dialect {
         SqlDialect::MySql => format!("CREATE DATABASE {ident}"),
-        SqlDialect::Oracle => format!("CREATE USER {ident} IDENTIFIED BY \"change_me\""),
+        SqlDialect::Oracle => format!(
+            "CREATE USER {ident} IDENTIFIED BY \"REPLACE_WITH_STRONG_PASSWORD\" PASSWORD EXPIRE"
+        ),
         _ => format!("CREATE SCHEMA {ident}"),
     }
 }
@@ -1979,6 +2098,24 @@ pub fn build_sqlite_recreate_table_sql(
         ));
     }
 
+    // Re-create triggers that were attached to the original SQLite table (P2-05).
+    for trig in &current.triggers {
+        if let Some(def) = trig
+            .definition
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            let rewritten = if final_table_name != old_table_name {
+                def.replace(&old_table_name, &final_table_name)
+            } else {
+                def.to_string()
+            };
+            stmts.push(rewritten);
+        }
+    }
+
+    stmts.push("PRAGMA foreign_key_check".to_string());
     stmts.push("PRAGMA foreign_keys = ON".to_string());
     stmts
 }

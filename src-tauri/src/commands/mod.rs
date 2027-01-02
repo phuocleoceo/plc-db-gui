@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod backup;
 pub mod connections;
 pub mod data_edit;
 pub mod guard;

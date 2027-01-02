@@ -21,7 +21,7 @@ function buildTableTooltipDom(table: CachedTableMeta): HTMLElement {
     .slice(0, 25)
     .map(
       (c) =>
-        `<div style="display:flex;justify-content:space-between;gap:12px;font-family:var(--font-mono);font-size:10.5px;">` +
+        `<div style="display:flex;justify-content:space-between;gap:12px;font-family:var(--font-sans);font-size:10.5px;">` +
         `<span style="font-weight:${c.isPrimaryKey ? "600" : "400"};">${
           c.isPrimaryKey ? "🔑 " : ""
         }${escapeHtml(c.name)}</span>` +
@@ -54,7 +54,7 @@ function buildColumnTooltipDom(
     "max-width:320px;padding:6px 10px;font-size:11px;line-height:1.4;border-radius:6px;border:1px solid var(--border);background:var(--surface);color:var(--foreground);box-shadow:0 8px 24px rgba(0,0,0,0.22);";
   const qualified = table.schema ? `${table.schema}.${table.name}` : table.name;
   dom.innerHTML =
-    `<div style="font-family:var(--font-mono);font-weight:600;">${isPrimaryKey ? "🔑 " : ""}${escapeHtml(colName)} <span style="opacity:0.7;font-weight:400;">${escapeHtml(dataType)}</span></div>` +
+    `<div style="font-family:var(--font-sans);font-weight:600;">${isPrimaryKey ? "🔑 " : ""}${escapeHtml(colName)} <span style="opacity:0.7;font-weight:400;">${escapeHtml(dataType)}</span></div>` +
     `<div style="margin-top:2px;font-size:10px;opacity:0.7;">Column of ${escapeHtml(qualified)}${isPrimaryKey ? " · Primary Key" : ""}</div>`;
   return dom;
 }
@@ -91,7 +91,7 @@ export function buildSqlHoverExtension(
     if (start === end) return null;
 
     const rawToken = text.slice(start, end).replaceAll('"', "").replaceAll("`", "");
-    if (!rawToken || rawToken.length < 2) return null;
+    if (!rawToken || (!rawToken.includes(".") && rawToken.length < 2)) return null;
     const upperToken = rawToken.toUpperCase();
 
     // 1. Direct table match (qualified or unqualified)
@@ -105,10 +105,13 @@ export function buildSqlHoverExtension(
       };
     }
 
-    // 2. Qualified alias.column or table.column match
-    const docText = view.state.doc.toString();
-    const stmt = findStatementAtCursor(docText, pos, engine);
-    const aliases = extractAliasesFromStatement(stmt?.sql ?? docText.slice(Math.max(0, pos - 2000), pos + 2000));
+    // 2. Qualified alias.column or table.column match (windowed ±8KB for large scripts, P1-07)
+    const docLen = view.state.doc.length;
+    const winFrom = Math.max(0, pos - 8192);
+    const winTo = Math.min(docLen, pos + 8192);
+    const winText = view.state.doc.sliceString(winFrom, winTo);
+    const stmt = findStatementAtCursor(winText, pos - winFrom, engine);
+    const aliases = extractAliasesFromStatement(stmt?.sql ?? winText);
 
     if (upperToken.includes(".")) {
       const parts = upperToken.split(".");

@@ -148,7 +148,12 @@ pub fn build_rustls_config(ssl: &SslConfig) -> DbResult<ClientConfig> {
                 .with_client_auth_cert(read_certs(cert)?, key_der)
                 .map_err(map_tls_err)?
         }
-        _ => builder.with_no_client_auth(),
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(DbError::InvalidConfig(
+                "Both client_cert_path and client_key_path are required for mTLS".into(),
+            ));
+        }
+        (None, None) => builder.with_no_client_auth(),
     };
 
     if ssl.accept_invalid_certs {

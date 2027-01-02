@@ -4,8 +4,9 @@ use plc_db_core::{
 };
 use plc_db_drivers::DriverRegistry;
 use plc_db_ssh::SshTunnelManager;
-use plc_db_storage::{HybridVault, LocalStore, SecretVault};
-use std::collections::HashMap;
+use plc_db_storage::{AuditLogRecord, HybridVault, LocalStore, SecretVault};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
@@ -35,6 +36,8 @@ pub struct ActiveSessionEntry {
     pub meta_connect_lock: Arc<Mutex<()>>,
     /// When the last attempt to open `meta_session` failed (see `META_RETRY_BACKOFF`).
     pub meta_failed_at: Option<Instant>,
+    /// Serialises schema cache rebuilds so concurrent tabs share a single build.
+    pub schema_build_lock: Arc<Mutex<()>>,
     pub schema_cache: Option<SchemaCache>,
     pub schema_version: u64,
     pub server_version: Option<String>,
@@ -69,11 +72,25 @@ pub struct AppState {
     pub result_store: Arc<ResultStore>,
     pub sessions: RwLock<HashMap<String, ActiveSessionEntry>>,
     pub executions: RwLock<HashMap<String, Execution>>,
+    /// Paths explicitly chosen by the user via native Rust file dialogs (P0-04).
+    pub approved_paths: RwLock<HashSet<PathBuf>>,
+}
+
+fn normalize_path_for_check(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
 }
 
 impl AppState {
     pub fn init() -> DbResult<Self> {
-        let store = Arc::new(LocalStore::open_default()?);
+        let store = Arc::new(LocalStore::open_default_with_recovery()?);
         let vault = Arc::new(HybridVault::new(store.fallback_vault_path()));
         let drivers = Arc::new(DriverRegistry::new());
         let ssh_tunnels = Arc::new(SshTunnelManager::new(store.data_dir().join("known_hosts")));
@@ -87,7 +104,112 @@ impl AppState {
             result_store,
             sessions: RwLock::new(HashMap::new()),
             executions: RwLock::new(HashMap::new()),
+            approved_paths: RwLock::new(HashSet::new()),
         })
+    }
+
+    pub async fn approve_path(&self, path: PathBuf) {
+        let normalized = normalize_path_for_check(&path);
+        let mut guard = self.approved_paths.write().await;
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(path);
+        guard.insert(normalized);
+    }
+
+    pub async fn is_path_approved(&self, path: &Path) -> bool {
+        let normalized = normalize_path_for_check(path);
+        let guard = self.approved_paths.read().await;
+        guard.contains(path) || guard.contains(&normalized)
+    }
+
+    pub fn is_inside_data_dir(&self, path: &Path) -> bool {
+        let data_dir = normalize_path_for_check(self.store.data_dir());
+        let candidate = normalize_path_for_check(path);
+        candidate == data_dir || candidate.starts_with(&data_dir)
+    }
+
+    /// Invalidates cached schema metadata for a session after DDL changes.
+    pub async fn invalidate_schema_cache(&self, session_id: &str) {
+        let mut guard = self.sessions.write().await;
+        if let Some(entry) = guard.get_mut(session_id) {
+            entry.schema_cache = None;
+        }
+    }
+
+    /// Records a backend-enforced audit entry asynchronously without blocking the caller.
+    pub async fn record_audit_action(
+        &self,
+        session_id: &str,
+        action: &str,
+        summary: impl Into<String>,
+        sql_preview: impl Into<String>,
+        status: &str,
+    ) {
+        let cfg = self.get_session_config(session_id).await.ok();
+        let (connection_name, environment) = match cfg {
+            Some(c) => (
+                c.name,
+                match c.environment {
+                    plc_db_core::EnvironmentTag::Dev => "dev".to_string(),
+                    plc_db_core::EnvironmentTag::Staging => "staging".to_string(),
+                    plc_db_core::EnvironmentTag::Prod => "prod".to_string(),
+                },
+            ),
+            None => (session_id.to_string(), "dev".to_string()),
+        };
+        let entry = AuditLogRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            connection_name,
+            environment,
+            action: action.to_string(),
+            summary: summary.into(),
+            sql_preview: sql_preview.into().chars().take(500).collect(),
+            status: status.to_string(),
+            detail: None,
+        };
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = store.record_audit_log(&entry) {
+                tracing::warn!("Could not persist backend audit entry: {err}");
+            }
+        });
+    }
+
+    /// Records a backend-enforced audit entry when only `ConnectionConfig` is known (e.g. native CLI backup/restore).
+    pub fn record_audit_for_config(
+        &self,
+        config: &ConnectionConfig,
+        action: &str,
+        summary: impl Into<String>,
+        sql_preview: impl Into<String>,
+        status: &str,
+        detail: Option<String>,
+    ) {
+        let environment = match config.environment {
+            plc_db_core::EnvironmentTag::Dev => "dev".to_string(),
+            plc_db_core::EnvironmentTag::Staging => "staging".to_string(),
+            plc_db_core::EnvironmentTag::Prod => "prod".to_string(),
+        };
+        let entry = AuditLogRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            connection_name: config.name.clone(),
+            environment,
+            action: action.to_string(),
+            summary: summary.into(),
+            sql_preview: sql_preview.into().chars().take(500).collect(),
+            status: status.to_string(),
+            detail,
+        };
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = store.record_audit_log(&entry) {
+                tracing::warn!("Could not persist backend audit entry: {err}");
+            }
+        });
     }
 
     /// Hydrates stored secrets (DB password, SSH password/passphrase) from OS Keychain / vault.
@@ -327,8 +449,8 @@ impl AppState {
     /// Lightweight healthcheck for an active session (5-second timeout).
     pub async fn ping_session(&self, session_id: &str) -> DbResult<bool> {
         let session = self.get_session(session_id).await?;
-        match tokio::time::timeout(Duration::from_secs(5), session.server_version()).await {
-            Ok(Ok(_)) => Ok(true),
+        match tokio::time::timeout(Duration::from_secs(5), session.ping()).await {
+            Ok(Ok(())) => Ok(true),
             _ => Ok(false),
         }
     }
@@ -361,6 +483,7 @@ impl AppState {
                 .ssh_tunnels
                 .open_tunnel(session_id, &ssh, &remote_host, remote_port)
                 .await?;
+            resolved.tls_server_name = Some(remote_host.clone());
             resolved.host = Some("127.0.0.1".into());
             resolved.port = Some(handle.local_port());
             ssh_tunnel_active = true;
@@ -385,20 +508,37 @@ impl AppState {
 
     /// Live-updates mutable metadata (environment, color, read_only, name) on any active
     /// session matching `updated.id` so users can edit these while connected (U-28).
+    /// When `read_only` is turned OFF on a session whose underlying driver connection was
+    /// opened server-side read-only, reconnects that session so writes take effect immediately.
     pub async fn sync_connection_metadata(&self, updated: &ConnectionConfig) {
-        let mut guard = self.sessions.write().await;
-        for entry in guard.values_mut() {
-            if entry.config.id == updated.id {
-                entry.config.name = updated.name.clone();
-                entry.config.environment = updated.environment;
-                entry.config.color = updated.color.clone();
-                entry.config.read_only = updated.read_only;
-                entry.resolved_config.read_only = updated.read_only;
-                if entry.config.visible_schemas != updated.visible_schemas {
-                    entry.config.visible_schemas = updated.visible_schemas.clone();
-                    // Built for the previous selection.
-                    entry.schema_cache = None;
+        let mut sessions_to_reconnect = Vec::new();
+        {
+            let mut guard = self.sessions.write().await;
+            for (sid, entry) in guard.iter_mut() {
+                if entry.config.id == updated.id {
+                    let clearing_server_ro =
+                        !updated.read_only && entry.user_session.is_read_only();
+                    entry.config.name = updated.name.clone();
+                    entry.config.environment = updated.environment;
+                    entry.config.color = updated.color.clone();
+                    entry.config.read_only = updated.read_only;
+                    entry.resolved_config.read_only = updated.read_only;
+                    if entry.config.visible_schemas != updated.visible_schemas {
+                        entry.config.visible_schemas = updated.visible_schemas.clone();
+                        // Built for the previous selection.
+                        entry.schema_cache = None;
+                    }
+                    if clearing_server_ro {
+                        sessions_to_reconnect.push(sid.clone());
+                    }
                 }
+            }
+        }
+        for sid in sessions_to_reconnect {
+            if let Err(err) = self.reconnect_session(&sid).await {
+                tracing::warn!(
+                    "Could not reconnect session {sid} after disabling read-only mode: {err}"
+                );
             }
         }
     }

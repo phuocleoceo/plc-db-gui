@@ -186,7 +186,7 @@ export const TableNode = memo(function TableNode({
                 fill={badge.color}
                 fontSize={10}
                 fontWeight={700}
-                fontFamily="var(--font-mono)"
+                fontFamily="var(--font-sans)"
               >
                 {badge.text}
               </text>
@@ -199,7 +199,7 @@ export const TableNode = memo(function TableNode({
               fill="var(--fg)"
               fontSize={12}
               fontWeight={column.primaryKey ? 600 : 400}
-              fontFamily="var(--font-mono)"
+              fontFamily="var(--font-sans)"
             >
               {truncate(column.name, Math.max(4, availableName))}
               {!column.notNull && <tspan fill="var(--muted)">?</tspan>}
@@ -213,7 +213,7 @@ export const TableNode = memo(function TableNode({
                 dominantBaseline="central"
                 fill="var(--muted)"
                 fontSize={11}
-                fontFamily="var(--font-mono)"
+                fontFamily="var(--font-sans)"
               >
                 {truncate(column.type, Math.max(4, typeChars))}
               </text>

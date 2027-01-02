@@ -15,7 +15,8 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { JsonCodeEditor } from "../components/Json/JsonCodeEditor";
 import { Badge, Button, Input, ModalDialog, Select, Textarea } from "../components/ui/primitives";
@@ -25,72 +26,32 @@ import {
   type RedisKeyTreeNode,
   type RedisValuePayload,
 } from "../lib/bindings";
-import { errorText } from "../lib/format";
+import { errorText, formatBytes } from "../lib/format";
 import { isJsonContainerText, parseJson, tryCompactJson, tryFormatJson } from "../lib/json";
 import { useConnectionStore } from "../stores/useConnectionStore";
 import { useUiStore } from "../stores/useUiStore";
 import type { WorkspaceTab } from "../stores/useWorkspaceStore";
 
-function KeyTreeItem({
-  node,
-  depth,
-  selectedKey,
-  onSelectKey,
-}: {
+interface FlatRedisTreeRow {
   node: RedisKeyTreeNode;
   depth: number;
-  selectedKey: string | null;
-  onSelectKey: (key: string) => void;
-}) {
-  const [open, setOpen] = useState(depth < 1);
+  expanded: boolean;
+}
 
-  if (node.isLeaf) {
-    return (
-      <div
-        onClick={() => onSelectKey(node.fullPath)}
-        style={{ paddingLeft: `${depth * 14 + 8}px` }}
-        className={`flex cursor-pointer items-center gap-1.5 rounded py-1 pr-2 text-xs ${
-          selectedKey === node.fullPath
-            ? "bg-primary/15 text-primary font-semibold"
-            : "hover:bg-surface-muted text-foreground"
-        }`}
-      >
-        <Key className="h-3 w-3 shrink-0 text-amber-500" />
-        <span className="truncate">{node.segment}</span>
-      </div>
-    );
+function flattenRedisTree(
+  nodes: RedisKeyTreeNode[],
+  expandedFolders: Record<string, boolean>,
+  depth = 0,
+  out: FlatRedisTreeRow[] = [],
+): FlatRedisTreeRow[] {
+  for (const node of nodes) {
+    const expanded = node.isLeaf ? false : (expandedFolders[node.fullPath] ?? depth < 1);
+    out.push({ node, depth, expanded });
+    if (!node.isLeaf && expanded && node.children.length > 0) {
+      flattenRedisTree(node.children, expandedFolders, depth + 1, out);
+    }
   }
-
-  return (
-    <div>
-      <div
-        onClick={() => setOpen((o) => !o)}
-        style={{ paddingLeft: `${depth * 14 + 4}px` }}
-        className="flex cursor-pointer items-center justify-between gap-1 rounded py-1 pr-2 text-xs hover:bg-surface-muted"
-      >
-        <span className="flex items-center gap-1 truncate">
-          {open ? (
-            <ChevronDown className="h-3 w-3 text-muted" />
-          ) : (
-            <ChevronRight className="h-3 w-3 text-muted" />
-          )}
-          <Folder className="h-3 w-3 text-sky-500" />
-          <span className="truncate font-medium">{node.segment}</span>
-        </span>
-        <span className="text-[10px] text-muted">{node.keyCount}</span>
-      </div>
-      {open &&
-        node.children.map((child) => (
-          <KeyTreeItem
-            key={child.fullPath}
-            node={child}
-            depth={depth + 1}
-            selectedKey={selectedKey}
-            onSelectKey={onSelectKey}
-          />
-        ))}
-    </div>
-  );
+  return out;
 }
 
 function collectLeafKeys(nodes: RedisKeyTreeNode[], out: string[] = []): string[] {
@@ -114,6 +75,8 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
   const requestDangerConfirm = useUiStore((s) => s.requestDangerConfirm);
 
   const [dbIndex, setDbIndex] = useState<number>(conn?.redisDb ?? 0);
+  const [dbCount, setDbCount] = useState<number>(16);
+  const [keyMemBytes, setKeyMemBytes] = useState<number | null>(null);
   const [pattern, setPattern] = useState("*");
   const [scanLimit, setScanLimit] = useState(500);
   const [tree, setTree] = useState<RedisKeyTreeNode[]>([]);
@@ -145,6 +108,10 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
   // Command Console
   const [cmdInput, setCmdInput] = useState("PING");
   const [consoleLog, setConsoleLog] = useState<string[]>([]);
+  const [cmdHistory, setCmdHistory] = useState<string[]>([]);
+  const [cmdHistIdx, setCmdHistIdx] = useState(-1);
+  const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
+  const treeScrollRef = useRef<HTMLDivElement>(null);
 
   const [scanning, setScanning] = useState(false);
   const patternRef = useRef(pattern);
@@ -168,8 +135,22 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
         },
         (evt) => {
           if (evt.event === "resultSetReady") {
-            const val = evt.data.result.rows[0]?.[0];
-            if (val && "value" in val) reply = String(val.value);
+            const res = evt.data.result;
+            // P3-09: Render all rows/columns returned by multi-row commands (KEYS, HGETALL, LRANGE, INFO)
+            reply = res.rows
+              .map((row) =>
+                row
+                  .map((cell) => {
+                    if (!cell || cell.type === "null") return "(nil)";
+                    return "value" in cell ? String(cell.value) : "";
+                  })
+                  .join("\t"),
+              )
+              .join("\n");
+            // P1-05: Always release ResultStore buffer immediately
+            if (res.resultId) {
+              void api.releaseResult(res.resultId).catch(() => undefined);
+            }
           } else if (evt.event === "statementError") {
             errMsg = evt.data.message;
           }
@@ -202,6 +183,16 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
     void scanKeys();
   }, [scanKeys]);
 
+  // P3-09: Load dynamic Redis database count (CONFIG GET databases)
+  useEffect(() => {
+    void api
+      .listDatabases(tab.sessionId)
+      .then((dbs) => {
+        if (dbs.length > 0) setDbCount(dbs.length);
+      })
+      .catch(() => undefined);
+  }, [tab.sessionId]);
+
   const handleSwitchDb = async (nextDb: number) => {
     try {
       await api.redisSelectDb(tab.sessionId, nextDb);
@@ -232,6 +223,7 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
 
   const loadKey = async (key: string) => {
     setSelectedKey(key);
+    setKeyMemBytes(null);
     let res: RedisKeyDetail;
     try {
       res = await api.redisGetKey(tab.sessionId, key);
@@ -240,6 +232,13 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
       return;
     }
     setDetail(res);
+    // P3-09: Best-effort MEMORY USAGE lookup for the selected key
+    void runRawRedis(`MEMORY USAGE "${key.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`)
+      .then((raw) => {
+        const bytes = Number(raw.trim());
+        if (Number.isFinite(bytes) && bytes >= 0) setKeyMemBytes(bytes);
+      })
+      .catch(() => undefined);
     setTtlDraft(String(res.info.ttl));
     if (res.value.kind === "string") {
       const raw = res.value.data;
@@ -381,10 +380,35 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
     }
   };
 
-  const handleDeleteKey = async () => {
+  const handleDeleteKey = async (confirmedProd = false) => {
     if (!detail || readOnly) return;
+    if (session?.environment === "prod" && !confirmedProd) {
+      requestDangerConfirm({
+        title: `Delete Redis key "${detail.info.key}" on Production?`,
+        description: `This permanently deletes key "${detail.info.key}" from Redis DB ${dbIndex}.`,
+        connectionId: tab.connectionId,
+        connectionName: session?.connectionName,
+        connectionColor: session?.color,
+        environment: session?.environment,
+        readOnly,
+        confirmLabel: "Delete Key",
+        warnings: [
+          {
+            kind: "DELETE",
+            line: 0,
+            reason: `DEL ${detail.info.key} cannot be undone.`,
+            statementPreview: `DEL ${detail.info.key}`,
+            targetObject: detail.info.key,
+          },
+        ],
+        onConfirm: () => {
+          void handleDeleteKey(true);
+        },
+      });
+      return;
+    }
     try {
-      await api.redisDeleteKey(tab.sessionId, detail.info.key);
+      await api.redisDeleteKey(tab.sessionId, detail.info.key, confirmedProd);
     } catch (err) {
       pushToast({
         kind: "error",
@@ -422,7 +446,7 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
       onConfirm: () => {
         void (async () => {
           for (const k of keys) {
-            await api.redisDeleteKey(tab.sessionId, k);
+            await api.redisDeleteKey(tab.sessionId, k, true);
           }
           setDetail(null);
           setSelectedKey(null);
@@ -439,18 +463,31 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
   const jsonInvalid = valueFormat === "json" && !!detail && !parseJson(activeJsonText).ok;
 
   const handleRunCommand = async () => {
-    if (!cmdInput.trim()) return;
-    const cmd = cmdInput;
+    const cmd = cmdInput.trim();
+    if (!cmd) return;
     setCmdInput("");
+    setCmdHistory((prev) => [cmd, ...prev.filter((c) => c !== cmd)].slice(0, 100));
+    setCmdHistIdx(-1);
     try {
       const reply = await runRawRedis(cmd);
-      setConsoleLog((prev) => [`> ${cmd}\n${reply}`, ...prev]);
+      setConsoleLog((prev) => [`> ${cmd}\n${reply}`, ...prev].slice(0, 500));
     } catch (err) {
-      setConsoleLog((prev) => [`> ${cmd}\nERR: ${errorText(err)}`, ...prev]);
+      setConsoleLog((prev) => [`> ${cmd}\nERR: ${errorText(err)}`, ...prev].slice(0, 500));
     }
   };
 
-  const totalKeysLoaded = collectLeafKeys(tree).length;
+  const leafKeys = useMemo(() => collectLeafKeys(tree), [tree]);
+  const totalKeysLoaded = leafKeys.length;
+  const flatTreeRows = useMemo(
+    () => flattenRedisTree(tree, expandedFolders),
+    [tree, expandedFolders],
+  );
+  const treeVirtualizer = useVirtualizer({
+    count: flatTreeRows.length,
+    getScrollElement: () => treeScrollRef.current,
+    estimateSize: () => 26,
+    overscan: 16,
+  });
 
   return (
     <div className="h-full bg-background">
@@ -465,7 +502,7 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                 className="w-20"
                 value={String(dbIndex)}
                 onValueChange={(v) => void handleSwitchDb(Number(v))}
-                options={Array.from({ length: 16 }, (_, i) => ({
+                options={Array.from({ length: Math.max(1, dbCount) }, (_, i) => ({
                   value: String(i),
                   label: `DB ${i}`,
                 }))}
@@ -517,16 +554,70 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
               </Button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-1">
-              {tree.map((node) => (
-                <KeyTreeItem
-                  key={node.fullPath}
-                  node={node}
-                  depth={0}
-                  selectedKey={selectedKey}
-                  onSelectKey={(k) => void loadKey(k)}
-                />
-              ))}
+            <div ref={treeScrollRef} className="flex-1 overflow-y-auto p-1">
+              <div
+                style={{
+                  height: treeVirtualizer.getTotalSize(),
+                  width: "100%",
+                  position: "relative",
+                }}
+              >
+                {treeVirtualizer.getVirtualItems().map((vItem) => {
+                  const row = flatTreeRows[vItem.index];
+                  if (!row) return null;
+                  const { node, depth, expanded } = row;
+                  return (
+                    <div
+                      key={node.fullPath}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        height: vItem.size,
+                        transform: `translateY(${vItem.start}px)`,
+                      }}
+                    >
+                      {node.isLeaf ? (
+                        <div
+                          onClick={() => void loadKey(node.fullPath)}
+                          style={{ paddingLeft: `${depth * 14 + 8}px` }}
+                          className={`flex h-full cursor-pointer items-center gap-1.5 rounded pr-2 text-xs ${
+                            selectedKey === node.fullPath
+                              ? "bg-primary/15 text-primary font-semibold"
+                              : "hover:bg-surface-muted text-foreground"
+                          }`}
+                        >
+                          <Key className="h-3 w-3 shrink-0 text-amber-500" />
+                          <span className="truncate">{node.segment}</span>
+                        </div>
+                      ) : (
+                        <div
+                          onClick={() =>
+                            setExpandedFolders((prev) => ({
+                              ...prev,
+                              [node.fullPath]: !expanded,
+                            }))
+                          }
+                          style={{ paddingLeft: `${depth * 14 + 4}px` }}
+                          className="flex h-full cursor-pointer items-center justify-between gap-1 rounded pr-2 text-xs hover:bg-surface-muted"
+                        >
+                          <span className="flex items-center gap-1 truncate">
+                            {expanded ? (
+                              <ChevronDown className="h-3 w-3 text-muted" />
+                            ) : (
+                              <ChevronRight className="h-3 w-3 text-muted" />
+                            )}
+                            <Folder className="h-3 w-3 text-sky-500" />
+                            <span className="truncate font-medium">{node.segment}</span>
+                          </span>
+                          <span className="text-[10px] text-muted">{node.keyCount}</span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
               {totalKeysLoaded >= scanLimit && scanLimit < 10000 && (
                 <div className="p-2 text-center">
                   <Button
@@ -559,6 +650,11 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                     <div className="flex items-center gap-2">
                       <Badge variant="dev">{detail.info.keyType}</Badge>
                       <span className="font-semibold text-foreground">{detail.info.key}</span>
+                      {keyMemBytes !== null && (
+                        <span title="Redis MEMORY USAGE">
+                          <Badge variant="default">{formatBytes(keyMemBytes)}</Badge>
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2">
@@ -583,7 +679,7 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                           >
                             <Save className="h-3.5 w-3.5" /> Save
                           </Button>
-                          <Button variant="danger" size="xs" onClick={handleDeleteKey}>
+                          <Button variant="danger" size="xs" onClick={() => void handleDeleteKey()}>
                             <Trash2 className="h-3.5 w-3.5" /> Delete
                           </Button>
                         </>
@@ -865,7 +961,7 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                         value={stringDraft}
                         onChange={(e) => setStringDraft(e.target.value)}
                         readOnly={valueLocked}
-                        className="h-full resize-none rounded-none border-0 p-2.5 font-mono"
+                        className="h-full resize-none rounded-none border-0 p-2.5"
                         spellCheck={false}
                       />
                     ) : (
@@ -873,7 +969,7 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                         value={jsonDraft}
                         onChange={(e) => setJsonDraft(e.target.value)}
                         readOnly={valueLocked}
-                        className="h-full resize-none rounded-none border-0 p-2.5 font-mono"
+                        className="h-full resize-none rounded-none border-0 p-2.5"
                         spellCheck={false}
                       />
                     )}
@@ -897,18 +993,33 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
                   <span className="font-semibold">Redis Command Console (DB {dbIndex})</span>
                   <Input
                     value={cmdInput}
-                    onChange={(e) => setCmdInput(e.target.value)}
+                    onChange={(e) => {
+                      setCmdInput(e.target.value);
+                      setCmdHistIdx(-1);
+                    }}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") void handleRunCommand();
+                      if (e.key === "Enter") {
+                        void handleRunCommand();
+                      } else if (e.key === "ArrowUp" && cmdHistory.length > 0) {
+                        e.preventDefault();
+                        const nextIdx = Math.min(cmdHistory.length - 1, cmdHistIdx + 1);
+                        setCmdHistIdx(nextIdx);
+                        setCmdInput(cmdHistory[nextIdx] ?? "");
+                      } else if (e.key === "ArrowDown" && cmdHistIdx >= 0) {
+                        e.preventDefault();
+                        const nextIdx = cmdHistIdx - 1;
+                        setCmdHistIdx(nextIdx);
+                        setCmdInput(nextIdx < 0 ? "" : (cmdHistory[nextIdx] ?? ""));
+                      }
                     }}
                     placeholder="GET my:key | HGETALL user:1 | XRANGE mystream - + COUNT 20"
-                    className="ml-2 flex-1 font-mono"
+                    className="ml-2 flex-1"
                   />
                   <Button variant="primary" size="xs" onClick={handleRunCommand}>
                     <Play className="h-3 w-3" /> Run
                   </Button>
                 </div>
-                <div className="flex-1 space-y-2 overflow-auto p-2.5 font-mono text-[11px]">
+                <div className="flex-1 space-y-2 overflow-auto p-2.5 text-[11px]">
                   {consoleLog.map((entry, idx) => (
                     <pre key={idx} className="whitespace-pre-wrap text-foreground">
                       {entry}
@@ -974,7 +1085,6 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
               value={newKeyVal}
               onChange={(e) => setNewKeyVal(e.target.value)}
               rows={4}
-              className="font-mono"
               placeholder={
                 newKeyKind === "string"
                   ? "hello world"
@@ -1004,7 +1114,7 @@ export function RedisView({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean 
         title="Redis Server INFO"
         className="max-w-2xl"
       >
-        <pre className="max-h-96 overflow-auto rounded border border-border bg-background p-3 font-mono text-[11px] text-foreground">
+        <pre className="max-h-96 overflow-auto rounded border border-border bg-background p-3 text-[11px] text-foreground">
           {infoText}
         </pre>
       </ModalDialog>

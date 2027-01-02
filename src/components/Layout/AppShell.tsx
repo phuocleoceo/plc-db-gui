@@ -25,10 +25,12 @@ import { api, type ConnectionConfig } from "../../lib/bindings";
 import { cn } from "../../lib/cn";
 import { useT } from "../../lib/i18n";
 import { formatShortcut, modKeyLabel } from "../../lib/shortcuts";
+import { useAuditStore } from "../../stores/useAuditStore";
 import { useChangesetStore } from "../../stores/useChangesetStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
 import { useDiagramStore } from "../../stores/useDiagramStore";
 import { useSchemaStore } from "../../stores/useSchemaStore";
+import { useTransactionStore } from "../../stores/useTransactionStore";
 import { useUiStore } from "../../stores/useUiStore";
 import {
   getTabSql,
@@ -75,7 +77,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return Boolean(target.closest('[contenteditable="true"], .cm-editor'));
 }
 
-function renderTabBody(tab: WorkspaceTab, isDark: boolean) {
+function renderTabBody(tab: WorkspaceTab, isDark: boolean, isActive: boolean) {
   switch (tab.kind) {
     case "table":
       return (
@@ -86,7 +88,7 @@ function renderTabBody(tab: WorkspaceTab, isDark: boolean) {
     case "query":
       return (
         <Suspense fallback={<div className="p-4 text-xs text-muted">Loading SQL editor...</div>}>
-          <QueryTab tab={tab} isDark={isDark} />
+          <QueryTab tab={tab} isDark={isDark} isActive={isActive} />
         </Suspense>
       );
     case "structure":
@@ -117,7 +119,7 @@ function renderTabBody(tab: WorkspaceTab, isDark: boolean) {
     case "monitor":
       return (
         <Suspense fallback={<div className="p-4 text-xs text-muted">Loading server monitor...</div>}>
-          <ServerMonitorTab key={tab.id} tab={tab} />
+          <ServerMonitorTab key={tab.id} tab={tab} isActive={isActive} />
         </Suspense>
       );
     case "builder":
@@ -133,10 +135,18 @@ function renderTabBody(tab: WorkspaceTab, isDark: boolean) {
  * Selects its own tab from the store so a change to one tab (dirty flag, title, ...)
  * only re-renders that tab's body, not every mounted tab.
  */
-const TabBody = memo(function TabBody({ tabId, isDark }: { tabId: string; isDark: boolean }) {
+const TabBody = memo(function TabBody({
+  tabId,
+  isDark,
+  isActive,
+}: {
+  tabId: string;
+  isDark: boolean;
+  isActive: boolean;
+}) {
   const tab = useWorkspaceStore((s) => s.tabs.find((t) => t.id === tabId));
   if (!tab) return null;
-  return renderTabBody(tab, isDark);
+  return renderTabBody(tab, isDark, isActive);
 });
 
 export function AppShell({ isDark }: { isDark: boolean }) {
@@ -287,11 +297,49 @@ export function AppShell({ isDark }: { isDark: boolean }) {
           reason: "This table has uncommitted row edits in its changeset.",
           onSave: async () => {
             const cs = toTableChangeSet(target.id);
-            if (cs) {
-              await api.commitChangeset(target.sessionId, cs);
+            if (!cs) {
+              discardChangesetTab(target.id);
+              closeTab(target.id);
+              return;
             }
-            discardChangesetTab(target.id);
-            closeTab(target.id);
+            const sess = useConnectionStore.getState().activeSessions[target.sessionId];
+            const commitNow = async (confirmedProd: boolean) => {
+              const res = await api.commitChangeset(target.sessionId, cs, confirmedProd);
+              useAuditStore.getState().record({
+                connectionName: sess?.connectionName ?? target.connectionId,
+                environment: sess?.environment ?? "dev",
+                action: "CHANGESET",
+                summary: `Saved ${res.statementsExecuted} statement(s) on ${target.table ?? target.title} (${res.totalRowsAffected} row(s))`,
+                sqlPreview: `${cs.inserts.length} insert(s), ${cs.updates.length} update(s), ${cs.deletes.length} delete(s)`,
+                status: "success",
+              });
+              await useTransactionStore.getState().refresh(target.sessionId);
+              discardChangesetTab(target.id);
+              closeTab(target.id);
+            };
+            if (sess?.environment === "prod") {
+              await new Promise<void>((resolve, reject) => {
+                useUiStore.getState().requestDangerConfirm({
+                  title: `Commit changes to Production table "${target.table ?? target.title}"?`,
+                  environment: "prod",
+                  requireTypeObject: target.table ?? target.title,
+                  warnings: [
+                    {
+                      kind: "CHANGESET",
+                      line: 1,
+                      reason: `Closing tab will commit ${cs.inserts.length} insert(s), ${cs.updates.length} update(s), and ${cs.deletes.length} delete(s) on Production.`,
+                      statementPreview: `Changeset on ${target.table ?? target.title}`,
+                      targetObject: target.table ?? target.title,
+                    },
+                  ],
+                  onConfirm: () => {
+                    void commitNow(true).then(resolve, reject);
+                  },
+                });
+              });
+              return;
+            }
+            await commitNow(false);
           },
           onDiscard: () => {
             discardChangesetTab(target.id);
@@ -677,25 +725,36 @@ export function AppShell({ isDark }: { isDark: boolean }) {
               </div>
             </div>
           </div>
-        ) : hasSplitTab && splitTabId && splitTabId !== activeTabId ? (
-          <PanelGroup direction="horizontal">
-            <Panel minSize={30}>
-              <TabBody tabId={activeTabId} isDark={isDark} />
-            </Panel>
-            <PanelResizeHandle className="w-1 bg-border hover:bg-primary/60 transition-colors" />
-            <Panel minSize={30}>
-              <TabBody tabId={splitTabId} isDark={isDark} />
-            </Panel>
-          </PanelGroup>
         ) : (
-          // U-42: Keep up to 5 LRU tabs mounted so switching preserves state/results
-          tabIds
-            .filter((id) => mountedTabIds.has(id))
-            .map((id) => (
-              <div key={id} className={cn("h-full w-full", id !== activeTabId && "hidden")}>
-                <TabBody tabId={id} isDark={isDark} />
-              </div>
-            ))
+          // P1-08: Keep a single flat DOM parent across normal & split-pane modes so
+          // toggling split pane never unmounts/remounts open tabs (preserving state & results).
+          <div className="flex h-full w-full min-w-0">
+            {tabIds
+              .filter((id) => mountedTabIds.has(id) || id === activeTabId || id === splitTabId)
+              .map((id) => {
+                const isSplitActive = Boolean(hasSplitTab && splitTabId && splitTabId !== activeTabId);
+                const isPrimary = id === activeTabId;
+                const isSecondary = isSplitActive && id === splitTabId;
+                const visible = isPrimary || isSecondary;
+                return (
+                  <div
+                    key={id}
+                    style={
+                      isSplitActive && visible
+                        ? { order: isPrimary ? 0 : 1 }
+                        : undefined
+                    }
+                    className={cn(
+                      "h-full min-w-0 flex-1",
+                      !visible && "hidden",
+                      isSecondary && "border-l border-border",
+                    )}
+                  >
+                    <TabBody tabId={id} isDark={isDark} isActive={visible} />
+                  </div>
+                );
+              })}
+          </div>
         )}
       </div>
     </div>
@@ -741,7 +800,7 @@ export function AppShell({ isDark }: { isDark: boolean }) {
         </div>
 
         <div className="flex items-center gap-1.5">
-          {profiles.length > 1 && (
+          {profiles.length >= 1 && (
             <div className="flex items-center gap-1" title="Workspace Profile">
               <FolderKanban className="h-3.5 w-3.5 text-muted" />
               <Select

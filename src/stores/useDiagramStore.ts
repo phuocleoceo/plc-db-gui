@@ -5,6 +5,7 @@ import type { ColumnFilterMode, Point, Positions } from "../diagram/types";
 import { api, type TableRef, type TableStructure } from "../lib/bindings";
 import { errorText } from "../lib/format";
 import { useUiStore } from "./useUiStore";
+import { useWorkspaceStore } from "./useWorkspaceStore";
 
 export interface DiagramDisplayOptions {
   showTypes: boolean;
@@ -633,3 +634,15 @@ export const useDiagramStore = create<DiagramStoreState>((set, get) => ({
     });
   },
 }));
+
+// P1-07: Automatically clean up diagram state when tabs are closed.
+useWorkspaceStore.subscribe((state, prev) => {
+  if (state.tabs === prev.tabs) return;
+  const openIds = new Set(state.tabs.map((t) => t.id));
+  const byTab = useDiagramStore.getState().byTab;
+  for (const tabId of Object.keys(byTab)) {
+    if (!openIds.has(tabId)) {
+      useDiagramStore.getState().discardTab(tabId);
+    }
+  }
+});

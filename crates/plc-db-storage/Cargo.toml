@@ -18,3 +18,7 @@ serde_json.workspace = true
 specta.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }

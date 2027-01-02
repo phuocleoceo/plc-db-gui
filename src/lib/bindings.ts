@@ -114,6 +114,7 @@ export interface SshTunnelConfig {
   privateKeyPath?: string | null;
   password?: string | null;
   passphrase?: string | null;
+  proxyJump?: string | null;
 }
 
 /** Detail of `SSH_HOST_KEY_UNKNOWN`: the key a jump host presented for the first time. */
@@ -163,6 +164,12 @@ export interface ConnectionConfig {
   oracleUseSid?: boolean;
   /** Oracle: commit after every statement instead of manual COMMIT / ROLLBACK. */
   autoCommit?: boolean;
+  /** Connection timeout override in seconds (optional). */
+  connectTimeoutSecs?: number | null;
+  /** Query timeout override in seconds (optional). */
+  queryTimeoutSecs?: number | null;
+  /** TCP keepalive interval in seconds (optional). */
+  keepaliveSecs?: number | null;
   /** Schemas shown in the tree and offered by autocomplete; null / empty: every schema. */
   visibleSchemas?: string[] | null;
   createdAt: string;
@@ -225,6 +232,27 @@ export interface TableSummary {
   kind: TableKind;
   rowCountEstimate?: number | null;
   comment?: string | null;
+  /** True when this table is a partitioned parent table. */
+  isPartitioned?: boolean;
+  /** Parent table reference (e.g. "schema.table" or "table") if this table is a child partition. */
+  partitionParent?: string | null;
+}
+
+export interface PartitionInfo {
+  schema?: string | null;
+  name: string;
+  strategy?: string | null;
+  expression?: string | null;
+  rowCountEstimate?: number | null;
+  /** True when this partition is itself a table that can be opened directly. */
+  isTable: boolean;
+}
+
+export interface PartitionParentInfo {
+  schema?: string | null;
+  name: string;
+  strategy?: string | null;
+  expression?: string | null;
 }
 
 export interface TableRef {
@@ -288,6 +316,23 @@ export interface RoutineDef {
   returnType?: string | null;
 }
 
+export interface SequenceDef {
+  schema?: string | null;
+  name: string;
+  dataType?: string | null;
+  startValue?: string | null;
+  incrementBy?: string | null;
+  lastValue?: string | null;
+  isCycle?: boolean | null;
+}
+
+export interface TypeDef {
+  schema?: string | null;
+  name: string;
+  kind: string;
+  definition?: string | null;
+}
+
 export interface TableStructure {
   schema?: string | null;
   name: string;
@@ -300,6 +345,9 @@ export interface TableStructure {
   triggers: TriggerDef[];
   comment?: string | null;
   hiddenRowId?: HiddenRowIdKind | null;
+  partitionStrategy?: string | null;
+  partitions?: PartitionInfo[];
+  partitionParent?: PartitionParentInfo | null;
 }
 
 export interface CachedColumnMeta {
@@ -632,6 +680,14 @@ export interface ImportRequest {
   truncateBeforeImport: boolean;
   /** All or nothing: a failed import leaves the table as it was (default true). */
   useTransaction?: boolean;
+  /** Optional CSV delimiter character (default ","). */
+  delimiter?: string | null;
+  /** Optional text encoding name (e.g. "utf-8", "windows-1252", "shift_jis"). */
+  encoding?: string | null;
+  /** Treat empty CSV strings as SQL NULL (default true). */
+  treatEmptyAsNull?: boolean;
+  /** Conflict/key columns for upsert mode (empty = normal INSERT). */
+  conflictColumns?: string[];
 }
 
 export interface SqlFileRunRequest {
@@ -641,6 +697,31 @@ export interface SqlFileRunRequest {
   stopOnError: boolean;
   /** Required on a Production connection. */
   confirmProduction?: boolean;
+}
+
+export interface NativeBackupToolInfo {
+  name: string;
+  available: boolean;
+  path?: string | null;
+}
+
+export interface NativeBackupRequest {
+  jobId: string;
+  connectionId: string;
+  operation: "backup" | "restore";
+  database: string;
+  outputPath: string;
+  pgFormat?: "custom" | "plain" | "dir" | null;
+  schemaOnly: boolean;
+  confirmedProd?: boolean;
+}
+
+export interface NativeBackupLogEvent {
+  jobId: string;
+  line: string;
+  isStderr: boolean;
+  finished: boolean;
+  exitCode?: number | null;
 }
 
 export interface QueryHistoryEntry {
@@ -841,6 +922,18 @@ export const api = {
       database: database ?? null,
       schema: schema ?? null,
     }),
+  listSequences: (sessionId: string, database?: string | null, schema?: string | null) =>
+    invoke<SequenceDef[]>("list_sequences", {
+      sessionId,
+      database: database ?? null,
+      schema: schema ?? null,
+    }),
+  listTypes: (sessionId: string, database?: string | null, schema?: string | null) =>
+    invoke<TypeDef[]>("list_types", {
+      sessionId,
+      database: database ?? null,
+      schema: schema ?? null,
+    }),
   getTableStructure: (sessionId: string, schema: string | null, table: string) =>
     invoke<TableStructure>("get_table_structure", { sessionId, schema, table }),
   listReferencingTables: (sessionId: string, schema: string | null, table: string) =>
@@ -927,38 +1020,55 @@ export const api = {
   // Changeset Data Editing
   previewChangeset: (sessionId: string, changeset: TableChangeSet) =>
     invoke<ChangesetPreview>("preview_changeset", { sessionId, changeset }),
-  commitChangeset: (sessionId: string, changeset: TableChangeSet) =>
-    invoke<ChangesetCommitResult>("commit_changeset", { sessionId, changeset }),
+  commitChangeset: (sessionId: string, changeset: TableChangeSet, confirmedProd = false) =>
+    invoke<ChangesetCommitResult>("commit_changeset", { sessionId, changeset, confirmedProd }),
 
-  // Manual transactions (Oracle)
+  // Manual transactions (multi-engine SQL)
   getTransactionState: (sessionId: string) =>
     invoke<TransactionState>("get_transaction_state", { sessionId }),
+  beginTransaction: (sessionId: string) =>
+    invoke<TransactionState>("begin_transaction", { sessionId }),
   commitTransaction: (sessionId: string) =>
     invoke<TransactionState>("commit_transaction", { sessionId }),
   rollbackTransaction: (sessionId: string) =>
     invoke<TransactionState>("rollback_transaction", { sessionId }),
+  setAutoCommit: (sessionId: string, autoCommit: boolean) =>
+    invoke<TransactionState>("set_auto_commit", { sessionId, autoCommit }),
 
   // Schema / DDL
   previewCreateTable: (sessionId: string, spec: CreateTableSpec) =>
     invoke<string[]>("preview_create_table", { sessionId, spec }),
   previewAlterTable: (sessionId: string, spec: TableAlterSpec) =>
     invoke<string[]>("preview_alter_table", { sessionId, spec }),
-  applyDdlStatements: (sessionId: string, statements: string[]) =>
-    invoke<number>("apply_ddl_statements", { sessionId, statements }),
-  truncateTable: (sessionId: string, schema: string | null, table: string) =>
-    invoke<void>("truncate_table", { sessionId, schema, table }),
-  dropTable: (sessionId: string, schema: string | null, table: string) =>
-    invoke<void>("drop_table", { sessionId, schema, table }),
-  dropView: (sessionId: string, schema: string | null, name: string, materialized = false) =>
-    invoke<void>("drop_view", { sessionId, schema, name, materialized }),
+  applyDdlStatements: (sessionId: string, statements: string[], confirmedProd = false) =>
+    invoke<number>("apply_ddl_statements", { sessionId, statements, confirmedProd }),
+  truncateTable: (
+    sessionId: string,
+    schema: string | null,
+    table: string,
+    confirmedProd = false,
+  ) => invoke<void>("truncate_table", { sessionId, schema, table, confirmedProd }),
+  dropTable: (
+    sessionId: string,
+    schema: string | null,
+    table: string,
+    confirmedProd = false,
+  ) => invoke<void>("drop_table", { sessionId, schema, table, confirmedProd }),
+  dropView: (
+    sessionId: string,
+    schema: string | null,
+    name: string,
+    materialized = false,
+    confirmedProd = false,
+  ) => invoke<void>("drop_view", { sessionId, schema, name, materialized, confirmedProd }),
   createSchema: (sessionId: string, name: string) =>
     invoke<void>("create_schema", { sessionId, name }),
-  dropSchema: (sessionId: string, name: string) =>
-    invoke<void>("drop_schema", { sessionId, name }),
+  dropSchema: (sessionId: string, name: string, confirmedProd = false) =>
+    invoke<void>("drop_schema", { sessionId, name, confirmedProd }),
   createDatabase: (sessionId: string, name: string) =>
     invoke<void>("create_database", { sessionId, name }),
-  dropDatabase: (sessionId: string, name: string) =>
-    invoke<void>("drop_database", { sessionId, name }),
+  dropDatabase: (sessionId: string, name: string, confirmedProd = false) =>
+    invoke<void>("drop_database", { sessionId, name, confirmedProd }),
   duplicateTable: (
     sessionId: string,
     schema: string | null,
@@ -987,16 +1097,39 @@ export const api = {
   },
   previewImport: (filePath: string, format: ImportFormat, maxRows = 20) =>
     invoke<ImportPreview>("preview_import", { filePath, format, maxRows }),
-  importData: (request: ImportRequest, onProgress: (evt: IoProgressEvent) => void) => {
+  importData: (
+    request: ImportRequest,
+    onProgress: (evt: IoProgressEvent) => void,
+    confirmedProd = false,
+  ) => {
     const channel = new Channel<IoProgressEvent>();
     channel.onmessage = onProgress;
-    return invoke<IoProgressEvent>("import_data", { request, onProgress: channel });
+    return invoke<IoProgressEvent>("import_data", {
+      request,
+      confirmedProd,
+      onProgress: channel,
+    });
   },
   runSqlFile: (request: SqlFileRunRequest, onProgress: (evt: IoProgressEvent) => void) => {
     const channel = new Channel<IoProgressEvent>();
     channel.onmessage = onProgress;
     return invoke<IoProgressEvent>("run_sql_file", { request, onProgress: channel });
   },
+  pickOpenFile: (filterName?: string | null, extensions?: string[] | null) =>
+    invoke<string | null>("pick_open_file", {
+      filterName: filterName ?? null,
+      extensions: extensions ?? null,
+    }),
+  pickSaveFile: (
+    defaultFileName?: string | null,
+    filterName?: string | null,
+    extensions?: string[] | null,
+  ) =>
+    invoke<string | null>("pick_save_file", {
+      defaultFileName: defaultFileName ?? null,
+      filterName: filterName ?? null,
+      extensions: extensions ?? null,
+    }),
   writeExportFile: (outputPath: string, content: string, isBase64 = false) =>
     invoke<void>("write_export_file", { outputPath, content, isBase64 }),
   readTextFile: (filePath: string) => invoke<string>("read_text_file", { filePath }),
@@ -1012,8 +1145,8 @@ export const api = {
     value: RedisValuePayload,
     ttlSeconds?: number | null,
   ) => invoke<void>("redis_set_key", { sessionId, key, value, ttlSeconds: ttlSeconds ?? null }),
-  redisDeleteKey: (sessionId: string, key: string) =>
-    invoke<number>("redis_delete_key", { sessionId, key }),
+  redisDeleteKey: (sessionId: string, key: string, confirmedProd = false) =>
+    invoke<number>("redis_delete_key", { sessionId, key, confirmedProd }),
   redisSelectDb: (sessionId: string, dbIndex: number) =>
     invoke<void>("redis_select_db", { sessionId, dbIndex }),
   mongoListCollections: (sessionId: string, database: string) =>
@@ -1046,9 +1179,21 @@ export const api = {
     database: string,
     collection: string,
     idJson: string,
-  ) => invoke<number>("mongo_delete_document", { sessionId, database, collection, idJson }),
-  mongoRunCommand: (sessionId: string, database: string, commandJson: string) =>
-    invoke<string>("mongo_run_command", { sessionId, database, commandJson }),
+    confirmedProd = false,
+  ) =>
+    invoke<number>("mongo_delete_document", {
+      sessionId,
+      database,
+      collection,
+      idJson,
+      confirmedProd,
+    }),
+  mongoRunCommand: (
+    sessionId: string,
+    database: string,
+    commandJson: string,
+    confirmedProd = false,
+  ) => invoke<string>("mongo_run_command", { sessionId, database, commandJson, confirmedProd }),
   searchDatabaseData: (
     request: GlobalDataSearchRequest,
     onEvent: (event: GlobalSearchEvent) => void,
@@ -1092,4 +1237,19 @@ export const api = {
   deleteAiApiKey: () => invoke<void>("delete_ai_api_key"),
   aiChatCompletion: (request: AiChatRequest) =>
     invoke<AiChatResponse>("ai_chat_completion", { request }),
+
+  // Native Backup & Restore CLI Runner (P3-08)
+  detectNativeBackupTools: () =>
+    invoke<NativeBackupToolInfo[]>("detect_native_backup_tools"),
+  runNativeBackupRestore: (
+    request: NativeBackupRequest,
+    onLog: (evt: NativeBackupLogEvent) => void,
+  ) => {
+    const channel = new Channel<NativeBackupLogEvent>();
+    channel.onmessage = onLog;
+    return invoke<number>("run_native_backup_restore", {
+      request,
+      onLog: channel,
+    });
+  },
 };

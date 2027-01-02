@@ -118,8 +118,11 @@ export interface CloseTabPrompt {
 }
 
 const STORAGE_PREFS_KEY = "plc-db-gui:ui-prefs";
+const CURRENT_PREFS_VERSION = 2;
+const DEFAULT_EDITOR_FONT_SIZE = 11;
 
 interface PersistedUiPrefs {
+  prefsVersion?: number;
   theme?: ThemeMode;
   density?: DensityMode;
   defaultCopyFormat?: CopyFormat;
@@ -127,6 +130,9 @@ interface PersistedUiPrefs {
   uiZoom?: number;
   sidebarCollapsed?: boolean;
   editorFontSize?: number;
+  editorTabSize?: number;
+  editorWordWrap?: boolean;
+  editorShowLineNumbers?: boolean;
   defaultRowLimit?: number;
   defaultPageSize?: number;
   tableClickAction?: TableClickAction;
@@ -143,7 +149,7 @@ interface PersistedUiPrefs {
 const DEFAULT_AI_CONFIG: AiAssistantConfig = {
   enabled: false,
   provider: "ollama",
-  endpoint: "http://localhost:11434/api/chat",
+  endpoint: "http://localhost:11434",
   model: "qwen2.5-coder:7b",
   apiKey: "",
 };
@@ -183,6 +189,9 @@ function snapshotPrefs(state: {
   uiZoom: number;
   sidebarCollapsed: boolean;
   editorFontSize: number;
+  editorTabSize: number;
+  editorWordWrap: boolean;
+  editorShowLineNumbers: boolean;
   defaultRowLimit: number;
   defaultPageSize: number;
   tableClickAction: TableClickAction;
@@ -196,6 +205,7 @@ function snapshotPrefs(state: {
   profileByConnectionId: Record<string, string>;
 }): PersistedUiPrefs {
   return {
+    prefsVersion: CURRENT_PREFS_VERSION,
     theme: state.theme,
     density: state.density,
     defaultCopyFormat: state.defaultCopyFormat,
@@ -203,6 +213,9 @@ function snapshotPrefs(state: {
     uiZoom: state.uiZoom,
     sidebarCollapsed: state.sidebarCollapsed,
     editorFontSize: state.editorFontSize,
+    editorTabSize: state.editorTabSize,
+    editorWordWrap: state.editorWordWrap,
+    editorShowLineNumbers: state.editorShowLineNumbers,
     defaultRowLimit: state.defaultRowLimit,
     defaultPageSize: state.defaultPageSize,
     tableClickAction: state.tableClickAction,
@@ -225,6 +238,9 @@ interface UiState {
   uiZoom: number;
   sidebarCollapsed: boolean;
   editorFontSize: number;
+  editorTabSize: number;
+  editorWordWrap: boolean;
+  editorShowLineNumbers: boolean;
   defaultRowLimit: number;
   defaultPageSize: number;
   tableClickAction: TableClickAction;
@@ -267,6 +283,9 @@ interface UiState {
   toggleSidebar: () => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   setEditorFontSize: (size: number) => void;
+  setEditorTabSize: (tabSize: number) => void;
+  setEditorWordWrap: (wordWrap: boolean) => void;
+  setEditorShowLineNumbers: (show: boolean) => void;
   setDefaultRowLimit: (limit: number) => void;
   setDefaultPageSize: (size: number) => void;
   setTableClickAction: (action: TableClickAction) => void;
@@ -327,8 +346,17 @@ export const useUiStore = create<UiState>((set, get) => ({
   sidebarCollapsed: Boolean(initialPrefs.sidebarCollapsed),
   editorFontSize:
     typeof initialPrefs.editorFontSize === "number"
-      ? Math.min(22, Math.max(10, initialPrefs.editorFontSize))
-      : 13,
+      ? (initialPrefs.prefsVersion ?? 1) < CURRENT_PREFS_VERSION &&
+        initialPrefs.editorFontSize === 13
+        ? DEFAULT_EDITOR_FONT_SIZE
+        : Math.min(22, Math.max(10, initialPrefs.editorFontSize))
+      : DEFAULT_EDITOR_FONT_SIZE,
+  editorTabSize:
+    typeof initialPrefs.editorTabSize === "number"
+      ? Math.min(8, Math.max(1, initialPrefs.editorTabSize))
+      : 2,
+  editorWordWrap: Boolean(initialPrefs.editorWordWrap),
+  editorShowLineNumbers: initialPrefs.editorShowLineNumbers !== false,
   defaultRowLimit:
     typeof initialPrefs.defaultRowLimit === "number" ? initialPrefs.defaultRowLimit : 500,
   defaultPageSize:
@@ -418,6 +446,22 @@ export const useUiStore = create<UiState>((set, get) => ({
     const editorFontSize = Math.min(22, Math.max(10, Math.round(size)));
     set({ editorFontSize });
     schedulePersistPrefs(snapshotPrefs({ ...get(), editorFontSize }));
+  },
+
+  setEditorTabSize: (size) => {
+    const editorTabSize = Math.min(8, Math.max(1, Math.round(size)));
+    set({ editorTabSize });
+    schedulePersistPrefs(snapshotPrefs({ ...get(), editorTabSize }));
+  },
+
+  setEditorWordWrap: (editorWordWrap) => {
+    set({ editorWordWrap });
+    schedulePersistPrefs(snapshotPrefs({ ...get(), editorWordWrap }));
+  },
+
+  setEditorShowLineNumbers: (editorShowLineNumbers) => {
+    set({ editorShowLineNumbers });
+    schedulePersistPrefs(snapshotPrefs({ ...get(), editorShowLineNumbers }));
   },
 
   setDefaultRowLimit: (defaultRowLimit) => {

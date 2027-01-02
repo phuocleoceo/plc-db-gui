@@ -429,7 +429,7 @@ export function QueryBuilderTab({ tab }: { tab: WorkspaceTab }) {
                     <div className="flex items-center justify-between border-b border-border px-2.5 py-1.5">
                       <div className="min-w-0">
                         <span className="font-semibold text-foreground">{t.name}</span>{" "}
-                        <span className="font-mono text-[10px] text-primary">AS {t.alias}</span>
+                        <span className="text-[10px] text-primary">AS {t.alias}</span>
                       </div>
                       <button
                         type="button"
@@ -455,7 +455,7 @@ export function QueryBuilderTab({ tab }: { tab: WorkspaceTab }) {
                                 checked={Boolean(sel)}
                                 onChange={() => toggleColumn(t.id, c.name)}
                               />
-                              <span className="truncate font-mono text-[11px]">{c.name}</span>
+                              <span className="truncate text-[11px]">{c.name}</span>
                             </span>
                             <span className="truncate text-[10px] text-muted">{c.dataType}</span>
                           </label>
@@ -480,7 +480,7 @@ export function QueryBuilderTab({ tab }: { tab: WorkspaceTab }) {
                           key={`${sc.tableId}.${sc.column}`}
                           className="flex flex-wrap items-center gap-2"
                         >
-                          <code className="w-40 truncate font-mono text-[11px] text-foreground">
+                          <code className="w-40 truncate text-[11px] text-foreground">
                             {t?.alias}.{sc.column}
                           </code>
                           <Select
@@ -765,7 +765,7 @@ export function QueryBuilderTab({ tab }: { tab: WorkspaceTab }) {
           <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
             Generated SQL
           </div>
-          <pre className="max-h-40 overflow-auto rounded border border-border bg-background p-2.5 font-mono text-[11px] text-foreground">
+          <pre className="max-h-40 overflow-auto rounded border border-border bg-background p-2.5 text-[11px] text-foreground">
             {generatedSql}
           </pre>
         </div>

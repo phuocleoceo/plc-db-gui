@@ -100,6 +100,12 @@ interface WorkspaceState {
   closeTabsToLeft: (tabId: string) => BatchCloseResult;
   closeTabsToRight: (tabId: string) => BatchCloseResult;
   closeConnectionTabs: (connectionId: string) => BatchCloseResult;
+  /** Force-close tabs belonging to a disconnected session (P0-07). */
+  closeTabsForSession: (sessionId: string) => void;
+  /** Force-close tabs belonging to a deleted connection (P0-07). */
+  closeTabsForConnection: (connectionId: string) => void;
+  /** Force-close table/structure tabs for a dropped table/view (P0-07). */
+  closeTabsForTable: (sessionId: string, schema: string | null, table: string) => void;
   closeAllTabs: () => BatchCloseResult;
   reopenLastClosedTab: () => void;
   /** Promote a preview tab to a permanent tab (clears `isPreview`). */
@@ -112,6 +118,7 @@ interface WorkspaceState {
   toggleSplitTab: (tabId: string | null) => void;
   setTabDirty: (tabId: string, dirty: boolean) => void;
   markTabSaved: (tabId: string) => void;
+  updateTabMeta: (tabId: string, patch: Partial<Pick<WorkspaceTab, "title" | "savedScriptId">>) => void;
   updateTabSql: (tabId: string, sql: string) => void;
   renameTableTabs: (
     sessionId: string,
@@ -518,6 +525,78 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     return result;
   },
 
+  closeTabsForSession: (sessionId) => {
+    set((state) => {
+      const closed = state.tabs.filter((t) => t.sessionId === sessionId);
+      if (closed.length === 0) return state;
+      cleanupClosedTabSideEffects(closed);
+      const closedSet = new Set(closed.map((t) => t.id));
+      const remaining = state.tabs.filter((t) => !closedSet.has(t.id));
+      const nextSql = { ...state.sqlByTab };
+      for (const id of closedSet) delete nextSql[id];
+      return {
+        tabs: remaining,
+        sqlByTab: nextSql,
+        activeTabId:
+          state.activeTabId && closedSet.has(state.activeTabId)
+            ? (remaining[0]?.id ?? null)
+            : state.activeTabId,
+        splitTabId:
+          state.splitTabId && closedSet.has(state.splitTabId) ? null : state.splitTabId,
+        lruTabIds: state.lruTabIds.filter((id) => !closedSet.has(id)),
+      };
+    });
+  },
+
+  closeTabsForConnection: (connectionId) => {
+    set((state) => {
+      const closed = state.tabs.filter((t) => t.connectionId === connectionId);
+      if (closed.length === 0) return state;
+      cleanupClosedTabSideEffects(closed);
+      const closedSet = new Set(closed.map((t) => t.id));
+      const remaining = state.tabs.filter((t) => !closedSet.has(t.id));
+      const nextSql = { ...state.sqlByTab };
+      for (const id of closedSet) delete nextSql[id];
+      return {
+        tabs: remaining,
+        sqlByTab: nextSql,
+        activeTabId:
+          state.activeTabId && closedSet.has(state.activeTabId)
+            ? (remaining[0]?.id ?? null)
+            : state.activeTabId,
+        splitTabId:
+          state.splitTabId && closedSet.has(state.splitTabId) ? null : state.splitTabId,
+        lruTabIds: state.lruTabIds.filter((id) => !closedSet.has(id)),
+      };
+    });
+  },
+
+  closeTabsForTable: (sessionId, schema, table) => {
+    set((state) => {
+      const closed = state.tabs.filter(
+        (t) =>
+          t.sessionId === sessionId &&
+          (t.kind === "table" || t.kind === "structure" || t.kind === "mongo") &&
+          (t.schema ?? null) === (schema ?? null) &&
+          t.table === table,
+      );
+      if (closed.length === 0) return state;
+      cleanupClosedTabSideEffects(closed);
+      const closedSet = new Set(closed.map((t) => t.id));
+      const remaining = state.tabs.filter((t) => !closedSet.has(t.id));
+      return {
+        tabs: remaining,
+        activeTabId:
+          state.activeTabId && closedSet.has(state.activeTabId)
+            ? (remaining[0]?.id ?? null)
+            : state.activeTabId,
+        splitTabId:
+          state.splitTabId && closedSet.has(state.splitTabId) ? null : state.splitTabId,
+        lruTabIds: state.lruTabIds.filter((id) => !closedSet.has(id)),
+      };
+    });
+  },
+
   closeAllTabs: () => {
     let result: BatchCloseResult = { closedIds: [], skippedDirtyCount: 0 };
     set((state) => {
@@ -541,8 +620,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       });
       return;
     }
+    // Check if the closed tab's session is still alive; if not, remap to an active session
+    // of the same connectionId (P0-07).
+    const activeSessions = getActiveSessionsMap();
+    let targetSessionId = last.sessionId;
+    if (activeSessions && !activeSessions[targetSessionId]) {
+      const replacement = Object.values(activeSessions).find(
+        (s) => s.connectionId === last.connectionId,
+      );
+      if (!replacement) {
+        set({ closedTabs: rest });
+        notifyDisconnectedReopen?.(last.title);
+        return;
+      }
+      targetSessionId = replacement.sessionId;
+    }
     const restored: WorkspaceTab = {
       ...last,
+      sessionId: targetSessionId,
       dirty: false,
       isPreview: false,
       pinned: false,
@@ -619,9 +714,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       };
     }),
 
-  markTabSaved: (tabId) =>
+  markTabSaved: (tabId) => {
+    const pendingTimer = draftTimers.get(tabId);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      draftTimers.delete(tabId);
+    }
+    void api.deleteWorkspaceDraft(tabId).catch(() => undefined);
     set((state) => ({
       tabs: state.tabs.map((t) => (t.id === tabId ? { ...t, dirty: false } : t)),
+    }));
+  },
+
+  updateTabMeta: (tabId, patch) =>
+    set((state) => ({
+      tabs: state.tabs.map((t) => (t.id === tabId ? { ...t, ...patch } : t)),
     })),
 
   updateTabSql: (tabId, sql) => {
@@ -677,31 +784,28 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     // 1. Restore persisted non-query tabs (table / structure / diagram / monitor / mongo)
     if (typeof window !== "undefined") {
       try {
-        const raw = window.localStorage.getItem(WORKSPACE_TABS_KEY);
-        if (raw) {
-          const saved = JSON.parse(raw) as PersistedTabSnapshot[];
-          for (const snap of saved) {
-            if (snap.connectionId !== connectionId) continue;
-            if (snap.kind === "query") continue;
-            const exists = get().tabs.some(
-              (t) =>
-                t.connectionId === connectionId &&
-                t.kind === snap.kind &&
-                (t.schema ?? null) === (snap.schema ?? null) &&
-                (t.table ?? null) === (snap.table ?? null),
-            );
-            if (!exists) {
-              get().openTab({
-                kind: snap.kind,
-                title: snap.title,
-                sessionId,
-                connectionId,
-                database: snap.database ?? null,
-                schema: snap.schema ?? null,
-                table: snap.table ?? null,
-                pinned: snap.pinned,
-              });
-            }
+        const byConn = readPersistedTabsMap();
+        const saved = byConn[connectionId] ?? [];
+        for (const snap of saved) {
+          if (snap.kind === "query") continue;
+          const exists = get().tabs.some(
+            (t) =>
+              t.connectionId === connectionId &&
+              t.kind === snap.kind &&
+              (t.schema ?? null) === (snap.schema ?? null) &&
+              (t.table ?? null) === (snap.table ?? null),
+          );
+          if (!exists) {
+            get().openTab({
+              kind: snap.kind,
+              title: snap.title,
+              sessionId,
+              connectionId,
+              database: snap.database ?? null,
+              schema: snap.schema ?? null,
+              table: snap.table ?? null,
+              pinned: snap.pinned,
+            });
           }
         }
       } catch {
@@ -733,6 +837,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 }));
 
 const WORKSPACE_TABS_KEY = "plc-db-gui:workspace-tabs";
+const MAX_PERSISTED_CONNECTIONS = 50;
 
 interface PersistedTabSnapshot {
   kind: WorkspaceTabKind;
@@ -744,17 +849,63 @@ interface PersistedTabSnapshot {
   pinned?: boolean;
 }
 
-if (typeof window !== "undefined") {
-  let tabPersistTimer: ReturnType<typeof setTimeout> | null = null;
-  useWorkspaceStore.subscribe((state, prev) => {
-    if (state.tabs === prev.tabs) return;
-    if (tabPersistTimer) clearTimeout(tabPersistTimer);
-    tabPersistTimer = setTimeout(() => {
-      try {
-        const snapshots: PersistedTabSnapshot[] = state.tabs
-          .filter((t) => !t.isPreview && t.kind !== "query")
-          .slice(0, 30)
-          .map((t) => ({
+type PersistedTabsByConnection = Record<string, PersistedTabSnapshot[]>;
+
+let activeSessionsProvider:
+  | (() => Record<string, { sessionId: string; connectionId: string }>)
+  | null = null;
+let notifyDisconnectedReopen: ((title: string) => void) | null = null;
+
+/** Registers a lookup for active sessions (avoids circular store imports, P0-07). */
+export function registerWorkspaceSessionLookup(
+  getSessions: () => Record<string, { sessionId: string; connectionId: string }>,
+  onDisconnectedReopen?: (title: string) => void,
+) {
+  activeSessionsProvider = getSessions;
+  notifyDisconnectedReopen = onDisconnectedReopen ?? null;
+}
+
+function getActiveSessionsMap() {
+  return activeSessionsProvider ? activeSessionsProvider() : null;
+}
+
+function readPersistedTabsMap(): PersistedTabsByConnection {
+  if (typeof window === "undefined") return {};
+  const raw = window.localStorage.getItem(WORKSPACE_TABS_KEY);
+  if (!raw) return {};
+  const parsed = JSON.parse(raw) as PersistedTabsByConnection | PersistedTabSnapshot[];
+  // Migrate legacy flat array format transparently
+  if (Array.isArray(parsed)) {
+    const grouped: PersistedTabsByConnection = {};
+    for (const snap of parsed) {
+      if (!snap.connectionId) continue;
+      (grouped[snap.connectionId] ??= []).push(snap);
+    }
+    return grouped;
+  }
+  return parsed && typeof parsed === "object" ? parsed : {};
+}
+
+let tabPersistTimer: ReturnType<typeof setTimeout> | null = null;
+useWorkspaceStore.subscribe((state, prev) => {
+  if (typeof window === "undefined") return;
+  if (state.tabs === prev.tabs) return;
+  if (tabPersistTimer) clearTimeout(tabPersistTimer);
+  tabPersistTimer = setTimeout(() => {
+    try {
+      const existing = readPersistedTabsMap();
+      const activeSessions = getActiveSessionsMap();
+      const activeConnIds = new Set<string>(
+        activeSessions ? Object.values(activeSessions).map((s) => s.connectionId) : [],
+      );
+      // Group current open non-query tabs by connectionId
+      const currentByConn: PersistedTabsByConnection = {};
+      for (const t of state.tabs) {
+        if (t.isPreview || t.kind === "query") continue;
+        activeConnIds.add(t.connectionId);
+        const list = (currentByConn[t.connectionId] ??= []);
+        if (list.length < 30) {
+          list.push({
             kind: t.kind,
             title: t.title,
             connectionId: t.connectionId,
@@ -762,11 +913,29 @@ if (typeof window !== "undefined") {
             schema: t.schema ?? null,
             table: t.table ?? null,
             pinned: t.pinned,
-          }));
-        window.localStorage.setItem(WORKSPACE_TABS_KEY, JSON.stringify(snapshots));
-      } catch {
-        // ignore quota errors
+          });
+        }
       }
-    }, 500);
-  });
-}
+      // Only overwrite keys for currently active connections; preserve all other connections!
+      for (const connId of activeConnIds) {
+        const nextList = currentByConn[connId];
+        if (nextList && nextList.length > 0) {
+          delete existing[connId]; // move to end for LRU cap
+          existing[connId] = nextList;
+        } else if (activeSessions) {
+          // Connection is connected and user closed all its tabs -> clear its snapshot
+          delete existing[connId];
+        }
+      }
+      const keys = Object.keys(existing);
+      if (keys.length > MAX_PERSISTED_CONNECTIONS) {
+        for (const oldKey of keys.slice(0, keys.length - MAX_PERSISTED_CONNECTIONS)) {
+          delete existing[oldKey];
+        }
+      }
+      window.localStorage.setItem(WORKSPACE_TABS_KEY, JSON.stringify(existing));
+    } catch {
+      // ignore quota errors
+    }
+  }, 500);
+});

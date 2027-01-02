@@ -30,6 +30,10 @@ export function ImportExportModal() {
   const [inferredTypes, setInferredTypes] = useState<string[]>([]);
   const [truncateBeforeImport, setTruncateBeforeImport] = useState(false);
   const [useTransaction, setUseTransaction] = useState(true);
+  const [csvDelimiter, setCsvDelimiter] = useState(",");
+  const [csvEncoding, setCsvEncoding] = useState("utf-8");
+  const [treatEmptyAsNull, setTreatEmptyAsNull] = useState(true);
+  const [upsertConflictCols, setUpsertConflictCols] = useState("");
   const [stopOnError, setStopOnError] = useState(true);
   const [confirmProduction, setConfirmProduction] = useState(false);
   const session = useConnectionStore((s) => (target ? s.activeSessions[target.sessionId] : undefined));
@@ -175,7 +179,7 @@ export function ImportExportModal() {
             indexes: [],
             comment: null,
           });
-          await api.applyDdlStatements(target.sessionId, ddlStmts);
+          await api.applyDdlStatements(target.sessionId, ddlStmts, confirmProduction);
           await loadSessionMetadata(target.sessionId, true);
         }
         await api.importData(
@@ -190,8 +194,19 @@ export function ImportExportModal() {
             batchSize: 500,
             truncateBeforeImport: target.mode === "import" ? truncateBeforeImport : false,
             useTransaction,
+            delimiter: importFormat === "csv" ? csvDelimiter : null,
+            encoding: importFormat === "csv" ? csvEncoding : null,
+            treatEmptyAsNull,
+            conflictColumns:
+              target.mode === "import"
+                ? upsertConflictCols
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                : [],
           },
           setProgress,
+          confirmProduction,
         );
       } else {
         await api.runSqlFile(
@@ -330,6 +345,59 @@ export function ImportExportModal() {
               <Switch checked={useTransaction} onCheckedChange={setUseTransaction} />
             </div>
 
+            {/* P3-09: CSV delimiter, encoding, empty-as-NULL & Upsert conflict keys */}
+            <div className="grid grid-cols-2 gap-2 rounded border border-border bg-background/60 p-2.5 sm:grid-cols-3">
+              {importFormat === "csv" && (
+                <>
+                  <div className="space-y-1">
+                    <span className="block text-[11px] font-medium text-muted">CSV Delimiter</span>
+                    <Select
+                      size="xs"
+                      value={csvDelimiter}
+                      onValueChange={setCsvDelimiter}
+                      options={[
+                        { value: ",", label: "Comma (,)" },
+                        { value: ";", label: "Semicolon (;)" },
+                        { value: "\t", label: "Tab (\\t)" },
+                        { value: "|", label: "Pipe (|)" },
+                      ]}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <span className="block text-[11px] font-medium text-muted">Encoding</span>
+                    <Select
+                      size="xs"
+                      value={csvEncoding}
+                      onValueChange={setCsvEncoding}
+                      options={[
+                        { value: "utf-8", label: "UTF-8" },
+                        { value: "windows-1252", label: "Windows-1252" },
+                        { value: "iso-8859-1", label: "ISO-8859-1" },
+                        { value: "shift_jis", label: "Shift-JIS" },
+                      ]}
+                    />
+                  </div>
+                </>
+              )}
+              <div className="flex items-center gap-2 pt-3">
+                <Switch checked={treatEmptyAsNull} onCheckedChange={setTreatEmptyAsNull} />
+                <span className="text-[11px] text-muted">Empty string → NULL</span>
+              </div>
+              {target.mode === "import" && (
+                <div className="col-span-full space-y-1 pt-1">
+                  <span className="block text-[11px] font-medium text-muted">
+                    Upsert Conflict Key Columns (optional, comma-separated, e.g. id or email)
+                  </span>
+                  <Input
+                    value={upsertConflictCols}
+                    onChange={(e) => setUpsertConflictCols(e.target.value)}
+                    placeholder="Leave empty for normal INSERT"
+                    className="h-6 text-[11px]"
+                  />
+                </div>
+              )}
+            </div>
+
             <div className="max-h-40 overflow-y-auto rounded border border-border">
               <table className="w-full text-left text-[11px]">
                 <thead className="bg-surface-muted/70 text-muted">
@@ -430,7 +498,7 @@ export function ImportExportModal() {
           </div>
         )}
 
-        {target.mode === "sqlFile" && isProd && (
+        {(target.mode === "sqlFile" || target.mode === "import" || target.mode === "importNewTable") && isProd && (
           <label className="flex cursor-pointer items-center gap-2 rounded border border-danger/40 bg-danger/10 px-3 py-2 text-danger">
             <input
               type="checkbox"
@@ -439,8 +507,13 @@ export function ImportExportModal() {
               className="rounded border-border accent-primary"
             />
             <span>
-              Run every statement of this file on a <strong>Production</strong> connection, without
-              further checks.
+              {target.mode === "sqlFile"
+                ? "Run every statement of this file on a Production connection, without further checks."
+                : target.mode === "importNewTable"
+                  ? "Confirm creating a new table and importing data on a Production connection."
+                  : truncateBeforeImport
+                    ? "Confirm TRUNCATING and importing data on a Production connection."
+                    : "Confirm importing data into a Production table."}
             </span>
           </label>
         )}

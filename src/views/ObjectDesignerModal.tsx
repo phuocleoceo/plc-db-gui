@@ -155,6 +155,29 @@ export function ObjectDesignerModal() {
           `END;`,
         ].join("\n");
       }
+      if (engine === "mssql") {
+        const mssqlTiming = triggerTiming === "BEFORE" ? "INSTEAD OF" : "AFTER";
+        return [
+          `CREATE OR ALTER TRIGGER ${qName}`,
+          `ON ${qTable}`,
+          `${mssqlTiming} ${triggerEvent}`,
+          `AS`,
+          `BEGIN`,
+          `  SET NOCOUNT ON;`,
+          `  ${triggerBody.trim()}`,
+          `END;`,
+        ].join("\n");
+      }
+      if (engine === "oracle") {
+        return [
+          `CREATE OR REPLACE TRIGGER ${qName}`,
+          `  ${triggerTiming} ${triggerEvent} ON ${qTable}`,
+          `  FOR EACH ROW`,
+          `BEGIN`,
+          `  ${triggerBody.trim()}`,
+          `END;`,
+        ].join("\n");
+      }
       return [
         `CREATE TRIGGER ${qName}`,
         `  ${triggerTiming} ${triggerEvent} ON ${qTable}`,
@@ -227,8 +250,28 @@ export function ObjectDesignerModal() {
     routineBody,
   ]);
 
-  const handleApply = async () => {
+  const handleApply = async (confirmedProd = false) => {
     if (!target || readOnly) return;
+    if (environment === "prod" && !confirmedProd) {
+      useUiStore.getState().requestDangerConfirm({
+        title: `Create ${kind} "${name}" on Production?`,
+        environment,
+        requireTypeObject: name,
+        warnings: [
+          {
+            kind: "CREATE",
+            line: 1,
+            reason: `This executes DDL to create ${kind} "${name}" on Production.`,
+            statementPreview: generatedSql.slice(0, 200),
+            targetObject: name,
+          },
+        ],
+        onConfirm: () => {
+          void handleApply(true);
+        },
+      });
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -237,7 +280,7 @@ export function ObjectDesignerModal() {
         kind === "trigger" && engine === "postgres"
           ? generatedSql.split(/\n\n(?=CREATE TRIGGER)/i).map((s) => s.trim()).filter(Boolean)
           : [generatedSql];
-      await api.applyDdlStatements(target.sessionId, statements);
+      await api.applyDdlStatements(target.sessionId, statements, confirmedProd);
       useAuditStore.getState().record({
         connectionName: connName,
         environment,
@@ -275,14 +318,32 @@ export function ObjectDesignerModal() {
         <div className="flex flex-wrap items-center gap-1.5">
           {(
             [
-              { id: "view", label: "View" },
-              { id: "materializedView", label: "Materialized View" },
-              { id: "trigger", label: "Trigger" },
-              { id: "function", label: "Function / Proc" },
-              { id: "sequence", label: "Sequence" },
-              { id: "enum", label: "Enum Type (PG)" },
+              { id: "view", label: "View", supported: true },
+              {
+                id: "materializedView",
+                label: "Materialized View",
+                supported: engine === "postgres" || engine === "oracle",
+              },
+              { id: "trigger", label: "Trigger", supported: true },
+              {
+                id: "function",
+                label: "Function / Proc",
+                supported: engine !== "sqlite",
+              },
+              {
+                id: "sequence",
+                label: "Sequence",
+                supported: engine === "postgres" || engine === "oracle" || engine === "mssql",
+              },
+              {
+                id: "enum",
+                label: "Enum Type (PG)",
+                supported: engine === "postgres",
+              },
             ] as const
-          ).map((item) => (
+          )
+            .filter((item) => item.supported || item.id === kind)
+            .map((item) => (
             <button
               key={item.id}
               type="button"
@@ -337,7 +398,7 @@ export function ObjectDesignerModal() {
                 rows={4}
                 value={viewSelectSql}
                 onChange={(e) => setViewSelectSql(e.target.value)}
-                className="font-mono text-xs"
+                className="text-xs"
               />
             </div>
           </div>
@@ -392,7 +453,7 @@ export function ObjectDesignerModal() {
                 rows={4}
                 value={triggerBody}
                 onChange={(e) => setTriggerBody(e.target.value)}
-                className="font-mono text-xs"
+                className="text-xs"
               />
             </div>
           </div>
@@ -436,7 +497,7 @@ export function ObjectDesignerModal() {
                 rows={4}
                 value={routineBody}
                 onChange={(e) => setRoutineBody(e.target.value)}
-                className="font-mono text-xs"
+                className="text-xs"
               />
             </div>
           </div>
@@ -500,7 +561,7 @@ export function ObjectDesignerModal() {
               Copy
             </Button>
           </div>
-          <pre className="max-h-44 overflow-auto p-2.5 font-mono text-[11px] text-foreground">
+          <pre className="max-h-44 overflow-auto p-2.5 text-[11px] text-foreground">
             {generatedSql}
           </pre>
         </div>

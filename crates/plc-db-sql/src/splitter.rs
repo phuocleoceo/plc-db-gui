@@ -140,18 +140,40 @@ fn scan_statements(
             }
         }
 
-        // Handle MySQL DELIMITER directive at line start
-        if dialect == SqlDialect::MySql && !has_non_ws {
-            if let Some(rest) = script[i..]
-                .strip_prefix("DELIMITER ")
-                .or_else(|| script[i..].strip_prefix("delimiter "))
-            {
+        // Handle MSSQL `GO [count]` batch separator on its own line (P2-08)
+        if dialect == SqlDialect::Mssql && col == 1 && !in_plsql_block {
+            if let Some(line_end) = match_mssql_go_line(&bytes[i..]) {
+                let trimmed = script[stmt_start..i].trim();
+                if has_non_ws && !trimmed.is_empty() {
+                    results.push(SqlStatementSpan {
+                        sql: trimmed.to_string(),
+                        start_offset: stmt_start as u32,
+                        end_offset: i as u32,
+                        start_line: stmt_start_line,
+                        start_col: stmt_start_col,
+                    });
+                }
+                i = (i + line_end + 1).min(len);
+                line += 1;
+                col = 1;
+                stmt_start = i;
+                rest_start = i;
+                stmt_start_line = line;
+                stmt_start_col = col;
+                has_non_ws = false;
+                continue;
+            }
+        }
+
+        // Handle MySQL DELIMITER directive at line start (case-insensitive, spaces or tabs)
+        if dialect == SqlDialect::MySql && !has_non_ws && bytes[i].is_ascii() {
+            if let Some((prefix_len, rest)) = strip_mysql_delimiter_directive(&script[i..]) {
                 let line_end = rest.find('\n').unwrap_or(rest.len());
                 let new_delim = rest[..line_end].trim();
                 if !new_delim.is_empty() {
                     delimiter = new_delim.to_string();
                 }
-                i += "DELIMITER ".len() + line_end;
+                i += prefix_len + line_end;
                 if i < len && bytes[i] == b'\n' {
                     i += 1;
                     line += 1;
@@ -169,6 +191,16 @@ fn scan_statements(
         // Byte-level compare: `i` advances byte by byte, so slicing `script[i..]`
         // could land inside a multi-byte UTF-8 character and panic.
         if !in_plsql_block && bytes[i..].starts_with(delimiter.as_bytes()) {
+            // For SQLite triggers (`CREATE [TEMP] TRIGGER ... BEGIN ...; END;`),
+            // keep scanning until the matching `END;` closes the trigger body (P2-08).
+            if dialect == SqlDialect::Sqlite
+                && delimiter == ";"
+                && is_incomplete_sqlite_trigger(&script[stmt_start..i])
+            {
+                i += 1;
+                col += 1;
+                continue;
+            }
             let raw = &script[stmt_start..i];
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -263,6 +295,22 @@ fn scan_statements(
             continue;
         }
 
+        // Oracle alternative quoting: `q'[...]'`, `q'(...)'`, `q'{...}'`, `q'<...>'`, `q'!...!'` (P2-08)
+        if dialect == SqlDialect::Oracle && matches!(b, b'q' | b'Q' | b'n' | b'N') {
+            if let Some(advance) = scan_oracle_q_quote(&bytes[i..]) {
+                for &ch in &bytes[i..i + advance] {
+                    if ch == b'\n' {
+                        line += 1;
+                        col = 1;
+                    } else {
+                        col += 1;
+                    }
+                }
+                i += advance;
+                continue;
+            }
+        }
+
         // Single-quoted string
         if b == b'\'' {
             i += 1;
@@ -320,12 +368,17 @@ fn scan_statements(
             continue;
         }
 
-        // Backtick identifier (MySQL / SQLite / ClickHouse)
+        // Backtick identifier (MySQL / SQLite / ClickHouse), supporting doubled `` escape (P2-08)
         if b == b'`' {
             i += 1;
             col += 1;
             while i < len {
                 if bytes[i] == b'`' {
+                    if i + 1 < len && bytes[i + 1] == b'`' {
+                        i += 2;
+                        col += 2;
+                        continue;
+                    }
                     i += 1;
                     col += 1;
                     break;
@@ -341,12 +394,17 @@ fn scan_statements(
             continue;
         }
 
-        // MSSQL bracketed identifier `[...]`
+        // MSSQL bracketed identifier `[...]`, supporting doubled `]]` escape (P2-08)
         if dialect == SqlDialect::Mssql && b == b'[' {
             i += 1;
             col += 1;
             while i < len {
                 if bytes[i] == b']' {
+                    if i + 1 < len && bytes[i + 1] == b']' {
+                        i += 2;
+                        col += 2;
+                        continue;
+                    }
                     i += 1;
                     col += 1;
                     break;
@@ -472,6 +530,139 @@ fn is_comment_only(s: &str) -> bool {
     lines.all(|l| l.starts_with("--") || (l.starts_with("/*") && l.ends_with("*/")))
 }
 
+/// Safe UTF-8 floor boundary helper (avoids panic when slicing at arbitrary byte offsets, P2-08).
+pub(crate) fn floor_char_boundary(s: &str, mut index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    while index > 0 && !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn strip_mysql_delimiter_directive(s: &str) -> Option<(usize, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 10 || !bytes[..9].eq_ignore_ascii_case(b"DELIMITER") {
+        return None;
+    }
+    if !matches!(bytes[9], b' ' | b'\t') {
+        return None;
+    }
+    let mut pos = 9;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    Some((pos, &s[pos..]))
+}
+
+/// Matches a standalone MSSQL `GO [count] [-- comment]` batch separator line.
+/// Returns the byte offset of the line's `\n` (or `slice.len()` at EOF).
+fn match_mssql_go_line(slice: &[u8]) -> Option<usize> {
+    let line_end = slice
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(slice.len());
+    let line_bytes = &slice[..line_end];
+    let trimmed = std::str::from_utf8(line_bytes).ok()?.trim();
+    if trimmed.len() < 2 {
+        return None;
+    }
+    if !trimmed.as_bytes()[..2].eq_ignore_ascii_case(b"GO") {
+        return None;
+    }
+    let rest = &trimmed[2..];
+    if rest.is_empty() {
+        return Some(line_end);
+    }
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after_ws = rest.trim_start();
+    if after_ws.is_empty() || after_ws.starts_with("--") {
+        return Some(line_end);
+    }
+    // Optional repeat count: `GO 5` or `GO 5 -- comment`
+    let first_tok = after_ws.split_whitespace().next().unwrap_or("");
+    if first_tok.bytes().all(|b| b.is_ascii_digit()) {
+        let tail = after_ws[first_tok.len()..].trim_start();
+        if tail.is_empty() || tail.starts_with("--") {
+            return Some(line_end);
+        }
+    }
+    None
+}
+
+/// Scans an Oracle `q'[...]'` / `nq'(...)'` alternative-quoted string starting at `slice[0]`.
+fn scan_oracle_q_quote(slice: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    if matches!(slice.first(), Some(b'n' | b'N')) {
+        pos += 1;
+    }
+    if !matches!(slice.get(pos), Some(b'q' | b'Q')) {
+        return None;
+    }
+    pos += 1;
+    if slice.get(pos) != Some(&b'\'') {
+        return None;
+    }
+    pos += 1;
+    let open = *slice.get(pos)?;
+    if open.is_ascii_whitespace() {
+        return None;
+    }
+    let close = match open {
+        b'[' => b']',
+        b'(' => b')',
+        b'{' => b'}',
+        b'<' => b'>',
+        other => other,
+    };
+    pos += 1;
+    while pos + 1 < slice.len() {
+        if slice[pos] == close && slice[pos + 1] == b'\'' {
+            return Some(pos + 2);
+        }
+        pos += 1;
+    }
+    Some(slice.len())
+}
+
+/// Returns `true` when `fragment` is inside a SQLite `CREATE [TEMP] TRIGGER ... BEGIN ...`
+/// whose `BEGIN` block has not yet been closed by a matching `END`.
+fn is_incomplete_sqlite_trigger(fragment: &str) -> bool {
+    let upper = fragment.to_ascii_uppercase();
+    let words: Vec<&str> = upper
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.first().copied() != Some("CREATE") {
+        return false;
+    }
+    let is_trigger = match words.get(1).copied() {
+        Some("TRIGGER") => true,
+        Some("TEMP" | "TEMPORARY") => words.get(2).copied() == Some("TRIGGER"),
+        _ => false,
+    };
+    if !is_trigger {
+        return false;
+    }
+    // Count BEGIN/CASE openers vs END closers
+    let mut depth: i32 = 0;
+    let mut saw_begin = false;
+    for w in &words {
+        if *w == "BEGIN" {
+            saw_begin = true;
+            depth += 1;
+        } else if *w == "CASE" {
+            depth += 1;
+        } else if *w == "END" {
+            depth -= 1;
+        }
+    }
+    saw_begin && depth > 0
+}
+
 /// Finds the SQL statement enclosing the given byte offset (for "Run at Cursor").
 ///
 /// Never silently falls back to another unrelated statement when the cursor sits
@@ -495,14 +686,14 @@ pub fn statement_at_cursor(
     }
 
     // Allow cursor on trailing whitespace of the same line immediately after a statement
-    let bytes = script.as_bytes();
-    let offset = (cursor_offset as usize).min(bytes.len());
+    let offset = floor_char_boundary(script, cursor_offset as usize);
     if let Some(span) = spans
         .iter()
         .rev()
         .find(|s| (s.end_offset as usize) <= offset)
     {
-        let gap = &script[span.end_offset as usize..offset];
+        let start = floor_char_boundary(script, span.end_offset as usize);
+        let gap = &script[start..offset];
         if gap.chars().all(|c| c == ' ' || c == '\t' || c == ';') {
             return Some(span.clone());
         }

@@ -287,6 +287,8 @@ impl DbSession for DuckDbSession {
                         },
                         row_count_estimate: None,
                         comment: None,
+                        is_partitioned: false,
+                        partition_parent: None,
                     })
                 })
                 .map_err(|e| DbError::Internal(e.to_string()))?;
@@ -458,6 +460,9 @@ impl DbSession for DuckDbSession {
                 triggers: vec![],
                 comment: table_comment,
                 hidden_row_id,
+                partition_strategy: None,
+                partitions: vec![],
+                partition_parent: None,
             })
         })
         .await
