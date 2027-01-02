@@ -377,6 +377,8 @@ impl DbSession for MongoSession {
                 kind: TableKind::Collection,
                 row_count_estimate: c.document_count,
                 comment: None,
+                is_partitioned: false,
+                partition_parent: None,
             })
             .collect())
     }
@@ -398,6 +400,9 @@ impl DbSession for MongoSession {
             triggers: vec![],
             comment: None,
             hidden_row_id: None,
+            partition_strategy: None,
+            partitions: vec![],
+            partition_parent: None,
         })
     }
 
@@ -487,7 +492,7 @@ impl DbSession for MongoSession {
         request: &TableDataRequest,
         _where_clause: Option<&str>,
         _order_by_clause: Option<&str>,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> DbResult<QueryResult> {
         let start = Instant::now();
         let db_name = request.schema.as_deref().unwrap_or(&self.default_db);
@@ -496,30 +501,54 @@ impl DbSession for MongoSession {
             .database(db_name)
             .collection::<Document>(&request.table);
 
+        let mut sort_doc = Document::new();
+        for s in &request.sorts {
+            sort_doc.insert(
+                &s.column,
+                if matches!(s.direction, plc_db_core::SortDirection::Desc) {
+                    -1
+                } else {
+                    1
+                },
+            );
+        }
+        if sort_doc.is_empty() {
+            sort_doc.insert("_id", 1);
+        }
+
+        // Fetch `limit + 1` so `has_more` is exact (no false positive on exact multiples, P2-07).
+        let fetch_limit = i64::from(request.limit).saturating_add(1);
         let opts = FindOptions::builder()
-            .limit(i64::from(request.limit))
+            .limit(fetch_limit)
             .skip(request.offset)
-            // Without an order, documents can repeat or go missing between pages.
-            .sort(doc! { "_id": 1 })
+            .sort(sort_doc)
             .build();
-        let mut cursor = coll
-            .find(doc! {})
-            .with_options(opts)
-            .await
-            .map_err(mongo_err)?;
+        let mut cursor = tokio::select! {
+            _ = cancel.cancelled() => return Err(DbError::Cancelled),
+            res = coll.find(doc! {}).with_options(opts) => res.map_err(mongo_err)?,
+        };
 
         let mut docs = Vec::new();
         let mut keys = BTreeSet::new();
-        while let Some(d) = cursor.try_next().await.map_err(mongo_err)? {
+        while let Some(d) = tokio::select! {
+            _ = cancel.cancelled() => return Err(DbError::Cancelled),
+            res = cursor.try_next() => res.map_err(mongo_err)?,
+        } {
+            docs.push(d);
+        }
+
+        let has_more = docs.len() > request.limit as usize;
+        if has_more {
+            docs.truncate(request.limit as usize);
+        }
+        for d in &docs {
             for k in d.keys() {
                 keys.insert(k.clone());
             }
-            docs.push(d);
         }
 
         let col_names: Vec<String> = keys.into_iter().collect();
         let columns = field_columns(&col_names);
-        let has_more = docs.len() as u64 >= u64::from(request.limit);
         let rows: Vec<Vec<DbValue>> = docs
             .iter()
             .map(|d| document_row(d, &col_names, true))
@@ -555,21 +584,18 @@ impl DbSession for MongoSession {
             .database(schema.unwrap_or(&self.default_db))
             .collection::<Document>(collection);
         let work = async {
-            // Documents differ in their fields, but a file has one header: ask the
-            // server for all field names first.
+            // P2-07: Sample up to 100 documents to infer export column headers instead of
+            // running a full-collection `$unwind` aggregation pass.
             let mut names = BTreeSet::new();
-            let mut fields = coll
-                .aggregate([
-                    doc! { "$project": { "f": { "$objectToArray": "$$ROOT" } } },
-                    doc! { "$unwind": "$f" },
-                    doc! { "$group": { "_id": "$f.k" } },
-                ])
-                .allow_disk_use(true)
+            let sample_opts = FindOptions::builder().limit(100).build();
+            let mut sample_cursor = coll
+                .find(doc! {})
+                .with_options(sample_opts)
                 .await
                 .map_err(mongo_err)?;
-            while let Some(field) = fields.try_next().await.map_err(mongo_err)? {
-                if let Ok(name) = field.get_str("_id") {
-                    names.insert(name.to_string());
+            while let Some(doc) = sample_cursor.try_next().await.map_err(mongo_err)? {
+                for k in doc.keys() {
+                    names.insert(k.clone());
                 }
             }
             let names: Vec<String> = names.into_iter().collect();
@@ -741,6 +767,11 @@ impl DbSession for MongoSession {
             return Err(DbError::ReadOnly);
         }
         let filter = parse_json_doc(Some(id_json))?;
+        if filter.is_empty() {
+            return Err(DbError::InvalidChangeset(
+                "Refusing to replace document with an empty filter (missing _id).".into(),
+            ));
+        }
         let mut replacement = parse_json_doc(Some(document_json))?;
         replacement.remove("_id");
         let coll = self
@@ -764,6 +795,11 @@ impl DbSession for MongoSession {
             return Err(DbError::ReadOnly);
         }
         let filter = parse_json_doc(Some(id_json))?;
+        if filter.is_empty() {
+            return Err(DbError::InvalidChangeset(
+                "Refusing to delete document with an empty filter (missing _id).".into(),
+            ));
+        }
         let coll = self
             .client
             .database(database)

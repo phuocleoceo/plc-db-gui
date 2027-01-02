@@ -181,6 +181,7 @@ pub async fn test_connection(
             .open_tunnel(&temp_tunnel_id, &ssh, &remote_host, remote_port)
             .await
             .map_err(ErrorPayload::from)?;
+        resolved.tls_server_name = Some(remote_host.clone());
         resolved.host = Some("127.0.0.1".into());
         resolved.port = Some(handle.local_port());
         opened_tunnel = true;
@@ -231,6 +232,7 @@ pub async fn connect_session(
             .open_tunnel(&session_id, &ssh, &remote_host, remote_port)
             .await
             .map_err(ErrorPayload::from)?;
+        resolved.tls_server_name = Some(remote_host.clone());
         resolved.host = Some("127.0.0.1".into());
         resolved.port = Some(handle.local_port());
         ssh_tunnel_active = true;
@@ -271,6 +273,7 @@ pub async fn connect_session(
             meta_session: None,
             meta_connect_lock: Default::default(),
             meta_failed_at: None,
+            schema_build_lock: Default::default(),
             schema_cache: None,
             schema_version: 0,
             server_version,
@@ -429,7 +432,22 @@ pub async fn list_ssh_config_hosts() -> Result<Vec<SshConfigHost>, ErrorPayload>
                 } else if key.eq_ignore_ascii_case("User") {
                     entry.user = Some(rest);
                 } else if key.eq_ignore_ascii_case("IdentityFile") {
-                    entry.identity_file = Some(rest);
+                    let expanded = if let Some(stripped) =
+                        rest.strip_prefix("~/").or_else(|| rest.strip_prefix("~\\"))
+                    {
+                        std::env::var_os("HOME")
+                            .or_else(|| std::env::var_os("USERPROFILE"))
+                            .map(|h| {
+                                std::path::PathBuf::from(h)
+                                    .join(stripped)
+                                    .to_string_lossy()
+                                    .into_owned()
+                            })
+                            .unwrap_or_else(|| rest.clone())
+                    } else {
+                        rest
+                    };
+                    entry.identity_file = Some(expanded);
                 }
             }
         }

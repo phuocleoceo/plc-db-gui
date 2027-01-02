@@ -3,10 +3,10 @@ use plc_db_core::{DbError, DbResult, DbSession, FetchLimits};
 use plc_db_sql::{SqlDialect, SqlStreamSplitter};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::fs::File;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -43,8 +43,8 @@ where
 
     let start = Instant::now();
     let mut last_emit = Instant::now();
-    let total_bytes = std::fs::metadata(&request.file_path)?.len();
-    let file = File::open(&request.file_path)?;
+    let total_bytes = tokio::fs::metadata(&request.file_path).await?.len();
+    let file = File::open(&request.file_path).await?;
     let mut reader = BufReader::with_capacity(128 * 1024, file);
     let dialect = SqlDialect::from(session.engine());
 
@@ -67,7 +67,7 @@ where
     let mut pending = Some(SqlStreamSplitter::new(dialect));
     while let Some(mut current) = pending.take() {
         line.clear();
-        let read_bytes = reader.read_line(&mut line)?;
+        let read_bytes = reader.read_line(&mut line).await?;
         bytes_processed += read_bytes as u64;
         let statements = if read_bytes == 0 {
             current.finish()
@@ -81,9 +81,11 @@ where
             let result = if cancel.is_cancelled() {
                 Err(DbError::Cancelled)
             } else {
+                // P1-01: Do not force max_rows: Some(1) which triggers server-side query
+                // cancellation churn on SELECTs inside SQL scripts.
                 let limits = FetchLimits {
-                    max_rows: Some(1),
-                    ..Default::default()
+                    max_rows: None,
+                    full_values: false,
                 };
                 session
                     .execute_statement(&sql, cancel.clone(), limits)

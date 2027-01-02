@@ -7,7 +7,7 @@ chạy truy vấn, sửa dữ liệu trên lưới, import / export theo luồng
 
 ## Bắt đầu
 
-Cần Rust (stable) và Node.js 20 trở lên. Yêu cầu theo từng hệ điều hành và cách phát hành nằm trong
+Cần Rust (stable) và Node.js 24 trở lên. Yêu cầu theo từng hệ điều hành và cách phát hành nằm trong
 [DEPLOY.md](DEPLOY.md).
 
 ```bash

@@ -382,7 +382,7 @@ export function FilterBar({
                     onSelect={() => applySyntaxTemplate(item.template)}
                     className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-[11px] hover:bg-surface-muted focus:outline-none"
                   >
-                    <span className="font-sans text-foreground">{item.label}</span>
+                    <span className="text-foreground">{item.label}</span>
                     <code className="text-primary">{item.template}</code>
                   </DropdownMenu.Item>
                 ))}
@@ -597,7 +597,7 @@ export function FilterBar({
       {/* Optional Raw SQL WHERE clause (supports OR / complex expressions) */}
       {onRawWhereChange && (showRawWhere || rawWhere.trim().length > 0) && (
         <div className="flex items-center gap-2 border-t border-border/60 bg-background/50 px-2.5 py-1">
-          <span className="shrink-0 font-mono text-[10px] font-semibold uppercase text-primary">
+          <span className="shrink-0 text-[10px] font-semibold uppercase text-primary">
             WHERE
           </span>
           <input
@@ -608,7 +608,7 @@ export function FilterBar({
             }}
             placeholder="Custom SQL condition (e.g. status = 'active' OR priority > 3)"
             aria-label="Custom SQL WHERE clause"
-            className="h-6 flex-1 rounded border border-border bg-input px-2 font-mono text-[11px] text-foreground placeholder:text-muted focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary/40"
+            className="h-6 flex-1 rounded border border-border bg-input px-2 text-[11px] text-foreground placeholder:text-muted focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary/40"
           />
           {rawWhere.trim() && (
             <button

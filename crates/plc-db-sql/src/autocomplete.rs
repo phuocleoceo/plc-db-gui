@@ -62,7 +62,8 @@ pub fn suggest_completions(
     cursor_offset: usize,
     schema: &SchemaCache,
 ) -> Vec<SqlCompletionItem> {
-    let prefix = &sql[..cursor_offset.min(sql.len())];
+    let safe_offset = crate::splitter::floor_char_boundary(sql, cursor_offset);
+    let prefix = &sql[..safe_offset];
     let aliases = extract_table_aliases(sql);
     let mut items = Vec::new();
 

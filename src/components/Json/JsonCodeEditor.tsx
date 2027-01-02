@@ -62,11 +62,12 @@ function chromeTheme(isDark: boolean) {
       "&": {
         height: "100%",
         fontSize: "11px",
+        fontFamily: "var(--font-sans)",
         backgroundColor: "var(--input-bg)",
         color: "var(--fg)",
       },
       "&.cm-focused": { outline: "none" },
-      ".cm-scroller": { overflow: "auto", fontFamily: "var(--font-mono)", lineHeight: "1.55" },
+      ".cm-scroller": { overflow: "auto", fontFamily: "var(--font-sans)", lineHeight: "1.55" },
       ".cm-content": { caretColor: "var(--primary)" },
       ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--primary)" },
       ".cm-gutters": {
@@ -103,6 +104,7 @@ function chromeTheme(isDark: boolean) {
       },
       ".cm-button": { backgroundImage: "none", backgroundColor: "var(--surface-muted)", color: "var(--fg)" },
       ".cm-tooltip": {
+        fontFamily: "var(--font-sans)",
         backgroundColor: "var(--surface)",
         border: "1px solid var(--border)",
         color: "var(--fg)",
@@ -130,6 +132,7 @@ export function JsonCodeEditor({
 }: JsonCodeEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const lastEmittedRef = useRef<string>(value);
   const callbacksRef = useRef({ onChange, onSave });
   callbacksRef.current = { onChange, onSave };
 
@@ -192,7 +195,11 @@ export function JsonCodeEditor({
           indentWithTab,
         ]),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) callbacksRef.current.onChange?.(update.state.doc.toString());
+          if (update.docChanged) {
+            const next = update.state.doc.toString();
+            lastEmittedRef.current = next;
+            callbacksRef.current.onChange?.(next);
+          }
         }),
       ],
     });
@@ -210,9 +217,10 @@ export function JsonCodeEditor({
   // External value changes (Format, Compact, switching keys) replace the document.
   useEffect(() => {
     const view = viewRef.current;
-    if (!view) return;
+    if (!view || value === lastEmittedRef.current) return;
     const current = view.state.doc.toString();
     if (current !== value) {
+      lastEmittedRef.current = value;
       view.dispatch({ changes: { from: 0, to: current.length, insert: value } });
     }
   }, [value]);

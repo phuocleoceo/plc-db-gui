@@ -5,7 +5,7 @@ use russh::keys::{
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::io::copy_bidirectional;
 use tokio::net::TcpListener;
@@ -161,17 +161,29 @@ impl SshTunnelManager {
             known_hosts: self.known_hosts_files(),
             refusal: Arc::clone(&refusal),
         };
-        let mut session = client::connect(config, (ssh.host.trim(), ssh.port), handler)
-            .await
-            .map_err(|e| {
-                refusal
-                    .lock()
-                    .ok()
-                    .and_then(|mut r| r.take())
-                    .unwrap_or_else(|| {
-                        DbError::SshTunnel(format!("Failed to connect to SSH host: {e}"))
-                    })
-            })?;
+        let connect_timeout = std::time::Duration::from_secs(15);
+        let mut session = tokio::time::timeout(
+            connect_timeout,
+            client::connect(config, (ssh.host.trim(), ssh.port), handler),
+        )
+        .await
+        .map_err(|_| {
+            DbError::SshTunnel(format!(
+                "Timed out connecting to SSH host {}:{} after {}s",
+                ssh.host.trim(),
+                ssh.port,
+                connect_timeout.as_secs()
+            ))
+        })?
+        .map_err(|e| {
+            refusal
+                .lock()
+                .ok()
+                .and_then(|mut r| r.take())
+                .unwrap_or_else(|| {
+                    DbError::SshTunnel(format!("Failed to connect to SSH host: {e}"))
+                })
+        })?;
 
         let authenticated = match ssh.auth_method {
             SshAuthMethod::Password => {
@@ -183,14 +195,15 @@ impl SshTunnelManager {
                     .success()
             }
             SshAuthMethod::PrivateKey => {
-                let key_path = ssh.private_key_path.as_deref().ok_or_else(|| {
+                let raw_key_path = ssh.private_key_path.as_deref().ok_or_else(|| {
                     DbError::SshTunnel("Private key path is required for key auth".into())
                 })?;
-                let key_pair =
-                    russh::keys::load_secret_key(Path::new(key_path), ssh.passphrase.as_deref())
-                        .map_err(|e| {
-                            DbError::SshTunnel(format!("Failed to load SSH private key: {e}"))
-                        })?;
+                let expanded_path = expand_tilde_path(raw_key_path);
+                let key_pair = russh::keys::load_secret_key(
+                    expanded_path.as_path(),
+                    ssh.passphrase.as_deref(),
+                )
+                .map_err(|e| DbError::SshTunnel(format!("Failed to load SSH private key: {e}")))?;
                 let rsa_hash = rsa_hash(&session).await;
                 session
                     .authenticate_publickey(
@@ -234,6 +247,9 @@ impl SshTunnelManager {
                 tokio::select! {
                     _ = cancel_loop.cancelled() => {
                         debug!("Shutting down SSH tunnel listener on {local_addr}");
+                        let _ = session
+                            .disconnect(russh::Disconnect::ByApplication, "", "en")
+                            .await;
                         break;
                     }
                     accepted = listener.accept() => {
@@ -241,6 +257,7 @@ impl SshTunnelManager {
                             Ok((mut inbound, peer)) => {
                                 let ssh_handle = Arc::clone(&session);
                                 let host = target_host.clone();
+                                let conn_cancel = cancel_loop.child_token();
                                 tokio::spawn(async move {
                                     match ssh_handle
                                         .channel_open_direct_tcpip(
@@ -253,8 +270,15 @@ impl SshTunnelManager {
                                     {
                                         Ok(channel) => {
                                             let mut stream = channel.into_stream();
-                                            if let Err(err) = copy_bidirectional(&mut inbound, &mut stream).await {
-                                                debug!("SSH tunnel stream closed: {err}");
+                                            tokio::select! {
+                                                _ = conn_cancel.cancelled() => {
+                                                    debug!("Cancelled active SSH tunnel connection");
+                                                }
+                                                res = copy_bidirectional(&mut inbound, &mut stream) => {
+                                                    if let Err(err) = res {
+                                                        debug!("SSH tunnel stream closed: {err}");
+                                                    }
+                                                }
                                             }
                                         }
                                         Err(err) => {
@@ -293,6 +317,20 @@ impl SshTunnelManager {
             handle.shutdown();
         }
     }
+}
+
+/// Expands a leading `~/` or `~\` to the user's home directory (P1-09).
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
 }
 
 /// Signature hash for RSA keys (ignored for the others). Servers that do not say what

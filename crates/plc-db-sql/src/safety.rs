@@ -17,54 +17,121 @@ pub fn check_dangerous_sql(script: &str, dialect: SqlDialect) -> DangerCheckResu
 
     for span in spans {
         let normalized = normalize_sql_for_scan(&span.sql);
-        let upper = normalized.to_uppercase();
         let preview: String = span.sql.chars().take(120).collect();
+        let tokens = scan_tokens(&span.sql, dialect == SqlDialect::MySql);
 
-        if upper.starts_with("DROP ") {
-            let target_object = extract_target_object(&normalized, "DROP");
-            warnings.push(DangerWarning {
-                kind: "DROP".into(),
-                statement_preview: preview,
-                line: span.start_line,
-                reason: "DROP permanently removes database objects and their data.".into(),
-                target_object,
-            });
-        } else if upper.starts_with("TRUNCATE ") {
-            let target_object = extract_target_object(&normalized, "TRUNCATE");
-            warnings.push(DangerWarning {
-                kind: "TRUNCATE".into(),
-                statement_preview: preview,
-                line: span.start_line,
-                reason: "TRUNCATE removes all rows from the table.".into(),
-                target_object,
-            });
-        } else if upper.starts_with("DELETE ") && !has_top_level_where(&upper) {
-            let target_object = extract_target_object(&normalized, "DELETE");
-            warnings.push(DangerWarning {
-                kind: "DELETE_WITHOUT_WHERE".into(),
-                statement_preview: preview,
-                line: span.start_line,
-                reason: "DELETE statement has no WHERE clause and will delete every row.".into(),
-                target_object,
-            });
-        } else if upper.starts_with("UPDATE ") && !has_top_level_where(&upper) {
-            let target_object = extract_target_object(&normalized, "UPDATE");
-            warnings.push(DangerWarning {
-                kind: "UPDATE_WITHOUT_WHERE".into(),
-                statement_preview: preview,
-                line: span.start_line,
-                reason: "UPDATE statement has no WHERE clause and will modify every row.".into(),
-                target_object,
-            });
-        } else if upper.starts_with("ALTER TABLE ") && upper.contains(" DROP ") {
-            let target_object = extract_target_object(&normalized, "ALTER");
-            warnings.push(DangerWarning {
-                kind: "ALTER_DROP".into(),
-                statement_preview: preview,
-                line: span.start_line,
-                reason: "ALTER TABLE ... DROP removes columns or constraints.".into(),
-                target_object,
-            });
+        if let Some(ref toks) = tokens {
+            let top_words: Vec<&str> = toks
+                .iter()
+                .filter(|(_, depth)| *depth == 0)
+                .map(|(w, _)| w.as_str())
+                .collect();
+            let first = top_words.first().copied().unwrap_or("");
+
+            // Check top-level verb (skipping leading WITH ... CTEs to find the main DML verb)
+            let main_verb = if first == "WITH" {
+                top_words
+                    .iter()
+                    .copied()
+                    .find(|w| {
+                        matches!(
+                            *w,
+                            "DELETE"
+                                | "UPDATE"
+                                | "INSERT"
+                                | "MERGE"
+                                | "DROP"
+                                | "TRUNCATE"
+                                | "ALTER"
+                        )
+                    })
+                    .unwrap_or("WITH")
+            } else {
+                first
+            };
+
+            // Also inspect inside CTE bodies for data-modifying CTEs (`WITH d AS (DELETE FROM t) ...`)
+            let has_cte_write_without_where =
+                first == "WITH" && main_verb == "WITH" && has_nested_destructive_cte(toks);
+
+            if main_verb == "DROP" {
+                let target_object = extract_target_object(&normalized, "DROP");
+                warnings.push(DangerWarning {
+                    kind: "DROP".into(),
+                    statement_preview: preview,
+                    line: span.start_line,
+                    reason: "DROP permanently removes database objects and their data.".into(),
+                    target_object,
+                });
+            } else if main_verb == "TRUNCATE" {
+                let target_object = extract_target_object(&normalized, "TRUNCATE");
+                warnings.push(DangerWarning {
+                    kind: "TRUNCATE".into(),
+                    statement_preview: preview,
+                    line: span.start_line,
+                    reason: "TRUNCATE removes all rows from the table.".into(),
+                    target_object,
+                });
+            } else if main_verb == "DELETE" && !has_top_level_where_tokens(toks) {
+                let target_object = extract_target_object(&normalized, "DELETE");
+                warnings.push(DangerWarning {
+                    kind: "DELETE_WITHOUT_WHERE".into(),
+                    statement_preview: preview,
+                    line: span.start_line,
+                    reason: "DELETE statement has no WHERE clause and will delete every row."
+                        .into(),
+                    target_object,
+                });
+            } else if main_verb == "UPDATE" && !has_top_level_where_tokens(toks) {
+                let target_object = extract_target_object(&normalized, "UPDATE");
+                warnings.push(DangerWarning {
+                    kind: "UPDATE_WITHOUT_WHERE".into(),
+                    statement_preview: preview,
+                    line: span.start_line,
+                    reason: "UPDATE statement has no WHERE clause and will modify every row."
+                        .into(),
+                    target_object,
+                });
+            } else if main_verb == "ALTER"
+                && top_words.get(1).copied() == Some("TABLE")
+                && top_words.iter().skip(2).any(|w| *w == "DROP")
+            {
+                let target_object = extract_target_object(&normalized, "ALTER");
+                warnings.push(DangerWarning {
+                    kind: "ALTER_DROP".into(),
+                    statement_preview: preview,
+                    line: span.start_line,
+                    reason: "ALTER TABLE ... DROP removes columns or constraints.".into(),
+                    target_object,
+                });
+            } else if has_cte_write_without_where {
+                warnings.push(DangerWarning {
+                    kind: "CTE_DESTRUCTIVE".into(),
+                    statement_preview: preview,
+                    line: span.start_line,
+                    reason: "CTE contains a DELETE or UPDATE statement without a WHERE clause."
+                        .into(),
+                    target_object: None,
+                });
+            }
+        } else {
+            // Unparseable literal: conservatively flag obvious destructive prefixes
+            let upper = normalized.to_uppercase();
+            if upper.starts_with("DROP ")
+                || upper.starts_with("TRUNCATE ")
+                || upper.starts_with("DELETE ")
+                || upper.starts_with("UPDATE ")
+            {
+                warnings.push(DangerWarning {
+                    kind: "POTENTIALLY_DANGEROUS".into(),
+                    statement_preview: preview,
+                    line: span.start_line,
+                    reason:
+                        "Statement could not be fully analyzed and starts with a mutating verb."
+                            .into(),
+                    target_object: None,
+                });
+            }
         }
     }
 
@@ -81,15 +148,85 @@ pub fn check_dangerous_sql(script: &str, dialect: SqlDialect) -> DangerCheckResu
 /// data-modifying CTEs are rejected however they are laid out. When in doubt the
 /// answer is `false`. Side effects of called functions are not visible here:
 /// drivers also ask the server for a read-only session where it has one.
+/// SQLite PRAGMAs that are strictly read-only when invoked with a table/index argument.
+const SQLITE_READ_PRAGMAS_WITH_ARG: &[&str] = &[
+    "TABLE_INFO",
+    "TABLE_XINFO",
+    "TABLE_LIST",
+    "INDEX_LIST",
+    "INDEX_INFO",
+    "INDEX_XINFO",
+    "FOREIGN_KEY_LIST",
+    "INTEGRITY_CHECK",
+    "QUICK_CHECK",
+    "FOREIGN_KEY_CHECK",
+];
+
+/// SQLite PRAGMAs that are strictly read-only ONLY when called with no argument and no `=`.
+const SQLITE_READ_PRAGMAS_NO_ARG: &[&str] = &[
+    "DATABASE_LIST",
+    "COMPILE_OPTIONS",
+    "ENCODING",
+    "COLLATION_LIST",
+    "FUNCTION_LIST",
+    "MODULE_LIST",
+    "PRAGMA_LIST",
+    "PAGE_COUNT",
+    "PAGE_SIZE",
+    "FREELIST_COUNT",
+    "SCHEMA_VERSION",
+    "USER_VERSION",
+    "APPLICATION_ID",
+    "JOURNAL_MODE",
+    "SYNCHRONOUS",
+    "CACHE_SIZE",
+    "FOREIGN_KEYS",
+    "TEMP_STORE",
+    "AUTO_VACUUM",
+    "BUSY_TIMEOUT",
+    "MAX_PAGE_COUNT",
+    "INTEGRITY_CHECK",
+    "QUICK_CHECK",
+    "FOREIGN_KEY_CHECK",
+];
+
+fn is_read_only_sqlite_pragma(sql: &str, words: &[String]) -> bool {
+    if words.first().map(String::as_str) != Some("PRAGMA") {
+        return false;
+    }
+    if sql.contains('=') {
+        return false;
+    }
+    // PRAGMA [schema.]name[(arg)]
+    let name = match words.len() {
+        2 => words[1].as_str(),
+        3 => {
+            // Could be `PRAGMA main.table_info(...)` or `PRAGMA table_info(users)`
+            if SQLITE_READ_PRAGMAS_WITH_ARG.contains(&words[1].as_str()) {
+                words[1].as_str()
+            } else {
+                words[2].as_str()
+            }
+        }
+        4 => words[2].as_str(),
+        _ => return false,
+    };
+    let has_parens = sql.contains('(');
+    if has_parens {
+        SQLITE_READ_PRAGMAS_WITH_ARG.contains(&name)
+    } else {
+        SQLITE_READ_PRAGMAS_NO_ARG.contains(&name) || SQLITE_READ_PRAGMAS_WITH_ARG.contains(&name)
+    }
+}
+
 pub fn is_read_only_sql_statement(sql: &str, dialect: SqlDialect) -> bool {
     let Some(words) = scan_keywords(sql, dialect == SqlDialect::MySql) else {
         return false;
     };
-    // `PRAGMA table_info(t)` reads, `PRAGMA name = value` changes a setting.
-    let reads_pragma = dialect == SqlDialect::Sqlite
-        && words.first().is_some_and(|w| w == "PRAGMA")
-        && !sql.contains('=');
-    reads_pragma || keywords_only_read(&words)
+    if dialect == SqlDialect::Sqlite && is_read_only_sqlite_pragma(sql, &words) {
+        return true;
+    }
+    keywords_only_read(&words, false)
 }
 
 /// Whether a statement for `engine` may run on a read-only connection.
@@ -365,10 +502,10 @@ pub fn is_read_only_mongo_command(json: &str) -> bool {
 /// `SELECT ... INTO`, `EXPLAIN ANALYZE DELETE ...` and data-modifying CTEs. When
 /// in doubt it answers `false`. Side effects of called functions are not visible.
 pub fn is_repeatable_read(sql: &str) -> bool {
-    sql_keywords(sql).is_some_and(|words| keywords_only_read(&words))
+    sql_keywords(sql).is_some_and(|words| keywords_only_read(&words, true))
 }
 
-fn keywords_only_read(words: &[String]) -> bool {
+fn keywords_only_read(words: &[String], allow_row_locks: bool) -> bool {
     let Some(first) = words.first() else {
         return false;
     };
@@ -379,10 +516,23 @@ fn keywords_only_read(words: &[String]) -> bool {
         return false;
     }
     !words.iter().enumerate().any(|(i, w)| match w.as_str() {
-        // `FOR UPDATE` / `FOR NO KEY UPDATE` only lock rows.
-        "UPDATE" => i == 0 || !matches!(words[i - 1].as_str(), "FOR" | "KEY"),
+        "UPDATE" => {
+            if allow_row_locks {
+                i == 0 || !matches!(words[i - 1].as_str(), "FOR" | "KEY")
+            } else {
+                true
+            }
+        }
+        "SHARE" => {
+            !allow_row_locks && i > 0 && matches!(words[i - 1].as_str(), "FOR" | "KEY" | "IN")
+        }
+        "LOCK" => {
+            !allow_row_locks
+                && words.get(i + 1).map(String::as_str) == Some("IN")
+                && words.get(i + 2).map(String::as_str) == Some("SHARE")
+        }
         "INTO" | "INSERT" | "DELETE" | "MERGE" | "EXEC" | "EXECUTE" | "CALL" | "CREATE"
-        | "ALTER" | "DROP" | "TRUNCATE" => true,
+        | "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" | "COPY" | "PRAGMA" => true,
         _ => false,
     })
 }
@@ -399,7 +549,13 @@ pub fn sql_keywords(sql: &str) -> Option<Vec<String>> {
 /// [`sql_keywords`]; with `mysql`, comments follow MySQL's rules: `#` starts one,
 /// `--` only does before whitespace, and the body of `/*! ... */` is executed.
 fn scan_keywords(sql: &str, mysql: bool) -> Option<Vec<String>> {
-    let mut words: Vec<String> = Vec::new();
+    scan_tokens(sql, mysql).map(|toks| toks.into_iter().map(|(w, _)| w).collect())
+}
+
+/// Upper-cased bare words together with their parenthesis nesting depth (`0` = top-level).
+fn scan_tokens(sql: &str, mysql: bool) -> Option<Vec<(String, usize)>> {
+    let mut words: Vec<(String, usize)> = Vec::new();
+    let mut depth: usize = 0;
     let mut rest = sql;
     while let Some(ch) = rest.chars().next() {
         if let Some(body) = rest.strip_prefix("--") {
@@ -415,6 +571,12 @@ fn scan_keywords(sql: &str, mysql: bool) -> Option<Vec<String>> {
             rest = &rest[2..];
         } else if let Some(body) = rest.strip_prefix("/*") {
             rest = &body[body.find("*/")? + 2..];
+        } else if ch == '(' {
+            depth = depth.saturating_add(1);
+            rest = &rest[1..];
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+            rest = &rest[1..];
         } else if matches!(ch, '\'' | '"' | '`') {
             let body = &rest[1..];
             // A doubled quote simply reads as two adjacent literals.
@@ -442,12 +604,43 @@ fn scan_keywords(sql: &str, mysql: bool) -> Option<Vec<String>> {
             if matches!(word.as_str(), "Q" | "NQ") && rest.starts_with('\'') {
                 return None;
             }
-            words.push(word);
+            words.push((word, depth));
         } else {
             rest = &rest[ch.len_utf8()..];
         }
     }
     Some(words)
+}
+
+fn has_top_level_where_tokens(tokens: &[(String, usize)]) -> bool {
+    tokens.iter().any(|(w, depth)| *depth == 0 && w == "WHERE")
+}
+
+/// Detects `WITH d AS (DELETE FROM t RETURNING *) ...` or `WITH u AS (UPDATE t SET ...) ...`
+/// where the CTE body lacks a `WHERE` at the CTE's own depth.
+fn has_nested_destructive_cte(tokens: &[(String, usize)]) -> bool {
+    let mut i = 0;
+    while i < tokens.len() {
+        let (word, d) = &tokens[i];
+        if *d == 1 && matches!(word.as_str(), "DELETE" | "UPDATE") {
+            let mut has_where = false;
+            let mut j = i + 1;
+            while j < tokens.len() && tokens[j].1 >= 1 {
+                if tokens[j].1 == 1 && tokens[j].0 == "WHERE" {
+                    has_where = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !has_where {
+                return true;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Length of the `$tag$` / `$$` opener at the start of `s`, if there is one.
@@ -552,10 +745,6 @@ fn normalize_sql_for_scan(sql: &str) -> String {
     out.trim().to_string()
 }
 
-fn has_top_level_where(upper_sql: &str) -> bool {
-    upper_sql.contains(" WHERE ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,6 +768,48 @@ mod tests {
             SqlDialect::Postgres,
         );
         assert!(!safe.is_dangerous);
+
+        // Bypass attempts: comment / string / subquery WHERE, CTE DELETE
+        for bypass in [
+            "DELETE FROM users /* WHERE id = 1 */",
+            "DELETE FROM users -- WHERE id = 1",
+            "UPDATE users SET bio = ' WHERE id = 1 '",
+            "WITH cte AS (SELECT 1) DELETE FROM users",
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+        ] {
+            let r = check_dangerous_sql(bypass, SqlDialect::Postgres);
+            assert!(r.is_dangerous, "expected dangerous for: {bypass}");
+        }
+    }
+
+    #[test]
+    fn read_only_blocks_mutating_sqlite_pragmas_and_row_locks() {
+        for sql in [
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+            "PRAGMA incremental_vacuum",
+            "PRAGMA writable_schema(1)",
+            "PRAGMA journal_mode(WAL)",
+            "SELECT * FROM users FOR UPDATE",
+            "SELECT * FROM users FOR SHARE",
+            "SELECT * FROM users LOCK IN SHARE MODE",
+        ] {
+            assert!(
+                !is_read_only_sql_statement(sql, SqlDialect::Sqlite),
+                "sqlite should block: {sql}"
+            );
+            assert!(
+                !is_read_only_sql_statement(sql, SqlDialect::Postgres),
+                "postgres should block: {sql}"
+            );
+        }
+        assert!(is_read_only_sql_statement(
+            "PRAGMA table_xinfo(users)",
+            SqlDialect::Sqlite
+        ));
+        assert!(is_read_only_sql_statement(
+            "PRAGMA journal_mode",
+            SqlDialect::Sqlite
+        ));
     }
 
     #[test]

@@ -12,7 +12,9 @@ import {
   type SslMode,
 } from "../lib/bindings";
 import { useConnectionStore } from "../stores/useConnectionStore";
+import { useSchemaStore } from "../stores/useSchemaStore";
 import { useUiStore } from "../stores/useUiStore";
+import { useWorkspaceStore } from "../stores/useWorkspaceStore";
 import { Button, Input, ModalDialog, Select, Switch } from "../components/ui/primitives";
 import { withHostKeyTrust } from "../lib/sshTrust";
 import { errorText } from "../lib/format";
@@ -21,16 +23,18 @@ const ENGINES: {
   value: DatabaseEngine;
   label: string;
   defaultPort: number | null;
+  defaultUser?: string;
+  defaultDb?: string;
   fileBased?: boolean;
   unavailable?: boolean;
 }[] = [
-  { value: "postgres", label: "PostgreSQL", defaultPort: 5432 },
-  { value: "mySql", label: "MySQL / MariaDB", defaultPort: 3306 },
+  { value: "postgres", label: "PostgreSQL", defaultPort: 5432, defaultUser: "postgres", defaultDb: "postgres" },
+  { value: "mySql", label: "MySQL / MariaDB", defaultPort: 3306, defaultUser: "root", defaultDb: "" },
   { value: "sqlite", label: "SQLite", defaultPort: null, fileBased: true },
-  { value: "mssql", label: "SQL Server (MSSQL)", defaultPort: 1433 },
-  { value: "oracle", label: "Oracle", defaultPort: 1521 },
-  { value: "redis", label: "Redis", defaultPort: 6379 },
-  { value: "mongoDb", label: "MongoDB", defaultPort: 27017 },
+  { value: "mssql", label: "SQL Server (MSSQL)", defaultPort: 1433, defaultUser: "sa", defaultDb: "master" },
+  { value: "oracle", label: "Oracle", defaultPort: 1521, defaultUser: "system", defaultDb: "FREEPDB1" },
+  { value: "redis", label: "Redis", defaultPort: 6379, defaultUser: "", defaultDb: "" },
+  { value: "mongoDb", label: "MongoDB", defaultPort: 27017, defaultUser: "", defaultDb: "admin" },
   // Hidden by default when driver is not enabled for this build.
   { value: "duckDb", label: "DuckDB", defaultPort: null, fileBased: true, unavailable: true },
   { value: "clickHouse", label: "ClickHouse", defaultPort: 8123, unavailable: true },
@@ -100,7 +104,10 @@ export function ConnectionModal() {
   const editing = useUiStore((s) => s.editingConnection);
   const close = useUiStore((s) => s.closeConnectionModal);
   const saveConnection = useConnectionStore((s) => s.saveConnection);
+  const connect = useConnectionStore((s) => s.connect);
   const folders = useConnectionStore((s) => s.folders);
+  const loadSessionMetadata = useSchemaStore((s) => s.loadSessionMetadata);
+  const pushToast = useUiStore((s) => s.pushToast);
 
   const [form, setForm] = useState<ConnectionConfig>(createEmptyConnection());
   const [section, setSection] = useState<"general" | "ssl" | "ssh">("general");
@@ -139,12 +146,21 @@ export function ConnectionModal() {
   const isFileBased = Boolean(currentEngineMeta?.fileBased);
 
   const handleEngineChange = (engine: DatabaseEngine) => {
+    const prevMeta = ENGINES.find((e) => e.value === form.engine);
     const meta = ENGINES.find((e) => e.value === engine);
-    setForm((prev) => ({
-      ...prev,
-      engine,
-      port: meta?.defaultPort ?? null,
-    }));
+    setForm((prev) => {
+      const userUntouched =
+        !prev.username || (prevMeta?.defaultUser !== undefined && prev.username === prevMeta.defaultUser);
+      const dbUntouched =
+        !prev.database || (prevMeta?.defaultDb !== undefined && prev.database === prevMeta.defaultDb);
+      return {
+        ...prev,
+        engine,
+        port: meta?.defaultPort ?? null,
+        username: userUntouched ? (meta?.defaultUser ?? "") : prev.username,
+        database: dbUntouched ? (meta?.defaultDb ?? "") : prev.database,
+      };
+    });
   };
 
   const handleParseUri = async () => {
@@ -213,7 +229,38 @@ export function ConnectionModal() {
     }
   };
 
-  const handleSave = async () => {
+  const buildSavePayload = (): ConnectionConfig => {
+    // P3-10: Keep password as null when editing without changing it
+    const normalizedPassword =
+      form.password && form.password.length > 0 ? form.password : null;
+    const normalizedSsh = form.sshTunnel
+      ? {
+          ...form.sshTunnel,
+          password:
+            form.sshTunnel.password && form.sshTunnel.password.length > 0
+              ? form.sshTunnel.password
+              : null,
+          passphrase:
+            form.sshTunnel.passphrase && form.sshTunnel.passphrase.length > 0
+              ? form.sshTunnel.passphrase
+              : null,
+          proxyJump: form.sshTunnel.proxyJump?.trim() || null,
+        }
+      : null;
+    const targetChanged =
+      editing != null &&
+      (["engine", "host", "port", "database", "connectionUri"] as const).some(
+        (key) => (editing[key] ?? null) !== (form[key] ?? null),
+      );
+    return {
+      ...form,
+      password: normalizedPassword,
+      sshTunnel: normalizedSsh,
+      ...(targetChanged ? { visibleSchemas: null } : {}),
+    };
+  };
+
+  const handleSave = async (connectAfter = false) => {
     if (!form.name.trim()) {
       setError("Connection name is required.");
       return;
@@ -221,14 +268,30 @@ export function ConnectionModal() {
     setSaving(true);
     setError(null);
     try {
-      // A schema selection belongs to one database: drop it when the target changes.
-      const targetChanged =
-        editing != null &&
-        (["engine", "host", "port", "database", "connectionUri"] as const).some(
-          (key) => (editing[key] ?? null) !== (form[key] ?? null),
-        );
-      await saveConnection(targetChanged ? { ...form, visibleSchemas: null } : form);
+      const saved = await saveConnection(buildSavePayload());
       close();
+      if (connectAfter) {
+        try {
+          const session = await connect(saved.id);
+          if (saved.engine === "redis") {
+            useWorkspaceStore.getState().openTab({
+              kind: "redis",
+              title: `${saved.name} (Redis)`,
+              sessionId: session.sessionId,
+              connectionId: saved.id,
+            });
+          } else {
+            await loadSessionMetadata(session.sessionId);
+          }
+          pushToast({ kind: "success", title: `Connected to ${saved.name}` });
+        } catch (err) {
+          pushToast({
+            kind: "error",
+            title: `Saved "${saved.name}", but connect failed`,
+            detail: errorText(err),
+          });
+        }
+      }
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -491,6 +554,61 @@ export function ConnectionModal() {
                   />
                 </div>
               )}
+
+              {/* P3-10: Advanced connection timeouts & keepalive */}
+              <div className="col-span-2 grid grid-cols-3 gap-2 rounded border border-border/70 bg-surface-muted/20 p-2">
+                <label className="space-y-1">
+                  <span className="text-[10px] font-medium text-muted">Connect Timeout (s)</span>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={300}
+                    value={form.connectTimeoutSecs ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        connectTimeoutSecs: e.target.value ? Number(e.target.value) : null,
+                      })
+                    }
+                    placeholder="Default (15)"
+                    className="h-6 text-[11px]"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[10px] font-medium text-muted">Query Timeout (s)</span>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={3600}
+                    value={form.queryTimeoutSecs ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        queryTimeoutSecs: e.target.value ? Number(e.target.value) : null,
+                      })
+                    }
+                    placeholder="Default"
+                    className="h-6 text-[11px]"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[10px] font-medium text-muted">Keepalive (s)</span>
+                  <Input
+                    type="number"
+                    min={5}
+                    max={600}
+                    value={form.keepaliveSecs ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        keepaliveSecs: e.target.value ? Number(e.target.value) : null,
+                      })
+                    }
+                    placeholder="Default (30)"
+                    className="h-6 text-[11px]"
+                  />
+                </label>
+              </div>
             </>
           )}
         </div>
@@ -698,6 +816,17 @@ export function ConnectionModal() {
                   </label>
                 </>
               )}
+
+              <label className="col-span-2 space-y-1">
+                <span className="font-medium text-muted">ProxyJump / Bastion Chain (optional)</span>
+                <Input
+                  value={ssh.proxyJump ?? ""}
+                  onChange={(e) =>
+                    setForm({ ...form, sshTunnel: { ...ssh, proxyJump: e.target.value || null } })
+                  }
+                  placeholder="user@bastion1:22"
+                />
+              </label>
               </div>
             </div>
           )}
@@ -745,8 +874,11 @@ export function ConnectionModal() {
           <Button variant="ghost" onClick={close}>
             Cancel
           </Button>
-          <Button variant="primary" disabled={saving} onClick={handleSave}>
-            {saving ? "Saving..." : "Save Connection"}
+          <Button variant="outline" disabled={saving} onClick={() => void handleSave(false)}>
+            {saving ? "Saving..." : "Save"}
+          </Button>
+          <Button variant="primary" disabled={saving} onClick={() => void handleSave(true)}>
+            {saving ? "Saving..." : "Save & Connect"}
           </Button>
         </div>
       </div>

@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { ColumnMeta, DbValue } from "./bindings";
-import { errorText, formatGridSelection, quoteIdent, sqlLiteral } from "./format";
+import {
+  BOOL_NULL_SENTINEL,
+  errorText,
+  formatGridSelection,
+  parseEditedCellValue,
+  quoteIdent,
+  sqlLiteral,
+} from "./format";
 
 const text = (value: string): DbValue => ({ type: "text", value });
 const column = (name: string, isPrimaryKey = false): ColumnMeta => ({
@@ -42,4 +49,39 @@ describe("SQL copied from the grid", () => {
 it("reads the message of a failed command", () => {
   expect(errorText({ code: "X", message: "no access" })).toBe("no access");
   expect(errorText("plain")).toBe("plain");
+});
+
+describe("parseEditedCellValue (P0-06)", () => {
+  it("sets nullable boolean cells to NULL using sentinel or empty string", () => {
+    expect(
+      parseEditedCellValue(BOOL_NULL_SENTINEL, { type: "bool", value: true }, true, "boolean", true),
+    ).toEqual({ type: "null" });
+    expect(parseEditedCellValue("", { type: "bool", value: true }, true, "boolean", true)).toEqual({
+      type: "null",
+    });
+  });
+
+  it("infers typed DbValue from columnDataType when original cell is NULL", () => {
+    const nil: DbValue = { type: "null" };
+    expect(parseEditedCellValue("true", nil, true, "boolean", true)).toEqual({
+      type: "bool",
+      value: true,
+    });
+    expect(parseEditedCellValue("123", nil, true, "bigint", true)).toEqual({
+      type: "int64",
+      value: "123",
+    });
+    expect(parseEditedCellValue('{"a":1}', nil, true, "jsonb", true)).toEqual({
+      type: "json",
+      value: '{"a":1}',
+    });
+    expect(parseEditedCellValue("2026-01-02", nil, true, "date", true)).toEqual({
+      type: "date",
+      value: "2026-01-02",
+    });
+    expect(parseEditedCellValue("2026-01-02 10:00:00", nil, true, "timestamp", true)).toEqual({
+      type: "timestamp",
+      value: "2026-01-02 10:00:00",
+    });
+  });
 });

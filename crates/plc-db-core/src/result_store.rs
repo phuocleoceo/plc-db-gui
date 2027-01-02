@@ -78,6 +78,16 @@ impl SqlCopyStyle {
         (self.quote_ident)(self.engine, name)
     }
 
+    /// Quotes an optionally schema-qualified table reference (`schema.table` -> `"schema"."table"`, P1-03).
+    fn table_ref(&self, raw: &str) -> String {
+        if let Some((schema, table)) = raw.split_once('.') {
+            if !schema.is_empty() && !table.is_empty() && !table.contains('.') {
+                return format!("{}.{}", self.ident(schema), self.ident(table));
+            }
+        }
+        self.ident(raw)
+    }
+
     fn value(&self, value: Option<&DbValue>) -> String {
         (self.literal)(self.engine, value.unwrap_or(&DbValue::Null))
     }
@@ -88,6 +98,8 @@ type MemoryUse = Arc<AtomicUsize>;
 
 struct SpillBuffer {
     file: NamedTempFile,
+    /// Reused read handle so `read_slice` avoids `File::open` on every scroll page (P1-03).
+    read_file: std::sync::Mutex<File>,
     /// Byte offset in `file` for every spilled row (`row_index - in_memory_len`).
     offsets: Vec<u64>,
     write_pos: u64,
@@ -97,8 +109,12 @@ impl SpillBuffer {
     fn create() -> DbResult<Self> {
         let file = NamedTempFile::new()
             .map_err(|e| DbError::Io(format!("Failed to create result spill file: {e}")))?;
+        let read_file = file
+            .reopen()
+            .map_err(|e| DbError::Io(format!("Failed to open spill read handle: {e}")))?;
         Ok(Self {
             file,
+            read_file: std::sync::Mutex::new(read_file),
             offsets: Vec::new(),
             write_pos: 0,
         })
@@ -119,15 +135,18 @@ impl SpillBuffer {
         Ok(())
     }
 
-    /// O(1) seek directly to `start_idx` using the offset index — never scans from row 0.
+    /// O(1) seek directly to `start_idx` using the offset index and reused file handle.
     fn read_slice(&self, start_idx: usize, count: usize) -> DbResult<Vec<Vec<DbValue>>> {
         if start_idx >= self.offsets.len() || count == 0 {
             return Ok(Vec::new());
         }
         let end_idx = (start_idx + count).min(self.offsets.len());
-        let mut file = File::open(self.file.path())?;
-        file.seek(SeekFrom::Start(self.offsets[start_idx]))?;
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut guard = self
+            .read_file
+            .lock()
+            .map_err(|e| DbError::Io(format!("Spill handle lock poisoned: {e}")))?;
+        guard.seek(SeekFrom::Start(self.offsets[start_idx]))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, &*guard);
 
         let mut out = Vec::with_capacity(end_idx - start_idx);
         let mut line = String::new();
@@ -195,14 +214,52 @@ impl ResultBuffer {
         (rows.len().min(max_rows), bytes)
     }
 
+    /// Atomically reserves up to `free` bytes from the shared memory budget (P1-03).
+    fn reserve_memory_share(&self, rows: &[Vec<DbValue>]) -> (usize, usize) {
+        if self.spill.is_some() {
+            return (0, 0);
+        }
+        let max_rows = self.in_memory_cap.saturating_sub(self.in_memory_rows.len());
+        if max_rows == 0 || rows.is_empty() {
+            return (0, 0);
+        }
+        let row_sizes: Vec<usize> = rows
+            .iter()
+            .take(max_rows)
+            .map(|r| r.iter().map(DbValue::approx_bytes).sum())
+            .collect();
+
+        let mut cur = self.memory.load(Ordering::Acquire);
+        loop {
+            let free = self.memory_budget.saturating_sub(cur);
+            let mut acc = 0usize;
+            let mut count = 0usize;
+            for &sz in &row_sizes {
+                if acc + sz > free {
+                    break;
+                }
+                acc += sz;
+                count += 1;
+            }
+            match self.memory.compare_exchange_weak(
+                cur,
+                cur + acc,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return (count, acc),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     /// Whether adding `rows` would write to the spill file.
     fn would_spill(&self, rows: &[Vec<DbValue>]) -> bool {
         self.memory_share(rows).0 < rows.len()
     }
 
     pub fn push_rows(&mut self, mut rows: Vec<Vec<DbValue>>) -> DbResult<()> {
-        let (keep, bytes) = self.memory_share(&rows);
-        self.memory.fetch_add(bytes, Ordering::Relaxed);
+        let (keep, bytes) = self.reserve_memory_share(&rows);
         self.in_memory_bytes += bytes;
         let overflow = rows.split_off(keep);
         self.in_memory_rows.append(&mut rows);
@@ -609,7 +666,7 @@ fn format_result_ranges(
         CopyFormat::SqlInsert => {
             let quoted_cols: Vec<String> = col_names.iter().map(|c| style.ident(c)).collect();
             let cols_str = quoted_cols.join(", ");
-            let tbl = style.ident(table_name);
+            let tbl = style.table_ref(table_name);
             for (start, end) in merged {
                 let mut pos = start;
                 while pos <= end {
@@ -633,7 +690,7 @@ fn format_result_ranges(
             }
         }
         CopyFormat::SqlUpdate => {
-            let tbl = style.ident(table_name);
+            let tbl = style.table_ref(table_name);
             let pk_indices: Vec<usize> = buf
                 .columns
                 .iter()

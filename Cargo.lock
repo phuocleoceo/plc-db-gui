@@ -5057,7 +5057,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plc-db-core"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5075,7 +5075,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-drivers"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5106,7 +5106,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-gui"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5132,15 +5132,17 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "ureq",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "plc-db-io"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "calamine",
  "csv",
+ "encoding_rs",
  "plc-db-core",
  "plc-db-sql",
  "rust_xlsxwriter",
@@ -5153,7 +5155,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-sql"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -5167,7 +5169,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-ssh"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "plc-db-core",
  "russh",
@@ -5178,7 +5180,7 @@ dependencies = [
 
 [[package]]
 name = "plc-db-storage"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2 0.5.3",
@@ -5193,11 +5195,13 @@ dependencies = [
  "specta",
  "tempfile",
  "tracing",
+ "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]
 name = "plc-db-tests"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "chrono",
  "csv",

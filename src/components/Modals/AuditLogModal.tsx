@@ -1,4 +1,3 @@
-import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { Download, Search, ShieldCheck, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { api } from "../../lib/bindings";
@@ -37,10 +36,11 @@ export function AuditLogModal() {
   }, [entries, search, envFilter, statusFilter]);
 
   const handleExport = async (format: "json" | "csv") => {
-    const chosen = await saveDialog({
-      defaultPath: `audit_log_${new Date().toISOString().slice(0, 10)}.${format}`,
-      filters: [{ name: format.toUpperCase(), extensions: [format] }],
-    });
+    const chosen = await api.pickSaveFile(
+      `audit_log_${new Date().toISOString().slice(0, 10)}.${format}`,
+      format.toUpperCase(),
+      [format],
+    );
     if (!chosen) return;
     try {
       const content =
@@ -167,7 +167,7 @@ export function AuditLogModal() {
               <tbody className="divide-y divide-border/60">
                 {filtered.map((entry) => (
                   <tr key={entry.id} className="hover:bg-surface-muted/40">
-                    <td className="whitespace-nowrap px-2.5 py-1.5 font-mono text-[10px] text-muted">
+                    <td className="whitespace-nowrap px-2.5 py-1.5 text-[10px] text-muted">
                       {new Date(entry.timestamp).toLocaleString()}
                     </td>
                     <td className="px-2.5 py-1.5">
@@ -187,13 +187,13 @@ export function AuditLogModal() {
                         </Badge>
                       </div>
                     </td>
-                    <td className="whitespace-nowrap px-2.5 py-1.5 font-mono text-[10px] text-primary">
+                    <td className="whitespace-nowrap px-2.5 py-1.5 text-[10px] text-primary">
                       {entry.action}
                     </td>
                     <td className="max-w-md px-2.5 py-1.5">
                       <div className="text-foreground">{entry.summary}</div>
                       {entry.sqlPreview && (
-                        <pre className="mt-0.5 line-clamp-2 font-mono text-[10px] text-muted whitespace-pre-wrap break-all">
+                        <pre className="mt-0.5 line-clamp-2 text-[10px] text-muted whitespace-pre-wrap break-all">
                           {entry.sqlPreview}
                         </pre>
                       )}

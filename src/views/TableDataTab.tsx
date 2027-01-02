@@ -1,10 +1,12 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
+  Bookmark,
   Calculator,
   ChevronLeft,
   ChevronRight,
   Columns3,
   Download,
+  ExternalLink,
   Link2,
   List,
   Loader2,
@@ -14,6 +16,7 @@ import {
   Plus,
   RefreshCw,
   Table2,
+  Trash2,
   Wrench,
 } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -49,13 +52,14 @@ import { formatDbValue, formatRowCount, errorText } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { useEventCallback } from "../lib/useEventCallback";
 import { useAuditStore } from "../stores/useAuditStore";
+import { computeRowIdentity } from "../components/DataGrid/rowIdentity";
 import {
-  serializePk,
   useChangesetStore,
   type CellEdit,
   type RowRef,
 } from "../stores/useChangesetStore";
 import { useConnectionStore } from "../stores/useConnectionStore";
+import { tablePrefsKey, useTableViewPrefsStore } from "../stores/useTableViewPrefsStore";
 import { useTransactionStore } from "../stores/useTransactionStore";
 import { useUiStore } from "../stores/useUiStore";
 import { useWorkspaceStore, type WorkspaceTab } from "../stores/useWorkspaceStore";
@@ -110,18 +114,36 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
   const discardTab = useChangesetStore((s) => s.discardTab);
   const toTableChangeSet = useChangesetStore((s) => s.toTableChangeSet);
 
+  const tableName = tab.table ?? "";
+  const prefsKey = tablePrefsKey(tab.connectionId, tab.schema, tableName);
+  const savedPrefs = useTableViewPrefsStore((s) => s.byTable[prefsKey]);
+  const updateTablePrefs = useTableViewPrefsStore((s) => s.updatePrefs);
+  const addFilterPreset = useTableViewPrefsStore((s) => s.addFilterPreset);
+  const deleteFilterPreset = useTableViewPrefsStore((s) => s.deleteFilterPreset);
+
   const [viewMode, setViewMode] = useState<"data" | "structure">("data");
   const [pageSize, setPageSize] = useState(defaultPageSize || 100);
   const [pageIndex, setPageIndex] = useState(0);
   const [pageJumpDraft, setPageJumpDraft] = useState("1");
-  const [sorts, setSorts] = useState<ColumnSort[]>([]);
+  const [sorts, setSorts] = useState<ColumnSort[]>(() => savedPrefs?.defaultSorts ?? []);
   const [filters, setFilters] = useState<ColumnFilter[]>(tab.initialFilters ?? []);
   const [appliedFilters, setAppliedFilters] = useState<ColumnFilter[]>(tab.initialFilters ?? []);
   const [rawWhere, setRawWhere] = useState("");
   const [appliedRawWhere, setAppliedRawWhere] = useState("");
-  const [hiddenCols, setHiddenCols] = useState<ReadonlySet<string>>(new Set());
-  const [pinnedCols, setPinnedCols] = useState<string[]>([]);
+  const [hiddenCols, setHiddenCols] = useState<ReadonlySet<string>>(
+    () => new Set(savedPrefs?.hiddenColumns ?? []),
+  );
+  const [pinnedCols, setPinnedCols] = useState<string[]>(() => savedPrefs?.pinnedColumns ?? []);
   const [colChooserSearch, setColChooserSearch] = useState("");
+  const [presetNameDraft, setPresetNameDraft] = useState("");
+  const [fkPreview, setFkPreview] = useState<{
+    refTable: string;
+    refColumn: string;
+    value: DbValue;
+    loading: boolean;
+    row: Record<string, DbValue> | null;
+    error: string | null;
+  } | null>(null);
   const [result, setResult] = useState<QueryResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -172,7 +194,6 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
   const keysetCursorsRef = useRef<Map<number, KeysetCursor>>(new Map());
   const [usedKeyset, setUsedKeyset] = useState(false);
 
-  const tableName = tab.table ?? "";
   const readOnly = session?.readOnly ?? connection?.readOnly ?? false;
   const engine = session?.engine ?? connection?.engine ?? "postgres";
   const environment = session?.environment ?? connection?.environment ?? "dev";
@@ -530,13 +551,33 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
     return true;
   };
 
-  const handleCommitChangeset = async () => {
+  const handleCommitChangeset = async (confirmedProd = false) => {
     const cs = toTableChangeSet(tab.id);
     if (!cs) return;
+    if (environment === "prod" && !confirmedProd) {
+      requestDangerConfirm({
+        title: `Commit changes to Production table "${tableName}"?`,
+        environment,
+        requireTypeObject: tableName,
+        warnings: [
+          {
+            kind: "CHANGESET",
+            line: 1,
+            reason: `This will apply ${counts.inserts} insert(s), ${counts.updates} update(s), and ${counts.deletes} delete(s) to Production.`,
+            statementPreview: `${counts.inserts} INSERT, ${counts.updates} UPDATE, ${counts.deletes} DELETE on ${tableName}`,
+            targetObject: tableName,
+          },
+        ],
+        onConfirm: () => {
+          void handleCommitChangeset(true);
+        },
+      });
+      return;
+    }
     setCommitting(true);
     setError(null);
     try {
-      const res = await api.commitChangeset(tab.sessionId, cs);
+      const res = await api.commitChangeset(tab.sessionId, cs, confirmedProd);
       useAuditStore.getState().record({
         connectionName: connName,
         environment,
@@ -578,16 +619,58 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
     }
   };
 
+  // Persist table view preferences (hidden/pinned columns & sorts, P3-05)
+  useEffect(() => {
+    if (!tableName) return;
+    updateTablePrefs(prefsKey, {
+      hiddenColumns: Array.from(hiddenCols),
+      pinnedColumns: pinnedCols,
+      defaultSorts: sorts,
+    });
+  }, [prefsKey, tableName, hiddenCols, pinnedCols, sorts, updateTablePrefs]);
+
   const handleForeignKeyJump = useEventCallback(
     (refTable: string, refColumn: string, val: DbValue) => {
-      openTableTab({
-        sessionId: tab.sessionId,
-        connectionId: tab.connectionId,
-        schema: tab.schema ?? null,
-        table: refTable,
-        initialFilters: [{ column: refColumn, expression: `=${formatDbValue(val)}` }],
-        preview: false,
+      // P3-05: Quick preview popover with one-click "Open in Tab"
+      setFkPreview({
+        refTable,
+        refColumn,
+        value: val,
+        loading: true,
+        row: null,
+        error: null,
       });
+      const execId = `fk-preview-${Date.now()}`;
+      void api
+        .queryTablePage(tab.sessionId, execId, {
+          schema: tab.schema ?? null,
+          table: refTable,
+          limit: 1,
+          offset: 0,
+          sorts: [],
+          filters: [{ column: refColumn, expression: `=${formatDbValue(val)}` }],
+          rawWhere: null,
+          includeTotalCount: false,
+          countMode: "none",
+        })
+        .then((res) => {
+          if (res.rows.length === 0) {
+            setFkPreview((prev) =>
+              prev ? { ...prev, loading: false, row: null, error: "No matching parent row found." } : null,
+            );
+            return;
+          }
+          const rec: Record<string, DbValue> = {};
+          res.columns.forEach((c, idx) => {
+            rec[c.name] = res.rows[0][idx] ?? { type: "null" };
+          });
+          setFkPreview((prev) => (prev ? { ...prev, loading: false, row: rec, error: null } : null));
+        })
+        .catch((err) => {
+          setFkPreview((prev) =>
+            prev ? { ...prev, loading: false, error: errorText(err) } : null,
+          );
+        });
     },
   );
 
@@ -769,44 +852,17 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
     const baseCells = result.rows[existingIdx];
     if (!baseCells) return null;
 
-    // Recompute rowKey + RowRef consistent with DataGrid
-    const mode = rowIdentity?.mode;
-    let rowKey: string | undefined;
-    let rowRef: RowRef | undefined;
-    if (mode === "primaryKey" || mode === "uniqueKey") {
-      const pk: Record<string, DbValue> = {};
-      let ok = true;
-      for (const colName of rowIdentity?.columns ?? []) {
-        const ci = result.columns.findIndex((c) => c.name === colName);
-        if (ci < 0) {
-          ok = false;
-          break;
-        }
-        pk[colName] = baseCells[ci] ?? { type: "null" };
-      }
-      if (ok && Object.keys(pk).length > 0) {
-        rowKey = serializePk(pk);
-        rowRef = { rowKey, matchValues: pk, rowLocator: null };
-      }
-    } else if (mode === "hiddenRowId" && rowIdentity?.locators?.[existingIdx]) {
-      const loc = rowIdentity.locators[existingIdx];
-      rowKey = `loc:${JSON.stringify(loc)}`;
-      rowRef = { rowKey, matchValues: {}, rowLocator: loc };
-    } else if (mode === "virtualKey" || mode === "allColumns") {
-      const matchValues: Record<string, DbValue> = {};
-      const targetCols =
-        mode === "virtualKey" && (rowIdentity?.columns.length ?? 0) > 0
-          ? rowIdentity!.columns
-          : result.columns.map((c) => c.name);
-      for (const colName of targetCols) {
-        const ci = result.columns.findIndex((c) => c.name === colName);
-        if (ci >= 0 && baseCells[ci]?.type !== "truncated") {
-          matchValues[colName] = baseCells[ci] ?? { type: "null" };
-        }
-      }
-      rowKey = `row:${existingIdx}`;
-      rowRef = { rowKey, matchValues, rowLocator: null };
-    }
+    // Recompute rowKey + RowRef using shared helper consistent with DataGrid (P0-06)
+    const computed = computeRowIdentity({
+      cells: baseCells,
+      columns: result.columns,
+      mode: rowIdentity?.mode,
+      keyColumns: rowIdentity?.columns ?? [],
+      rowLocators: rowIdentity?.locators,
+      existingIdx,
+    });
+    const rowKey = computed?.rowKey;
+    const rowRef = computed?.rowRef;
 
     const patch = rowKey ? bucket?.updatesByRow[rowKey]?.changes : undefined;
     const cells = result.columns.map((c, ci) => patch?.[c.name] ?? baseCells[ci] ?? { type: "null" });
@@ -1080,6 +1136,89 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
             <Download className="h-3.5 w-3.5" />
             Export
           </Button>
+          {/* Saved Filter Presets (P3-05) */}
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <Button variant="ghost" size="xs" title="Save or apply filter presets for this table">
+                <Bookmark className="h-3.5 w-3.5" />
+                Presets
+                {(savedPrefs?.filterPresets?.length ?? 0) > 0 && (
+                  <Badge variant="default">{savedPrefs?.filterPresets?.length}</Badge>
+                )}
+              </Button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                onCloseAutoFocus={(e) => e.preventDefault()}
+                className="z-50 w-64 rounded-md border border-border bg-surface p-2 text-xs shadow-xl"
+              >
+                <div className="mb-1.5 flex items-center gap-1">
+                  <input
+                    value={presetNameDraft}
+                    onChange={(e) => setPresetNameDraft(e.target.value)}
+                    onKeyDown={(e) => e.stopPropagation()}
+                    placeholder="Save current filter as..."
+                    className="h-6 flex-1 rounded border border-border bg-input px-2 text-[11px] text-foreground focus:border-primary focus:outline-none"
+                  />
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    disabled={!presetNameDraft.trim()}
+                    onClick={() => {
+                      addFilterPreset(prefsKey, {
+                        name: presetNameDraft.trim(),
+                        filters,
+                        rawWhere,
+                      });
+                      setPresetNameDraft("");
+                      pushToast({ kind: "success", title: "Saved filter preset" });
+                    }}
+                  >
+                    Save
+                  </Button>
+                </div>
+                {(savedPrefs?.filterPresets ?? []).length === 0 ? (
+                  <div className="py-2 text-center text-[11px] text-muted">
+                    No saved filter presets yet.
+                  </div>
+                ) : (
+                  <div className="max-h-48 space-y-0.5 overflow-y-auto">
+                    {(savedPrefs?.filterPresets ?? []).map((p) => (
+                      <div
+                        key={p.id}
+                        className="flex items-center justify-between gap-1 rounded px-1.5 py-1 hover:bg-surface-muted"
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            guardUnsavedChanges("Applying filter preset", () => {
+                              keysetCursorsRef.current.clear();
+                              setPageIndex(0);
+                              setFilters(p.filters);
+                              setAppliedFilters(p.filters);
+                              setRawWhere(p.rawWhere);
+                              setAppliedRawWhere(p.rawWhere);
+                            })
+                          }
+                          className="min-w-0 flex-1 truncate text-left font-medium text-foreground"
+                        >
+                          {p.name}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteFilterPreset(prefsKey, p.id)}
+                          className="rounded p-0.5 text-muted hover:text-danger"
+                          title="Delete preset"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
         </div>
 
         {/* Pagination + Estimated / On-demand Exact Row Count (U-07 & U-11) */}
@@ -1260,6 +1399,10 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
               rows={result?.rows ?? EMPTY_ROWS}
               hiddenColumns={hiddenCols}
               pinnedColumns={pinnedCols}
+              initialColumnWidths={savedPrefs?.columnWidths}
+              onColumnWidthsChange={(columnWidths) =>
+                updateTablePrefs(prefsKey, { columnWidths })
+              }
               sorts={sorts}
               editable={!readOnly && !identityLocked}
               rowIdentity={rowIdentity}
@@ -1393,6 +1536,75 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
         loading={committing}
         onConfirm={handleCommitChangeset}
       />
+      {/* FK Quick Preview Modal (P3-05) */}
+      {fkPreview && (
+        <ModalDialog
+          open={true}
+          onOpenChange={(open) => {
+            if (!open) setFkPreview(null);
+          }}
+          title={`Foreign Key Preview — ${fkPreview.refTable}`}
+          description={`${fkPreview.refColumn} = ${formatDbValue(fkPreview.value)}`}
+          className="max-w-lg"
+        >
+          <div className="space-y-3 text-xs">
+            {fkPreview.loading ? (
+              <div className="flex items-center gap-2 py-4 text-muted">
+                <Loader2 className="h-4 w-4 animate-spin" /> Loading referenced record...
+              </div>
+            ) : fkPreview.error ? (
+              <div className="rounded border border-danger/30 bg-danger/10 p-2.5 text-danger">
+                {fkPreview.error}
+              </div>
+            ) : fkPreview.row ? (
+              <div className="max-h-72 overflow-auto rounded border border-border">
+                <table className="w-full border-collapse text-[11px]">
+                  <tbody>
+                    {Object.entries(fkPreview.row).map(([colName, val]) => (
+                      <tr key={colName} className="border-b border-border/60">
+                        <td className="w-40 bg-surface px-2.5 py-1 font-semibold text-muted">
+                          {colName}
+                        </td>
+                        <td className="px-2.5 py-1 text-foreground break-all">
+                          {val.type === "null" ? (
+                            <span className="italic text-muted">NULL</span>
+                          ) : (
+                            formatDbValue(val)
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
+            <div className="flex justify-end gap-2 border-t border-border pt-2">
+              <Button variant="ghost" onClick={() => setFkPreview(null)}>
+                Close
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  const target = fkPreview;
+                  setFkPreview(null);
+                  openTableTab({
+                    sessionId: tab.sessionId,
+                    connectionId: tab.connectionId,
+                    schema: tab.schema ?? null,
+                    table: target.refTable,
+                    initialFilters: [
+                      { column: target.refColumn, expression: `=${formatDbValue(target.value)}` },
+                    ],
+                    preview: false,
+                  });
+                }}
+              >
+                <ExternalLink className="h-3.5 w-3.5" /> Open in Tab
+              </Button>
+            </div>
+          </div>
+        </ModalDialog>
+      )}
       {/* Reverse FK Picker Modal */}
       <ModalDialog
         open={reverseFkOpen}
@@ -1423,7 +1635,7 @@ export function TableDataTab({ tab, isDark = false }: { tab: WorkspaceTab; isDar
                 <Link2 className="h-3.5 w-3.5 shrink-0 text-primary" />
                 <div className="min-w-0">
                   <div className="truncate font-semibold text-foreground">{choice.summary}</div>
-                  <div className="truncate font-mono text-[10px] text-muted">
+                  <div className="truncate text-[10px] text-muted">
                     FK: {choice.fkName} · Filter:{" "}
                     {choice.filters.map((f) => `${f.column} ${f.expression}`).join(" AND ")}
                   </div>

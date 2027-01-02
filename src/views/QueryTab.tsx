@@ -1,11 +1,9 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   BarChart3,
   Bookmark,
   Bot,
-  Check,
   Code2,
   Download,
   FileDown,
@@ -29,11 +27,12 @@ import {
   Star,
   Table2,
   Trash2,
-  Undo2,
   Wand2,
 } from "lucide-react";
 import { type ComponentProps, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { ExplainPlanTree } from "../components/Explain/ExplainPlanTree";
 import {
   CellInspector,
   CellInspectorEdgeToggle,
@@ -53,6 +52,7 @@ import {
   api,
   type DangerWarning,
   type QueryExecutionEvent,
+  type DbValue,
   type QueryExecutionMode,
   type QueryHistoryEntry,
   type QueryResult,
@@ -78,8 +78,8 @@ import { useT } from "../lib/i18n";
 import {
   buildSwitchContextSql,
   extractSqlParameters,
-  parseExplainPlan,
   substituteSqlParameters,
+  type SqlParamType,
 } from "../lib/sqlHelpers";
 
 interface LogMessage {
@@ -205,7 +205,15 @@ function opensTransaction(sql: string): boolean {
   return hasBegin && !hasEnd;
 }
 
-export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }) {
+export function QueryTab({
+  tab,
+  isDark,
+  isActive = true,
+}: {
+  tab: WorkspaceTab;
+  isDark: boolean;
+  isActive?: boolean;
+}) {
   const t = useT();
   const editorRef = useRef<SqlEditorHandle>(null);
   const activeResultIdsRef = useRef<string[]>([]);
@@ -241,9 +249,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
   const [sqlErrors, setSqlErrors] = useState<SqlErrorDiagnostic[]>([]);
   const [activeOutputTab, setActiveOutputTab] = useState<string>("messages");
   const [explainPlan, setExplainPlan] = useState<string | null>(null);
-  const [explainViewMode, setExplainViewMode] = useState<"visual" | "raw">("visual");
   const [openTxWarning, setOpenTxWarning] = useState<boolean>(false);
-  const [manualTxActive, setManualTxActive] = useState<boolean>(false);
   const [activeContext, setActiveContext] = useState<string>("");
   const [inspectedCell, setInspectedCell] = useState<InspectedCellTarget | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
@@ -252,11 +258,17 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
   const [diffPinnedId, setDiffPinnedId] = useState<string>("");
   const [watchSeconds, setWatchSeconds] = useState<number>(0);
 
+  // Remember last used parameter values & types per tab (P3-03)
+  const paramPresetRef = useRef<{
+    values: Record<string, string>;
+    types: Record<string, SqlParamType>;
+  }>({ values: {}, types: {} });
+
   // Parameterized query prompt state
   const [paramPrompt, setParamPrompt] = useState<{
     params: string[];
     values: Record<string, string>;
-    rawMode: Record<string, boolean>;
+    types: Record<string, SqlParamType>;
     mode: QueryExecutionMode;
     effectiveSql: string;
     sqlToCheck: string;
@@ -593,11 +605,15 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
         const params = extractSqlParameters(sqlToCheck);
         if (params.length > 0) {
           const initialValues: Record<string, string> = {};
-          for (const p of params) initialValues[p] = "";
+          const initialTypes: Record<string, SqlParamType> = {};
+          for (const p of params) {
+            initialValues[p] = paramPresetRef.current.values[p] ?? "";
+            initialTypes[p] = paramPresetRef.current.types[p] ?? "auto";
+          }
           setParamPrompt({
             params,
             values: initialValues,
-            rawMode: {},
+            types: initialTypes,
             mode,
             effectiveSql,
             sqlToCheck,
@@ -768,13 +784,93 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
     updateTabSql(tab.id, formatted);
   };
 
-  const handleExplain = async () => {
+  const handleExplain = async (analyze = false, confirmedProd = false) => {
     const info = editorRef.current?.getSelectionInfo();
     const sql = info?.fullText ?? getTabSql(tab.id);
     const targetSql = info?.hasSelection
       ? info.selectedText
       : findStatementAtCursor(sql, info?.cursorOffset ?? 0, engine)?.sql ?? sql;
     if (!targetSql.trim()) return;
+
+    if (analyze) {
+      if (environment === "prod" && !confirmedProd) {
+        requestDangerConfirm({
+          title: `Run EXPLAIN ANALYZE on Production (${connName})?`,
+          description:
+            "EXPLAIN ANALYZE actually executes the statement on the server to measure real timing and row counts.",
+          connectionId: tab.connectionId,
+          connectionName: connName,
+          connectionColor: accentColor,
+          databaseName: dbName,
+          environment,
+          readOnly,
+          confirmLabel: "Run EXPLAIN ANALYZE",
+          warnings: [
+            {
+              kind: "EXPLAIN_ANALYZE",
+              line: 0,
+              reason:
+                "EXPLAIN ANALYZE executes the query on the server (wrapped in ROLLBACK on PostgreSQL).",
+              statementPreview: targetSql.slice(0, 300),
+              targetObject: null,
+            },
+          ],
+          onConfirm: () => void handleExplain(true, true),
+        });
+        return;
+      }
+      const cleanStmt = targetSql.trim().replace(/;+\s*$/, "");
+      let analyzeSql: string;
+      if (engine === "postgres") {
+        // Wrap in BEGIN ... ROLLBACK so DML in EXPLAIN ANALYZE never persists
+        analyzeSql = `BEGIN;\nEXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${cleanStmt};\nROLLBACK;`;
+      } else if (engine === "mySql") {
+        analyzeSql = `EXPLAIN ANALYZE ${cleanStmt};`;
+      } else {
+        await handleExplain(false);
+        return;
+      }
+      const execId = `explain-analyze-${Date.now()}`;
+      setRunningExecId(execId);
+      try {
+        let collected = "";
+        await api.executeScript(
+          {
+            sessionId: tab.sessionId,
+            executionId: execId,
+            sql: analyzeSql,
+            mode: "all",
+            cursorOffset: 0,
+            maxRowsPerResult: 500,
+            confirmDangerous: confirmedProd,
+          },
+          (evt) => {
+            if (evt.event === "resultSetReady") {
+              const lines = evt.data.result.rows
+                .map((row) => row.map((c) => formatDbValue(c)).join("\t"))
+                .join("\n");
+              if (lines) collected = lines;
+              if (evt.data.result.resultId) {
+                void api.releaseResult(evt.data.result.resultId).catch(() => undefined);
+              }
+            }
+          },
+        );
+        if (collected) {
+          setExplainPlan(collected);
+          setActiveOutputTab("explain");
+          setStatusMessage("EXPLAIN ANALYZE completed");
+        }
+      } catch (err) {
+        setActiveOutputTab("messages");
+        pushMessage({ kind: "error", text: errorText(err) });
+        pushToast({ kind: "error", title: "EXPLAIN ANALYZE failed", detail: errorText(err) });
+      } finally {
+        setRunningExecId(null);
+      }
+      return;
+    }
+
     const execId = `explain-${Date.now()}`;
     setRunningExecId(execId);
     try {
@@ -793,29 +889,39 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
 
   const handleSaveScript = async () => {
     const now = new Date().toISOString();
-    await api.saveScript({
-      id: tab.savedScriptId ?? "",
-      name: scriptName.trim() || tab.title,
-      folder: scriptFolder.trim() || null,
-      connectionId: tab.connectionId,
-      sql: getTabSql(tab.id),
-      createdAt: now,
-      updatedAt: now,
-    });
-    markTabSaved(tab.id);
-    setStatusMessage(`Saved script "${scriptName}"`);
-    pushToast({ kind: "success", title: `Saved script "${scriptName}"` });
-    if (sideDrawer === "scripts") {
-      setSavedScripts(await api.listSavedScripts().catch(() => []));
+    const resolvedName = scriptName.trim() || tab.title;
+    try {
+      const saved = await api.saveScript({
+        id: tab.savedScriptId ?? "",
+        name: resolvedName,
+        folder: scriptFolder.trim() || null,
+        connectionId: tab.connectionId,
+        sql: getTabSql(tab.id),
+        createdAt: now,
+        updatedAt: now,
+      });
+      useWorkspaceStore.getState().updateTabMeta(tab.id, {
+        savedScriptId: saved.id,
+        title: saved.name,
+      });
+      markTabSaved(tab.id);
+      setStatusMessage(`Saved script "${saved.name}"`);
+      pushToast({ kind: "success", title: `Saved script "${saved.name}"` });
+      if (sideDrawer === "scripts") {
+        setSavedScripts(await api.listSavedScripts().catch(() => []));
+      }
+    } catch (err) {
+      pushToast({
+        kind: "error",
+        title: "Failed to save script",
+        detail: errorText(err),
+      });
     }
   };
 
   const handleOpenSqlFile = async () => {
-    const chosen = await openDialog({
-      multiple: false,
-      filters: [{ name: "SQL Scripts", extensions: ["sql", "txt"] }],
-    });
-    if (typeof chosen !== "string") return;
+    const chosen = await api.pickOpenFile("SQL Scripts", ["sql", "txt"]);
+    if (!chosen) return;
     try {
       const content = await api.readTextFile(chosen);
       updateTabSql(tab.id, content);
@@ -829,10 +935,11 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
 
   const handleSaveSqlToDisk = async () => {
     const defaultFile = `${(scriptName.trim() || tab.title).replace(/[^a-zA-Z0-9._-]+/g, "_")}.sql`;
-    const chosen = await saveDialog({
-      defaultPath: defaultFile.endsWith(".sql.sql") ? defaultFile.slice(0, -4) : defaultFile,
-      filters: [{ name: "SQL Script", extensions: ["sql"] }],
-    });
+    const chosen = await api.pickSaveFile(
+      defaultFile.endsWith(".sql.sql") ? defaultFile.slice(0, -4) : defaultFile,
+      "SQL Script",
+      ["sql"],
+    );
     if (!chosen) return;
     try {
       await api.writeExportFile(chosen, getTabSql(tab.id), false);
@@ -863,49 +970,74 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
     setStatusMessage(`Active ${kind} switched to ${target}`);
   };
 
-  const handleBeginManualTx = async () => {
-    const beginSql = engine === "mssql" ? "BEGIN TRANSACTION;" : "BEGIN;";
-    await runDirect("all", beginSql, 0, true);
-    setManualTxActive(true);
-  };
-
-  const handleEndManualTx = async (action: "COMMIT" | "ROLLBACK") => {
-    await runDirect("all", `${action};`, 0, true);
-    setManualTxActive(false);
+  const loadAllRowsFromResultStore = async (rs: ResultSetView, idx: number, maxRows = 50_000) => {
+    if (!rs.resultId) return rs.rows;
+    const total = Math.min(rs.totalRows ?? rs.rows.length, maxRows);
+    if (rs.rows.length >= total) return rs.rows;
+    const all: DbValue[][] = [...rs.rows];
+    const batchSize = 2000;
+    let offset = all.length;
+    while (offset < total) {
+      const chunk = await api.getResultRows(rs.resultId, offset, Math.min(batchSize, total - offset));
+      if (chunk.rows.length === 0) break;
+      all.push(...chunk.rows);
+      offset += chunk.rows.length;
+    }
+    setResultSets((prev) =>
+      prev.map((item, i) => (i === idx ? { ...item, rows: all } : item)),
+    );
+    return all;
   };
 
   const handleExportResultSetDirect = async (rs: ResultSetView, idx: number, fmt: "csv" | "json" | "sqlInsert") => {
     const ext = fmt === "sqlInsert" ? "sql" : fmt;
-    const chosen = await saveDialog({
-      defaultPath: `query_result_${idx + 1}.${ext}`,
-      filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
-    });
+    const chosen = await api.pickSaveFile(
+      `query_result_${idx + 1}.${ext}`,
+      ext.toUpperCase(),
+      [ext],
+    );
     if (!chosen) return;
     try {
-      const colIndices = rs.columns.map((_, i) => i);
-      const content = formatGridSelection(
-        `result_${idx + 1}`,
-        rs.columns,
-        rs.rows,
-        colIndices,
-        fmt,
-        engine,
-      );
+      let content: string;
+      let exportedCount = rs.rows.length;
+      if (rs.resultId && (rs.totalRows ?? rs.rows.length) > rs.rows.length && rs.columns.length > 0) {
+        const total = rs.totalRows ?? rs.rows.length;
+        const copyFmt = fmt === "sqlInsert" ? "sqlInsert" : fmt;
+        content = await api.copyResultRange(
+          rs.resultId,
+          [
+            {
+              r1: 0,
+              c1: 0,
+              r2: total - 1,
+              c2: rs.columns.length - 1,
+            },
+          ],
+          copyFmt,
+          `result_${idx + 1}`,
+        );
+        exportedCount = total;
+      } else {
+        const colIndices = rs.columns.map((_, i) => i);
+        content = formatGridSelection(
+          `result_${idx + 1}`,
+          rs.columns,
+          rs.rows,
+          colIndices,
+          fmt,
+          engine,
+        );
+      }
       await api.writeExportFile(chosen, content, false);
       pushToast({
         kind: "success",
-        title: `Exported Result ${idx + 1} (${rs.rows.length} rows)`,
+        title: `Exported Result ${idx + 1} (${exportedCount.toLocaleString()} rows)`,
         detail: chosen,
       });
     } catch (err) {
       pushToast({ kind: "error", title: "Export failed", detail: errorText(err) });
     }
   };
-
-  const explainNodes = useMemo(
-    () => (explainPlan ? parseExplainPlan(explainPlan) : []),
-    [explainPlan],
-  );
 
   const filteredSavedScripts = useMemo(() => {
     const needle = scriptSearch.trim().toLowerCase();
@@ -1019,12 +1151,13 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
     }
   };
   useEffect(() => {
-    if (watchSeconds <= 0) return;
+    if (watchSeconds <= 0 || !isActive) return;
     const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       watchRunRef.current();
     }, watchSeconds * 1000);
     return () => clearInterval(id);
-  }, [watchSeconds]);
+  }, [watchSeconds, isActive]);
 
   const handlePinResultSet = (rs: ResultSetView, idx: number) => {
     const id = `pin-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
@@ -1102,40 +1235,6 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
             </Button>
           )}
           <TransactionControls sessionId={tab.sessionId} />
-          {!readOnly &&
-            engine !== "oracle" &&
-            engine !== "redis" &&
-            engine !== "mongoDb" && (
-              manualTxActive ? (
-                <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px]">
-                  <span className="font-medium text-amber-600 dark:text-amber-300">TX Open</span>
-                  <button
-                    type="button"
-                    onClick={() => void handleEndManualTx("COMMIT")}
-                    className="inline-flex items-center gap-0.5 rounded px-1 font-semibold text-emerald-600 hover:bg-emerald-500/15 dark:text-emerald-300"
-                  >
-                    <Check className="h-3 w-3" /> Commit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleEndManualTx("ROLLBACK")}
-                    className="inline-flex items-center gap-0.5 rounded px-1 font-semibold text-danger hover:bg-danger/15"
-                  >
-                    <Undo2 className="h-3 w-3" /> Rollback
-                  </button>
-                </span>
-              ) : (
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  disabled={Boolean(runningExecId)}
-                  onClick={() => void handleBeginManualTx()}
-                  title="Start explicit SQL transaction (BEGIN)"
-                >
-                  Begin TX
-                </Button>
-              )
-            )}
 
           {contextOptions.length > 0 && (
             <div className="flex items-center gap-1" title="Switch active schema/database">
@@ -1152,10 +1251,21 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
             </div>
           )}
 
-          <Button variant="ghost" size="xs" onClick={handleExplain} disabled={Boolean(runningExecId)}>
+          <Button variant="ghost" size="xs" onClick={() => void handleExplain(false)} disabled={Boolean(runningExecId)}>
             <Sparkles className="h-3.5 w-3.5" />
             {t("query.explain")}
           </Button>
+          {(engine === "postgres" || engine === "mySql") && (
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => void handleExplain(true)}
+              disabled={Boolean(runningExecId)}
+              title="Run EXPLAIN ANALYZE (executes query for actual timing & row counts)"
+            >
+              Analyze
+            </Button>
+          )}
           <Button variant="ghost" size="xs" onClick={handleFormat}>
             <Wand2 className="h-3.5 w-3.5" />
             {t("query.format")}
@@ -1591,85 +1701,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                         )}
                       </div>
                     ) : activeOutputTab === "explain" ? (
-                      <div className="flex h-full flex-col">
-                        <div className="flex items-center justify-between border-b border-border bg-surface/60 px-3 py-1 text-[11px]">
-                          <span className="text-muted">
-                            {explainNodes.some((n) => n.isWarning)
-                              ? "⚠ Full table / sequential scan detected"
-                              : `${explainNodes.length} plan step(s)`}
-                          </span>
-                          <div className="flex gap-1">
-                            <button
-                              type="button"
-                              onClick={() => setExplainViewMode("visual")}
-                              className={`rounded px-2 py-0.5 font-medium ${
-                                explainViewMode === "visual"
-                                  ? "bg-primary text-primary-foreground"
-                                  : "text-muted hover:bg-surface-muted"
-                              }`}
-                            >
-                              Visual
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setExplainViewMode("raw")}
-                              className={`rounded px-2 py-0.5 font-medium ${
-                                explainViewMode === "raw"
-                                  ? "bg-primary text-primary-foreground"
-                                  : "text-muted hover:bg-surface-muted"
-                              }`}
-                            >
-                              Raw
-                            </button>
-                          </div>
-                        </div>
-                        {explainViewMode === "visual" && explainNodes.length > 0 ? (
-                          <div className="flex-1 space-y-1.5 overflow-auto p-3 text-xs">
-                            {explainNodes.map((node, idx) => (
-                              <div
-                                key={idx}
-                                style={{ marginLeft: `${node.depth * 18}px` }}
-                                className={`rounded border px-2.5 py-1.5 ${
-                                  node.isWarning
-                                    ? "border-amber-500/50 bg-amber-500/10"
-                                    : "border-border bg-surface"
-                                }`}
-                              >
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <span className="font-mono font-medium text-foreground">
-                                    {node.label}
-                                  </span>
-                                  <span className="flex items-center gap-1.5 text-[10px]">
-                                    {node.isWarning && (
-                                      <Badge variant="staging">Full Scan</Badge>
-                                    )}
-                                    {node.cost && (
-                                      <Badge variant="dev">cost {node.cost}</Badge>
-                                    )}
-                                    {node.rows && (
-                                      <Badge variant="default">rows {node.rows}</Badge>
-                                    )}
-                                    {node.actualTime && (
-                                      <Badge variant="success">{node.actualTime}ms</Badge>
-                                    )}
-                                  </span>
-                                </div>
-                                {node.details.length > 0 && (
-                                  <div className="mt-1 space-y-0.5 font-mono text-[10.5px] text-muted">
-                                    {node.details.map((d, di) => (
-                                      <div key={di}>{d}</div>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        ) : (
-                          <pre className="flex-1 overflow-auto p-3 font-mono text-xs text-foreground whitespace-pre-wrap">
-                            {explainPlan}
-                          </pre>
-                        )}
-                      </div>
+                      <ExplainPlanTree planText={explainPlan ?? ""} />
                     ) : activeOutputTab.startsWith("pinned-") ? (
                       (() => {
                         const pinId = activeOutputTab.replace("pinned-", "");
@@ -1700,120 +1732,47 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                         const rs = resultSets[idx];
                         if (!rs) return null;
                         if (resultViewMode === "chart") {
+                          const totalStored = rs.totalRows ?? rs.rows.length;
+                          const isPartial = totalStored > rs.rows.length && Boolean(rs.resultId);
                           return (
-                            <QuickChartView
-                              columns={rs.columns}
-                              rows={rs.rows}
-                              title={`${scriptName || "query"}_result_${idx + 1}`}
-                            />
+                            <div className="flex h-full flex-col">
+                              {isPartial && (
+                                <div className="flex items-center justify-between border-b border-border bg-amber-500/10 px-3 py-1 text-[11px] text-amber-700 dark:text-amber-300">
+                                  <span>
+                                    Showing first {rs.rows.length.toLocaleString()} of{" "}
+                                    {totalStored.toLocaleString()} rows
+                                  </span>
+                                  <Button
+                                    variant="outline"
+                                    size="xs"
+                                    onClick={() => void loadAllRowsFromResultStore(rs, idx, 50_000)}
+                                  >
+                                    Load all rows (up to 50,000)
+                                  </Button>
+                                </div>
+                              )}
+                              <div className="min-h-0 flex-1">
+                                <QuickChartView
+                                  columns={rs.columns}
+                                  rows={rs.rows}
+                                  title={`${scriptName || "query"}_result_${idx + 1}`}
+                                />
+                              </div>
+                            </div>
                           );
                         }
                         if (resultViewMode === "diff" && pinnedResults.length > 0) {
                           const targetPin =
                             pinnedResults.find((p) => p.id === diffPinnedId) ?? pinnedResults[0];
-                          const serializeRow = (r: (typeof rs.rows)[number]) =>
-                            r.map((c) => (c.type === "null" ? "⟨NULL⟩" : formatDbValue(c))).join("\u001f");
-                          const pinMap = new Map<string, number>();
-                          for (const r of targetPin.rows) {
-                            const k = serializeRow(r);
-                            pinMap.set(k, (pinMap.get(k) ?? 0) + 1);
-                          }
-                          const curMap = new Map<string, number>();
-                          for (const r of rs.rows) {
-                            const k = serializeRow(r);
-                            curMap.set(k, (curMap.get(k) ?? 0) + 1);
-                          }
-                          const addedRows: (typeof rs.rows)[number][] = [];
-                          const removedRows: (typeof rs.rows)[number][] = [];
-                          let unchanged = 0;
-                          for (const r of rs.rows) {
-                            const k = serializeRow(r);
-                            const left = pinMap.get(k) ?? 0;
-                            if (left > 0) {
-                              pinMap.set(k, left - 1);
-                              unchanged += 1;
-                            } else {
-                              addedRows.push(r);
-                            }
-                          }
-                          for (const r of targetPin.rows) {
-                            const k = serializeRow(r);
-                            const left = curMap.get(k) ?? 0;
-                            if (left > 0) {
-                              curMap.set(k, left - 1);
-                            } else {
-                              removedRows.push(r);
-                            }
-                          }
                           return (
-                            <div className="flex h-full flex-col text-xs">
-                              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface/60 px-3 py-1.5">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-muted">Comparing Result {idx + 1} vs</span>
-                                  <Select
-                                    size="xs"
-                                    className="w-48"
-                                    value={targetPin.id}
-                                    onValueChange={setDiffPinnedId}
-                                    options={pinnedResults.map((p) => ({
-                                      value: p.id,
-                                      label: `${p.label} (${p.pinnedAt})`,
-                                    }))}
-                                  />
-                                </div>
-                                <div className="flex items-center gap-2">
-                                  <Badge variant="success">+{addedRows.length} Added</Badge>
-                                  <Badge variant="danger">-{removedRows.length} Removed</Badge>
-                                  <Badge variant="default">{unchanged} Same</Badge>
-                                </div>
-                              </div>
-                              <div className="min-h-0 flex-1 overflow-auto">
-                                <table className="w-full border-collapse text-[11px]">
-                                  <thead className="sticky top-0 bg-surface">
-                                    <tr className="border-b border-border text-left text-muted">
-                                      <th className="w-12 px-2 py-1">Diff</th>
-                                      {rs.columns.map((c) => (
-                                        <th key={c.name} className="px-2 py-1 font-medium">
-                                          {c.name}
-                                        </th>
-                                      ))}
-                                    </tr>
-                                  </thead>
-                                  <tbody className="divide-y divide-border/50 font-mono">
-                                    {addedRows.slice(0, 300).map((r, ri) => (
-                                      <tr key={`a-${ri}`} className="bg-emerald-500/10">
-                                        <td className="px-2 py-1 font-bold text-emerald-600">+</td>
-                                        {r.map((cell, ci) => (
-                                          <td key={ci} className="max-w-xs truncate px-2 py-1">
-                                            {cell.type === "null" ? "NULL" : formatDbValue(cell)}
-                                          </td>
-                                        ))}
-                                      </tr>
-                                    ))}
-                                    {removedRows.slice(0, 300).map((r, ri) => (
-                                      <tr key={`r-${ri}`} className="bg-red-500/10">
-                                        <td className="px-2 py-1 font-bold text-danger">-</td>
-                                        {r.map((cell, ci) => (
-                                          <td key={ci} className="max-w-xs truncate px-2 py-1">
-                                            {cell.type === "null" ? "NULL" : formatDbValue(cell)}
-                                          </td>
-                                        ))}
-                                      </tr>
-                                    ))}
-                                    {addedRows.length === 0 && removedRows.length === 0 && (
-                                      <tr>
-                                        <td
-                                          colSpan={rs.columns.length + 1}
-                                          className="px-4 py-6 text-center font-sans text-muted"
-                                        >
-                                          Both result sets are identical ({unchanged} rows).
-                                        </td>
-                                      </tr>
-                                    )}
-                                  </tbody>
-                                </table>
-                              </div>
-                            </div>
+                            <ResultDiffView
+                              resultIndex={idx}
+                              columns={rs.columns}
+                              currentRows={rs.rows}
+                              targetPin={targetPin}
+                              pinnedResults={pinnedResults}
+                              onSelectPin={setDiffPinnedId}
+                            />
                           );
                         }
                         return (
@@ -1874,7 +1833,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                   <AiAssistantDrawer
                     engine={engine}
                     schemaCache={schemaCache}
-                    currentSql={getTabSql(tab.id)}
+                    getCurrentSql={() => getTabSql(tab.id)}
                     explainPlan={explainPlan}
                     lastError={sqlErrors[0]?.message ?? null}
                     onInsertSql={(sql) => editorRef.current?.insertText(sql)}
@@ -2007,7 +1966,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                                 className="mt-1 block w-full text-left"
                                 title="Click to replace editor SQL"
                               >
-                                <pre className="line-clamp-3 font-mono text-[11px] text-foreground">
+                                <pre className="line-clamp-3 text-[11px] text-foreground">
                                   {item.sql}
                                 </pre>
                               </button>
@@ -2056,7 +2015,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                                   </Badge>
                                 )}
                               </div>
-                              <pre className="mt-1 line-clamp-2 font-mono text-[11px] text-muted">
+                              <pre className="mt-1 line-clamp-2 text-[11px] text-muted">
                                 {s.sql}
                               </pre>
                             </button>
@@ -2090,7 +2049,7 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
         </PanelGroup>
       </div>
 
-      {/* Parameterized Query Prompt Modal */}
+      {/* Parameterized Query Prompt Modal (P3-03) */}
       {paramPrompt && (
         <ModalDialog
           open={true}
@@ -2098,14 +2057,49 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
             if (!open) setParamPrompt(null);
           }}
           title="Bind Query Parameters"
-          description="Enter values for detected SQL parameters before executing."
-          className="max-w-md"
+          description="Enter values and types for detected SQL parameters before executing."
+          className="max-w-lg"
         >
-          <div className="space-y-2.5 text-xs">
-            {paramPrompt.params.map((param) => (
+          <form
+            className="space-y-2.5 text-xs"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const p = paramPrompt;
+              // Persist preset values & types for this tab
+              paramPresetRef.current = {
+                values: { ...paramPresetRef.current.values, ...p.values },
+                types: { ...paramPresetRef.current.types, ...p.types },
+              };
+              const boundEffective = substituteSqlParameters(
+                p.effectiveSql,
+                p.values,
+                undefined,
+                p.types,
+              );
+              const boundCheck = substituteSqlParameters(
+                p.sqlToCheck,
+                p.values,
+                undefined,
+                p.types,
+              );
+              setParamPrompt(null);
+              void checkSafetyAndExecute(
+                p.mode === "atCursor" ? "all" : p.mode,
+                p.mode === "atCursor" ? boundCheck : boundEffective,
+                boundCheck,
+                0,
+                true,
+              );
+            }}
+          >
+            {paramPrompt.params.map((param, idx) => (
               <div key={param} className="flex items-center gap-2">
-                <code className="w-24 shrink-0 font-semibold text-primary">{param}</code>
+                <code className="w-24 shrink-0 truncate font-semibold text-primary" title={param}>
+                  {param}
+                </code>
                 <Input
+                  autoFocus={idx === 0}
+                  disabled={paramPrompt.types[param] === "null"}
                   value={paramPrompt.values[param] ?? ""}
                   onChange={(e) =>
                     setParamPrompt((prev) =>
@@ -2114,30 +2108,44 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
                         : null,
                     )
                   }
-                  placeholder="NULL or literal value..."
+                  placeholder={
+                    paramPrompt.types[param] === "null"
+                      ? "NULL"
+                      : "Enter value (leading-zero stays string in Auto)..."
+                  }
                   className="flex-1"
                 />
-                <label className="flex shrink-0 items-center gap-1 text-[10px] text-muted">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(paramPrompt.rawMode[param])}
-                    onChange={(e) =>
-                      setParamPrompt((prev) =>
-                        prev
-                          ? { ...prev, rawMode: { ...prev.rawMode, [param]: e.target.checked } }
-                          : null,
-                      )
-                    }
-                  />
-                  Raw
-                </label>
+                <Select
+                  size="xs"
+                  aria-label={`Type for ${param}`}
+                  className="w-24 shrink-0"
+                  value={paramPrompt.types[param] ?? "auto"}
+                  onValueChange={(v) =>
+                    setParamPrompt((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            types: { ...prev.types, [param]: v as SqlParamType },
+                          }
+                        : null,
+                    )
+                  }
+                  options={[
+                    { value: "auto", label: "Auto" },
+                    { value: "string", label: "String" },
+                    { value: "number", label: "Number" },
+                    { value: "null", label: "NULL" },
+                    { value: "raw", label: "Raw SQL" },
+                  ]}
+                />
               </div>
             ))}
             <div className="flex justify-end gap-2 border-t border-border pt-2">
-              <Button variant="ghost" onClick={() => setParamPrompt(null)}>
+              <Button type="button" variant="ghost" onClick={() => setParamPrompt(null)}>
                 Cancel
               </Button>
               <Button
+                type="button"
                 variant="outline"
                 onClick={() => {
                   const p = paramPrompt;
@@ -2153,35 +2161,176 @@ export function QueryTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean }
               >
                 Run As-Is
               </Button>
-              <Button
-                variant="primary"
-                onClick={() => {
-                  const p = paramPrompt;
-                  const boundEffective = substituteSqlParameters(
-                    p.effectiveSql,
-                    p.values,
-                    p.rawMode,
-                  );
-                  const boundCheck = substituteSqlParameters(
-                    p.sqlToCheck,
-                    p.values,
-                    p.rawMode,
-                  );
-                  setParamPrompt(null);
-                  void checkSafetyAndExecute(
-                    p.mode === "atCursor" ? "all" : p.mode,
-                    p.mode === "atCursor" ? boundCheck : boundEffective,
-                    boundCheck,
-                    0,
-                    true,
-                  );
-                }}
-              >
+              <Button type="submit" variant="primary">
                 <Play className="h-3.5 w-3.5" /> Run With Values
               </Button>
             </div>
-          </div>
+          </form>
         </ModalDialog>
+      )}
+    </div>
+  );
+}
+
+interface DiffEntry {
+  kind: "added" | "removed" | "same";
+  row: DbValue[];
+}
+
+function ResultDiffView({
+  resultIndex,
+  columns,
+  currentRows,
+  targetPin,
+  pinnedResults,
+  onSelectPin,
+}: {
+  resultIndex: number;
+  columns: QueryResult["columns"];
+  currentRows: DbValue[][];
+  targetPin: PinnedResultSet;
+  pinnedResults: PinnedResultSet[];
+  onSelectPin: (id: string) => void;
+}) {
+  const [onlyChanged, setOnlyChanged] = useState(true);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const { entries, addedCount, removedCount, sameCount } = useMemo(() => {
+    const serializeRow = (r: DbValue[]) =>
+      r.map((c) => (c.type === "null" ? "⟨NULL⟩" : formatDbValue(c))).join("\u001f");
+    const pinMap = new Map<string, number>();
+    for (const r of targetPin.rows) {
+      const k = serializeRow(r);
+      pinMap.set(k, (pinMap.get(k) ?? 0) + 1);
+    }
+    const curMap = new Map<string, number>();
+    for (const r of currentRows) {
+      const k = serializeRow(r);
+      curMap.set(k, (curMap.get(k) ?? 0) + 1);
+    }
+    const added: DiffEntry[] = [];
+    const removed: DiffEntry[] = [];
+    const same: DiffEntry[] = [];
+    for (const r of currentRows) {
+      const k = serializeRow(r);
+      const left = pinMap.get(k) ?? 0;
+      if (left > 0) {
+        pinMap.set(k, left - 1);
+        same.push({ kind: "same", row: r });
+      } else {
+        added.push({ kind: "added", row: r });
+      }
+    }
+    for (const r of targetPin.rows) {
+      const k = serializeRow(r);
+      const left = curMap.get(k) ?? 0;
+      if (left > 0) {
+        curMap.set(k, left - 1);
+      } else {
+        removed.push({ kind: "removed", row: r });
+      }
+    }
+    return {
+      entries: onlyChanged ? [...added, ...removed] : [...added, ...removed, ...same],
+      addedCount: added.length,
+      removedCount: removed.length,
+      sameCount: same.length,
+    };
+  }, [currentRows, targetPin, onlyChanged]);
+
+  const virtualizer = useVirtualizer({
+    count: entries.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 26,
+    overscan: 20,
+  });
+
+  return (
+    <div className="flex h-full flex-col text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface/60 px-3 py-1.5">
+        <div className="flex items-center gap-2">
+          <span className="text-muted">Comparing Result {resultIndex + 1} vs</span>
+          <Select
+            size="xs"
+            className="w-48"
+            value={targetPin.id}
+            onValueChange={onSelectPin}
+            options={pinnedResults.map((p) => ({
+              value: p.id,
+              label: `${p.label} (${p.pinnedAt})`,
+            }))}
+          />
+          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted">
+            <input
+              type="checkbox"
+              checked={onlyChanged}
+              onChange={(e) => setOnlyChanged(e.target.checked)}
+            />
+            Only changed rows
+          </label>
+        </div>
+        <div className="flex items-center gap-2">
+          <Badge variant="success">+{addedCount} Added</Badge>
+          <Badge variant="danger">-{removedCount} Removed</Badge>
+          <Badge variant="default">{sameCount} Same</Badge>
+        </div>
+      </div>
+
+      {entries.length === 0 ? (
+        <div className="flex flex-1 items-center justify-center text-muted">
+          Both result sets are identical ({sameCount} rows).
+        </div>
+      ) : (
+        <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto">
+          <div className="sticky top-0 z-10 flex border-b border-border bg-surface text-[11px] font-medium text-muted">
+            <div className="w-12 shrink-0 px-2 py-1">Diff</div>
+            {columns.map((c, ci) => (
+              <div key={`${ci}:${c.name}`} className="w-40 shrink-0 truncate px-2 py-1">
+                {c.name}
+              </div>
+            ))}
+          </div>
+          <div style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}>
+            {virtualizer.getVirtualItems().map((vRow) => {
+              const entry = entries[vRow.index];
+              const bgClass =
+                entry.kind === "added"
+                  ? "bg-emerald-500/10"
+                  : entry.kind === "removed"
+                    ? "bg-red-500/10"
+                    : "";
+              const markClass =
+                entry.kind === "added"
+                  ? "text-emerald-600"
+                  : entry.kind === "removed"
+                    ? "text-danger"
+                    : "text-muted";
+              return (
+                <div
+                  key={vRow.key}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    height: `${vRow.size}px`,
+                    transform: `translateY(${vRow.start}px)`,
+                  }}
+                  className={`flex items-center border-b border-border/50 text-[11px] ${bgClass}`}
+                >
+                  <div className={`w-12 shrink-0 px-2 font-bold ${markClass}`}>
+                    {entry.kind === "added" ? "+" : entry.kind === "removed" ? "-" : "="}
+                  </div>
+                  {entry.row.map((cell, ci) => (
+                    <div key={ci} className="w-40 shrink-0 truncate px-2">
+                      {cell.type === "null" ? "NULL" : formatDbValue(cell)}
+                    </div>
+                  ))}
+                </div>
+              );
+            })}
+          </div>
+        </div>
       )}
     </div>
   );

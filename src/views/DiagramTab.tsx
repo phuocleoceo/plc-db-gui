@@ -1,4 +1,3 @@
-import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { Link2, Loader2, Network, Plus, Save } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AddTablesModal } from "../components/Diagram/AddTablesModal";
@@ -55,10 +54,7 @@ async function saveExportedContent(
   isBase64 = false,
 ): Promise<boolean> {
   try {
-    const chosen = await saveDialog({
-      defaultPath: defaultName,
-      filters: [{ name: extension.toUpperCase(), extensions: [extension] }],
-    });
+    const chosen = await api.pickSaveFile(defaultName, extension.toUpperCase(), [extension]);
     if (!chosen) return false;
     await api.writeExportFile(chosen, content, isBase64);
     return true;
@@ -520,6 +516,16 @@ export function DiagramTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    const isEditableTarget =
+      target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.isContentEditable);
+    if (isEditableTarget) return;
+    if (target && containerRef.current && !containerRef.current.contains(target)) return;
+
     if (e.key === "Escape" && selectedId) {
       e.preventDefault();
       selectTable(tab.id, null);
@@ -799,7 +805,7 @@ export function DiagramTab({ tab, isDark }: { tab: WorkspaceTab; isDark: boolean
           </div>
 
           {fkPreviewSql && (
-            <pre className="max-h-32 overflow-auto rounded border border-border bg-surface p-2 font-mono text-[11px] text-foreground">
+            <pre className="max-h-32 overflow-auto rounded border border-border bg-surface p-2 text-[11px] text-foreground">
               {fkPreviewSql}
             </pre>
           )}

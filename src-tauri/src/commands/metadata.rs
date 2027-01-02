@@ -2,8 +2,8 @@ use crate::state::AppState;
 use futures::StreamExt;
 use plc_db_core::{
     CachedColumnMeta, CachedTableMeta, DatabaseInfo, ErrorPayload, MongoCollectionInfo,
-    RedisKeyDetail, RedisKeyTreeNode, RoutineDef, SchemaCache, SchemaInfo, TableRef,
-    TableStructure, TableSummary, TriggerDef,
+    RedisKeyDetail, RedisKeyTreeNode, RoutineDef, SchemaCache, SchemaInfo, SequenceDef, TableRef,
+    TableStructure, TableSummary, TriggerDef, TypeDef,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -102,6 +102,42 @@ pub async fn list_routines(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn list_sequences(
+    state: State<'_, AppState>,
+    session_id: String,
+    database: Option<String>,
+    schema: Option<String>,
+) -> Result<Vec<SequenceDef>, ErrorPayload> {
+    let session = state
+        .get_meta_session(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?;
+    session
+        .list_sequences(database.as_deref(), schema.as_deref())
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_types(
+    state: State<'_, AppState>,
+    session_id: String,
+    database: Option<String>,
+    schema: Option<String>,
+) -> Result<Vec<TypeDef>, ErrorPayload> {
+    let session = state
+        .get_meta_session(&session_id)
+        .await
+        .map_err(ErrorPayload::from)?;
+    session
+        .list_types(database.as_deref(), schema.as_deref())
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn get_table_structure(
     state: State<'_, AppState>,
     session_id: String,
@@ -163,16 +199,34 @@ pub async fn get_schema_cache(
     database: Option<String>,
     force_refresh: bool,
 ) -> Result<SchemaCache, ErrorPayload> {
-    let (existing, visible) = {
+    let (existing, visible, build_lock) = {
         let guard = state.sessions.read().await;
         let entry = guard.get(&session_id);
         (
             entry.and_then(|e| e.schema_cache.clone()),
             entry.and_then(|e| e.config.visible_schemas.clone()),
+            entry.map(|e| Arc::clone(&e.schema_build_lock)),
         )
     };
     let scope: &[String] = visible.as_deref().unwrap_or_default();
 
+    if !force_refresh {
+        if let Some(cached) = existing {
+            return Ok(cached);
+        }
+    }
+
+    // Deduplicate concurrent schema cache rebuilds across open tabs (P1-04).
+    let _build_guard = match build_lock {
+        Some(ref lock) => Some(lock.lock().await),
+        None => None,
+    };
+
+    // Re-check cache after acquiring the build lock in case a sibling tab just built it.
+    let existing = {
+        let guard = state.sessions.read().await;
+        guard.get(&session_id).and_then(|e| e.schema_cache.clone())
+    };
     if !force_refresh {
         if let Some(cached) = existing {
             return Ok(cached);
@@ -230,15 +284,27 @@ pub async fn get_schema_cache(
                     // one after another: N round trips back to back).
                     let mut partial = false;
                     let mut first_error: Option<String> = None;
+                    let known_schemas: Vec<String> = prev.schemas.clone();
                     let fetched: Vec<(String, plc_db_core::DbResult<TableStructure>)> =
                         futures::stream::iter(changed.into_iter().cloned())
                             .map(|key| {
                                 let session = Arc::clone(&session);
+                                let known_schemas = known_schemas.clone();
                                 async move {
-                                    let (sch, tbl) = match key.split_once('.') {
-                                        Some((s, t)) => (Some(s.to_string()), t.to_string()),
-                                        None => (None, key.clone()),
-                                    };
+                                    // Prefer matching a known schema prefix so table/schema names
+                                    // containing '.' are split unambiguously (P1-04).
+                                    let (sch, tbl) = known_schemas
+                                        .iter()
+                                        .filter_map(|s| {
+                                            key.strip_prefix(s.as_str())
+                                                .and_then(|rest| rest.strip_prefix('.'))
+                                                .map(|t| (Some(s.clone()), t.to_string()))
+                                        })
+                                        .max_by_key(|(s, _)| s.as_ref().map_or(0, String::len))
+                                        .unwrap_or_else(|| match key.split_once('.') {
+                                            Some((s, t)) => (Some(s.to_string()), t.to_string()),
+                                            None => (None, key.clone()),
+                                        });
                                     let res =
                                         session.get_table_structure(sch.as_deref(), &tbl).await;
                                     (key, res)

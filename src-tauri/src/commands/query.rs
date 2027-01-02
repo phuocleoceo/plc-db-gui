@@ -1,4 +1,4 @@
-use super::guard::{check_statements, ensure_writable};
+use super::guard::{check_statements, ensure_destructive_allowed, ensure_writable};
 use crate::state::AppState;
 use chrono::Utc;
 use plc_db_core::{
@@ -131,7 +131,7 @@ pub async fn execute_script(
                         } else {
                             rs.rows.clone()
                         };
-                        let result_id = state
+                        let buffer_res = state
                             .result_store
                             .create_buffer(
                                 request.session_id.clone(),
@@ -141,11 +141,34 @@ pub async fn execute_script(
                                 rs.has_more,
                                 rs.elapsed_ms,
                             )
-                            .await
-                            .ok();
+                            .await;
+                        let result_id = match buffer_res {
+                            Ok(id) => Some(id),
+                            Err(err) => {
+                                tracing::warn!(
+                                    session_id = %request.session_id,
+                                    "Failed to spill/buffer result set ({loaded_count} rows): {err}"
+                                );
+                                let _ = on_event.send(QueryExecutionEvent::Message {
+                                    statement_index: stmt_index,
+                                    text: format!(
+                                        "Warning: could not buffer full result set ({err}); only the first {} rows are shown.",
+                                        initial_rows.len()
+                                    ),
+                                    elapsed_ms: elapsed,
+                                    rows_affected: None,
+                                });
+                                None
+                            }
+                        };
+                        let shown_count = if result_id.is_some() {
+                            loaded_count
+                        } else {
+                            initial_rows.len()
+                        };
                         rs.rows = initial_rows;
-                        rs.total_rows = Some(loaded_count as u64);
-                        rs.total_rows_estimated = rs.has_more;
+                        rs.total_rows = Some(shown_count as u64);
+                        rs.total_rows_estimated = rs.has_more || result_id.is_none();
                         rs.result_id = result_id;
                         let can_load_more = repeatable && rs.has_more && rs.result_id.is_some();
 
@@ -177,6 +200,21 @@ pub async fn execute_script(
                     success: true,
                     error_message: None,
                 });
+
+                // P3-07: Rust-side audit log for write/DDL statements executed in SQL scripts
+                if session.engine().is_sql()
+                    && !plc_db_sql::is_read_only_sql_statement(&span.sql, dialect)
+                {
+                    state
+                        .record_audit_action(
+                            &request.session_id,
+                            "SQL_WRITE",
+                            format!("Executed SQL write/DDL statement on {}", config.name),
+                            &span.sql,
+                            "success",
+                        )
+                        .await;
+                }
             }
             Err(DbError::Cancelled) => {
                 was_cancelled = true;
@@ -554,13 +592,30 @@ pub async fn redis_delete_key(
     state: State<'_, AppState>,
     session_id: String,
     key: String,
+    confirmed_prod: Option<bool>,
 ) -> Result<u64, ErrorPayload> {
-    ensure_writable(&state, &session_id).await?;
+    ensure_destructive_allowed(
+        &state,
+        &session_id,
+        confirmed_prod.unwrap_or(false),
+        "Deleting a Redis key on a Production connection requires confirmation.",
+    )
+    .await?;
     let session = state
         .get_session(&session_id)
         .await
         .map_err(ErrorPayload::from)?;
-    session.redis_delete_key(&key).await.map_err(Into::into)
+    let res = session.redis_delete_key(&key).await;
+    state
+        .record_audit_action(
+            &session_id,
+            "redis_delete_key",
+            format!("DEL {key}"),
+            format!("DEL {key}"),
+            if res.is_ok() { "ok" } else { "error" },
+        )
+        .await;
+    res.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -642,16 +697,32 @@ pub async fn mongo_delete_document(
     database: String,
     collection: String,
     id_json: String,
+    confirmed_prod: Option<bool>,
 ) -> Result<u64, ErrorPayload> {
-    ensure_writable(&state, &session_id).await?;
+    ensure_destructive_allowed(
+        &state,
+        &session_id,
+        confirmed_prod.unwrap_or(false),
+        "Deleting a MongoDB document on a Production connection requires confirmation.",
+    )
+    .await?;
     let session = state
         .get_session(&session_id)
         .await
         .map_err(ErrorPayload::from)?;
-    session
+    let res = session
         .mongo_delete_document(&database, &collection, &id_json)
-        .await
-        .map_err(Into::into)
+        .await;
+    state
+        .record_audit_action(
+            &session_id,
+            "mongo_delete_document",
+            format!("Delete document in {database}.{collection}"),
+            id_json,
+            if res.is_ok() { "ok" } else { "error" },
+        )
+        .await;
+    res.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -661,23 +732,35 @@ pub async fn mongo_run_command(
     session_id: String,
     database: String,
     command_json: String,
+    confirmed_prod: Option<bool>,
 ) -> Result<String, ErrorPayload> {
-    if state
-        .is_session_read_only(&session_id)
-        .await
-        .map_err(ErrorPayload::from)?
-        && !plc_db_sql::is_read_only_mongo_command(&command_json)
-    {
-        return Err(ErrorPayload::from(plc_db_core::DbError::ReadOnly));
+    let is_ro_cmd = plc_db_sql::is_read_only_mongo_command(&command_json);
+    if !is_ro_cmd {
+        ensure_destructive_allowed(
+            &state,
+            &session_id,
+            confirmed_prod.unwrap_or(false),
+            "Running a mutating MongoDB command on a Production connection requires confirmation.",
+        )
+        .await?;
     }
     let session = state
         .get_session(&session_id)
         .await
         .map_err(ErrorPayload::from)?;
-    session
-        .mongo_run_command(&database, &command_json)
-        .await
-        .map_err(Into::into)
+    let res = session.mongo_run_command(&database, &command_json).await;
+    if !is_ro_cmd {
+        state
+            .record_audit_action(
+                &session_id,
+                "mongo_run_command",
+                format!("Run MongoDB command on {database}"),
+                command_json,
+                if res.is_ok() { "ok" } else { "error" },
+            )
+            .await;
+    }
+    res.map_err(Into::into)
 }
 
 #[derive(Debug, Clone, serde::Deserialize, specta::Type)]
@@ -768,21 +851,9 @@ fn build_table_search_predicate(
         let num = numeric_needle?;
         return Some(format!("{q_col} = {num}"));
     }
-    let escaped = needle.replace('\'', "''");
-    let pattern = format!("'%{escaped}%'");
-    match dialect {
-        SqlDialect::Postgres => Some(format!("CAST({q_col} AS TEXT) ILIKE {pattern}")),
-        SqlDialect::MySql => Some(format!(
-            "LOWER(CAST({q_col} AS CHAR)) LIKE LOWER({pattern})"
-        )),
-        SqlDialect::Mssql => Some(format!(
-            "LOWER(CAST({q_col} AS NVARCHAR(MAX))) LIKE LOWER({pattern})"
-        )),
-        SqlDialect::Oracle => Some(format!("LOWER(TO_CHAR({q_col})) LIKE LOWER({pattern})")),
-        SqlDialect::Sqlite | SqlDialect::DuckDb | SqlDialect::ClickHouse => Some(format!(
-            "LOWER(CAST({q_col} AS TEXT)) LIKE LOWER({pattern})"
-        )),
-    }
+    Some(plc_db_sql::build_search_like_predicate(
+        dialect, &q_col, needle,
+    ))
 }
 
 fn format_db_value_short(v: &plc_db_core::DbValue) -> String {

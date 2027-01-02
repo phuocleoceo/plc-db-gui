@@ -2,6 +2,7 @@ import * as ContextMenu from "@radix-ui/react-context-menu";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Activity,
+  Braces,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -20,12 +21,14 @@ import {
   FunctionSquare,
   GitCompare,
   GitCompareArrows,
+  Hash,
   KeyRound,
   Layers,
   Link2,
   ListTree,
   Loader2,
   Network,
+  Package,
   PanelLeftClose,
   Plug,
   PlugZap,
@@ -36,6 +39,7 @@ import {
   Table2,
   Trash2,
   Wand2,
+  Workflow,
   Wrench,
   Zap,
 } from "lucide-react";
@@ -46,10 +50,11 @@ import {
   type ColumnDef,
   type ConnectionConfig,
   type ConnectionFolder,
-  type DatabaseInfo,
   type RoutineDef,
+  type SequenceDef,
   type TableSummary,
   type TriggerDef,
+  type TypeDef,
 } from "../../lib/bindings";
 import { cn } from "../../lib/cn";
 import { errorText } from "../../lib/format";
@@ -69,6 +74,10 @@ import { useTransactionStore } from "../../stores/useTransactionStore";
 import { useUiStore } from "../../stores/useUiStore";
 import { useWorkspaceStore } from "../../stores/useWorkspaceStore";
 import { DIAGRAM_TABLE_MIME, serializeDraggedTable } from "../Diagram/dragData";
+import {
+  DatabasePickerModal,
+  type DatabasePickerTarget,
+} from "../Modals/DatabasePickerModal";
 import { InputPromptModal, type InputPromptConfig } from "../Modals/InputPromptModal";
 import {
   schemaNoun,
@@ -76,6 +85,17 @@ import {
   type SchemaPickerTarget,
 } from "../Modals/SchemaPickerModal";
 import { Badge, Button, Input } from "../ui/primitives";
+
+type SchemaGroupKind =
+  | "tables"
+  | "views"
+  | "materializedViews"
+  | "sequences"
+  | "types"
+  | "triggers"
+  | "functions"
+  | "procedures"
+  | "packages";
 
 type FlatTreeNode =
   | {
@@ -100,30 +120,8 @@ type FlatTreeNode =
       session?: ActiveSessionInfo;
       isConnecting: boolean;
       expanded: boolean;
+      databasePickerInfo: { activeDb: string; count: number } | null;
       schemaCounts: { shown: number; total: number } | null;
-    }
-  | {
-      id: string;
-      parentId: string;
-      kind: "dbGroup";
-      depth: number;
-      label: string;
-      nameLower: string;
-      conn: ConnectionConfig;
-      session: ActiveSessionInfo;
-      expanded: boolean;
-      databases: DatabaseInfo[];
-    }
-  | {
-      id: string;
-      parentId: string;
-      kind: "database";
-      depth: number;
-      label: string;
-      nameLower: string;
-      conn: ConnectionConfig;
-      session: ActiveSessionInfo;
-      database: DatabaseInfo;
     }
   | {
       id: string;
@@ -181,13 +179,37 @@ type FlatTreeNode =
       depth: number;
       label: string;
       nameLower: string;
-      groupKind: "triggers" | "routines";
+      groupKind: SchemaGroupKind;
       conn: ConnectionConfig;
       session: ActiveSessionInfo;
       schemaName: string;
       expanded: boolean;
       loaded: boolean;
       count: number;
+    }
+  | {
+      id: string;
+      parentId: string;
+      kind: "sequence";
+      depth: number;
+      label: string;
+      nameLower: string;
+      conn: ConnectionConfig;
+      session: ActiveSessionInfo;
+      schemaName: string;
+      sequence: SequenceDef;
+    }
+  | {
+      id: string;
+      parentId: string;
+      kind: "customType";
+      depth: number;
+      label: string;
+      nameLower: string;
+      conn: ConnectionConfig;
+      session: ActiveSessionInfo;
+      schemaName: string;
+      customType: TypeDef;
     }
   | {
       id: string;
@@ -246,7 +268,6 @@ export const ObjectTree = React.memo(function ObjectTree() {
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const [expandedConnIds, setExpandedConnIds] = useState<Record<string, boolean>>({});
-  const [expandedDbGroups, setExpandedDbGroups] = useState<Record<string, boolean>>({});
   const [expandedSchemas, setExpandedSchemas] = useState<Record<string, boolean>>({});
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
   const [loadingTableIds, setLoadingTableIds] = useState<Record<string, boolean>>({});
@@ -256,8 +277,18 @@ export const ObjectTree = React.memo(function ObjectTree() {
     buffer: "",
     timer: null,
   });
+  useEffect(
+    () => () => {
+      if (typeAheadRef.current.timer) {
+        clearTimeout(typeAheadRef.current.timer);
+        typeAheadRef.current.timer = null;
+      }
+    },
+    [],
+  );
   const listRef = useRef<HTMLDivElement>(null);
   const [contextNode, setContextNode] = useState<FlatTreeNode | null>(null);
+  const [databasePicker, setDatabasePicker] = useState<DatabasePickerTarget | null>(null);
   const [schemaPicker, setSchemaPicker] = useState<SchemaPickerTarget | null>(null);
   const [inputPrompt, setInputPrompt] = useState<InputPromptConfig | null>(null);
 
@@ -268,7 +299,6 @@ export const ObjectTree = React.memo(function ObjectTree() {
   const connect = useConnectionStore((s) => s.connect);
   const disconnect = useConnectionStore((s) => s.disconnect);
   const reconnectSession = useConnectionStore((s) => s.reconnectSession);
-  const switchSessionDatabase = useConnectionStore((s) => s.switchSessionDatabase);
   const saveConnection = useConnectionStore((s) => s.saveConnection);
   const deleteConnection = useConnectionStore((s) => s.deleteConnection);
   const duplicateConnection = useConnectionStore((s) => s.duplicateConnection);
@@ -281,6 +311,8 @@ export const ObjectTree = React.memo(function ObjectTree() {
   const loadTablesForSchema = useSchemaStore((s) => s.loadTablesForSchema);
   const loadTriggersForSchema = useSchemaStore((s) => s.loadTriggersForSchema);
   const loadRoutinesForSchema = useSchemaStore((s) => s.loadRoutinesForSchema);
+  const loadSequencesForSchema = useSchemaStore((s) => s.loadSequencesForSchema);
+  const loadTypesForSchema = useSchemaStore((s) => s.loadTypesForSchema);
   const loadTableStructureCached = useSchemaStore((s) => s.loadTableStructureCached);
   const clearSchemaSession = useSchemaStore((s) => s.clearSession);
 
@@ -371,45 +403,17 @@ export const ObjectTree = React.memo(function ObjectTree() {
       const connMatches = fuzzyMatchLower(conn.name.toLowerCase(), needle);
 
       const childNodes: FlatTreeNode[] = [];
-      if (session && isExpanded && meta) {
-        // Optional collapsible Databases list for multi-database SQL servers (Postgres, MSSQL, MySQL)
-        const showDbGroup =
-          !isMongo &&
-          conn.engine !== "redis" &&
-          conn.engine !== "sqlite" &&
-          meta.databases.length > 1;
-        if (showDbGroup && !needle) {
-          const dbGroupId = `dbgroup:${session.sessionId}`;
-          const dbGroupOpen = Boolean(expandedDbGroups[dbGroupId]);
-          childNodes.push({
-            id: dbGroupId,
-            parentId: connNodeId,
-            kind: "dbGroup",
-            depth: baseDepth + 1,
-            label: `Databases (${meta.databases.length})`,
-            nameLower: "databases",
-            conn,
-            session,
-            expanded: dbGroupOpen,
-            databases: meta.databases,
-          });
-          if (dbGroupOpen) {
-            for (const db of meta.databases) {
-              childNodes.push({
-                id: `db:${session.sessionId}:${db.name}`,
-                parentId: dbGroupId,
-                kind: "database",
-                depth: baseDepth + 2,
-                label: db.name,
-                nameLower: db.name.toLowerCase(),
-                conn,
-                session,
-                database: db,
-              });
-            }
-          }
-        }
+      const supportsDatabasePicker =
+        Boolean(session && meta) &&
+        (conn.engine === "postgres" || conn.engine === "mssql" || conn.engine === "mySql") &&
+        (meta?.databases.length ?? 0) > 0;
+      const activeDbName =
+        meta?.databases.find((d) => d.isDefault)?.name ??
+        session?.database ??
+        conn.database ??
+        "";
 
+      if (session && isExpanded && meta) {
         const schemaNames =
           totalSchemas > 0 || isMongo ? shownSchemas.map((s) => s.name) : ["default"];
 
@@ -450,17 +454,16 @@ export const ObjectTree = React.memo(function ObjectTree() {
           });
 
           if (schemaOpen || needle) {
-            for (const i of filteredIdx) {
-              const t = allTables[i];
+            const renderTableSubtree = (t: TableSummary, nameLower: string, parentNodeId: string, tableDepth: number) => {
               const tableNodeId = `table:${session.sessionId}:${t.schema ?? ""}:${t.name}`;
               const tableExpanded = Boolean(expandedTables[tableNodeId]);
               childNodes.push({
                 id: tableNodeId,
-                parentId: schemaNodeId,
+                parentId: parentNodeId,
                 kind: "table",
-                depth: baseDepth + 2,
+                depth: tableDepth,
                 label: t.name,
-                nameLower: allNamesLower[i],
+                nameLower,
                 conn,
                 session,
                 schemaName,
@@ -486,7 +489,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
                       id: `col:${tableNodeId}:${col.name}`,
                       parentId: tableNodeId,
                       kind: "column",
-                      depth: baseDepth + 3,
+                      depth: tableDepth + 1,
                       label: col.name,
                       nameLower: col.name.toLowerCase(),
                       column: col,
@@ -500,7 +503,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
                       id: `idx:${tableNodeId}:${idx.name}`,
                       parentId: tableNodeId,
                       kind: "tableSubInfo",
-                      depth: baseDepth + 3,
+                      depth: tableDepth + 1,
                       label: idx.name,
                       nameLower: idx.name.toLowerCase(),
                       subKind: "index",
@@ -512,7 +515,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
                       id: `fk:${tableNodeId}:${fk.name}`,
                       parentId: tableNodeId,
                       kind: "tableSubInfo",
-                      depth: baseDepth + 3,
+                      depth: tableDepth + 1,
                       label: fk.name,
                       nameLower: fk.name.toLowerCase(),
                       subKind: "fk",
@@ -524,7 +527,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
                       id: `tr:${tableNodeId}:${tr.name}`,
                       parentId: tableNodeId,
                       kind: "tableSubInfo",
-                      depth: baseDepth + 3,
+                      depth: tableDepth + 1,
                       label: tr.name,
                       nameLower: tr.name.toLowerCase(),
                       subKind: "trigger",
@@ -533,10 +536,180 @@ export const ObjectTree = React.memo(function ObjectTree() {
                   }
                 }
               }
+            };
+
+            if (isMongo) {
+              for (const i of filteredIdx) {
+                renderTableSubtree(allTables[i], allNamesLower[i], schemaNodeId, baseDepth + 2);
+              }
+            } else {
+              // Group SQL objects into clean collapsible folders:
+              // Tables, Views, Materialized Views, Sequences, Types, Triggers, Functions, Procedures, Packages
+              const tableIndices: number[] = [];
+              const viewIndices: number[] = [];
+              const mviewIndices: number[] = [];
+              for (const i of filteredIdx) {
+                const k = allTables[i].kind;
+                if (k === "materializedView") mviewIndices.push(i);
+                else if (k === "view") viewIndices.push(i);
+                else tableIndices.push(i);
+              }
+
+              const tablesGroupId = `group:tables:${schemaKey}`;
+              const tablesOpen = Boolean(expandedSchemaGroups[tablesGroupId]) || Boolean(needle);
+              childNodes.push({
+                id: tablesGroupId,
+                parentId: schemaNodeId,
+                kind: "schemaGroup",
+                depth: baseDepth + 2,
+                label: "Tables",
+                nameLower: "tables",
+                groupKind: "tables",
+                conn,
+                session,
+                schemaName,
+                expanded: tablesOpen,
+                loaded: tablesLoaded,
+                count: tableIndices.length,
+              });
+              if (tablesOpen) {
+                for (const i of tableIndices) {
+                  renderTableSubtree(allTables[i], allNamesLower[i], tablesGroupId, baseDepth + 3);
+                }
+              }
+
+              const viewsGroupId = `group:views:${schemaKey}`;
+              const viewsOpen = Boolean(expandedSchemaGroups[viewsGroupId]) || (Boolean(needle) && viewIndices.length > 0);
+              if (!needle || viewIndices.length > 0) {
+                childNodes.push({
+                  id: viewsGroupId,
+                  parentId: schemaNodeId,
+                  kind: "schemaGroup",
+                  depth: baseDepth + 2,
+                  label: "Views",
+                  nameLower: "views",
+                  groupKind: "views",
+                  conn,
+                  session,
+                  schemaName,
+                  expanded: viewsOpen,
+                  loaded: tablesLoaded,
+                  count: viewIndices.length,
+                });
+                if (viewsOpen) {
+                  for (const i of viewIndices) {
+                    renderTableSubtree(allTables[i], allNamesLower[i], viewsGroupId, baseDepth + 3);
+                  }
+                }
+              }
+
+              const supportsMViews = conn.engine === "postgres" || conn.engine === "oracle";
+              if ((supportsMViews && !needle) || mviewIndices.length > 0) {
+                const mviewsGroupId = `group:mviews:${schemaKey}`;
+                const mviewsOpen =
+                  Boolean(expandedSchemaGroups[mviewsGroupId]) || (Boolean(needle) && mviewIndices.length > 0);
+                childNodes.push({
+                  id: mviewsGroupId,
+                  parentId: schemaNodeId,
+                  kind: "schemaGroup",
+                  depth: baseDepth + 2,
+                  label: "Materialized Views",
+                  nameLower: "materialized views mviews",
+                  groupKind: "materializedViews",
+                  conn,
+                  session,
+                  schemaName,
+                  expanded: mviewsOpen,
+                  loaded: tablesLoaded,
+                  count: mviewIndices.length,
+                });
+                if (mviewsOpen) {
+                  for (const i of mviewIndices) {
+                    renderTableSubtree(allTables[i], allNamesLower[i], mviewsGroupId, baseDepth + 3);
+                  }
+                }
+              }
             }
 
-            // Triggers & Routines groups under SQL schemas (lazy loaded on expand)
+            // Sequences, Types, Triggers, Functions, Procedures, Packages under SQL schemas (lazy loaded on expand)
             if (!needle && !isMongo && conn.engine !== "redis") {
+              const supportsSequencesAndTypes =
+                conn.engine === "postgres" || conn.engine === "oracle" || conn.engine === "mssql";
+
+              if (supportsSequencesAndTypes) {
+                const seqGroupId = `group:sequences:${schemaKey}`;
+                const seqLoaded = meta.sequencesBySchema?.[schemaName] !== undefined;
+                const sequences = meta.sequencesBySchema?.[schemaName] ?? [];
+                const seqOpen = Boolean(expandedSchemaGroups[seqGroupId]);
+                childNodes.push({
+                  id: seqGroupId,
+                  parentId: schemaNodeId,
+                  kind: "schemaGroup",
+                  depth: baseDepth + 2,
+                  label: "Sequences",
+                  nameLower: "sequences",
+                  groupKind: "sequences",
+                  conn,
+                  session,
+                  schemaName,
+                  expanded: seqOpen,
+                  loaded: seqLoaded,
+                  count: sequences.length,
+                });
+                if (seqOpen && seqLoaded) {
+                  for (const sequence of sequences) {
+                    childNodes.push({
+                      id: `sequence:${schemaKey}:${sequence.name}`,
+                      parentId: seqGroupId,
+                      kind: "sequence",
+                      depth: baseDepth + 3,
+                      label: sequence.name,
+                      nameLower: sequence.name.toLowerCase(),
+                      conn,
+                      session,
+                      schemaName,
+                      sequence,
+                    });
+                  }
+                }
+
+                const typesGroupId = `group:types:${schemaKey}`;
+                const typesLoaded = meta.typesBySchema?.[schemaName] !== undefined;
+                const types = meta.typesBySchema?.[schemaName] ?? [];
+                const typesOpen = Boolean(expandedSchemaGroups[typesGroupId]);
+                childNodes.push({
+                  id: typesGroupId,
+                  parentId: schemaNodeId,
+                  kind: "schemaGroup",
+                  depth: baseDepth + 2,
+                  label: conn.engine === "postgres" ? "Types & Enums" : "Types",
+                  nameLower: "types enums domains",
+                  groupKind: "types",
+                  conn,
+                  session,
+                  schemaName,
+                  expanded: typesOpen,
+                  loaded: typesLoaded,
+                  count: types.length,
+                });
+                if (typesOpen && typesLoaded) {
+                  for (const customType of types) {
+                    childNodes.push({
+                      id: `type:${schemaKey}:${customType.kind}:${customType.name}`,
+                      parentId: typesGroupId,
+                      kind: "customType",
+                      depth: baseDepth + 3,
+                      label: customType.name,
+                      nameLower: customType.name.toLowerCase(),
+                      conn,
+                      session,
+                      schemaName,
+                      customType,
+                    });
+                  }
+                }
+              }
+
               const trGroupId = `group:triggers:${schemaKey}`;
               const trLoaded = meta.triggersBySchema?.[schemaName] !== undefined;
               const triggers = meta.triggersBySchema?.[schemaName] ?? [];
@@ -574,30 +747,36 @@ export const ObjectTree = React.memo(function ObjectTree() {
               }
 
               if (conn.engine !== "sqlite") {
-                const rtGroupId = `group:routines:${schemaKey}`;
                 const rtLoaded = meta.routinesBySchema?.[schemaName] !== undefined;
                 const routines = meta.routinesBySchema?.[schemaName] ?? [];
-                const rtOpen = Boolean(expandedSchemaGroups[rtGroupId]);
+                const functions = routines.filter((r) => r.kind.toUpperCase() === "FUNCTION");
+                const procedures = routines.filter((r) => r.kind.toUpperCase() === "PROCEDURE");
+                const packages = routines.filter((r) =>
+                  r.kind.toUpperCase().startsWith("PACKAGE"),
+                );
+
+                const fnGroupId = `group:functions:${schemaKey}`;
+                const fnOpen = Boolean(expandedSchemaGroups[fnGroupId]);
                 childNodes.push({
-                  id: rtGroupId,
+                  id: fnGroupId,
                   parentId: schemaNodeId,
                   kind: "schemaGroup",
                   depth: baseDepth + 2,
-                  label: "Functions / Procedures",
-                  nameLower: "functions procedures routines",
-                  groupKind: "routines",
+                  label: "Functions",
+                  nameLower: "functions",
+                  groupKind: "functions",
                   conn,
                   session,
                   schemaName,
-                  expanded: rtOpen,
+                  expanded: fnOpen,
                   loaded: rtLoaded,
-                  count: routines.length,
+                  count: functions.length,
                 });
-                if (rtOpen && rtLoaded) {
-                  for (const routine of routines) {
+                if (fnOpen && rtLoaded) {
+                  for (const routine of functions) {
                     childNodes.push({
                       id: `routine:${schemaKey}:${routine.kind}:${routine.name}`,
-                      parentId: rtGroupId,
+                      parentId: fnGroupId,
                       kind: "routine",
                       depth: baseDepth + 3,
                       label: routine.name,
@@ -607,6 +786,76 @@ export const ObjectTree = React.memo(function ObjectTree() {
                       schemaName,
                       routine,
                     });
+                  }
+                }
+
+                const procGroupId = `group:procedures:${schemaKey}`;
+                const procOpen = Boolean(expandedSchemaGroups[procGroupId]);
+                childNodes.push({
+                  id: procGroupId,
+                  parentId: schemaNodeId,
+                  kind: "schemaGroup",
+                  depth: baseDepth + 2,
+                  label: "Procedures",
+                  nameLower: "procedures stored procedures",
+                  groupKind: "procedures",
+                  conn,
+                  session,
+                  schemaName,
+                  expanded: procOpen,
+                  loaded: rtLoaded,
+                  count: procedures.length,
+                });
+                if (procOpen && rtLoaded) {
+                  for (const routine of procedures) {
+                    childNodes.push({
+                      id: `routine:${schemaKey}:${routine.kind}:${routine.name}`,
+                      parentId: procGroupId,
+                      kind: "routine",
+                      depth: baseDepth + 3,
+                      label: routine.name,
+                      nameLower: routine.name.toLowerCase(),
+                      conn,
+                      session,
+                      schemaName,
+                      routine,
+                    });
+                  }
+                }
+
+                if (conn.engine === "oracle") {
+                  const pkgGroupId = `group:packages:${schemaKey}`;
+                  const pkgOpen = Boolean(expandedSchemaGroups[pkgGroupId]);
+                  childNodes.push({
+                    id: pkgGroupId,
+                    parentId: schemaNodeId,
+                    kind: "schemaGroup",
+                    depth: baseDepth + 2,
+                    label: "Packages",
+                    nameLower: "packages",
+                    groupKind: "packages",
+                    conn,
+                    session,
+                    schemaName,
+                    expanded: pkgOpen,
+                    loaded: rtLoaded,
+                    count: packages.length,
+                  });
+                  if (pkgOpen && rtLoaded) {
+                    for (const routine of packages) {
+                      childNodes.push({
+                        id: `routine:${schemaKey}:${routine.kind}:${routine.name}`,
+                        parentId: pkgGroupId,
+                        kind: "routine",
+                        depth: baseDepth + 3,
+                        label: routine.name,
+                        nameLower: routine.name.toLowerCase(),
+                        conn,
+                        session,
+                        schemaName,
+                        routine,
+                      });
+                    }
                   }
                 }
               }
@@ -630,6 +879,9 @@ export const ObjectTree = React.memo(function ObjectTree() {
         session,
         isConnecting,
         expanded: isExpanded,
+        databasePickerInfo: supportsDatabasePicker
+          ? { activeDb: activeDbName, count: meta?.databases.length ?? 0 }
+          : null,
         schemaCounts:
           totalSchemas > 1 || shownSchemas.length < totalSchemas
             ? { shown: shownSchemas.length, total: totalSchemas }
@@ -682,7 +934,6 @@ export const ObjectTree = React.memo(function ObjectTree() {
     connectingIds,
     expandedFolders,
     expandedConnIds,
-    expandedDbGroups,
     expandedSchemas,
     expandedTables,
     loadingTableIds,
@@ -876,7 +1127,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
   const handleToggleSchemaGroup = useCallback(
     (
       groupId: string,
-      groupKind: "triggers" | "routines",
+      groupKind: SchemaGroupKind,
       session: ActiveSessionInfo,
       schemaName: string,
       currentlyOpen: boolean,
@@ -885,18 +1136,51 @@ export const ObjectTree = React.memo(function ObjectTree() {
       if (!currentlyOpen) {
         const effectiveSchema = schemaName === "default" ? null : schemaName;
         const meta = useSchemaStore.getState().bySession[session.sessionId];
-        if (groupKind === "triggers" && !meta?.triggersBySchema?.[schemaName]) {
+        if (
+          (groupKind === "tables" ||
+            groupKind === "views" ||
+            groupKind === "materializedViews") &&
+          meta?.tablesBySchema?.[schemaName] === undefined
+        ) {
+          void loadTablesForSchema(session.sessionId, null, effectiveSchema).catch((err) =>
+            pushToast({ kind: "error", title: "Failed to load tables", detail: errorText(err) }),
+          );
+        } else if (groupKind === "sequences" && meta?.sequencesBySchema?.[schemaName] === undefined) {
+          void loadSequencesForSchema(session.sessionId, null, effectiveSchema).catch((err) =>
+            pushToast({
+              kind: "error",
+              title: "Failed to load sequences",
+              detail: errorText(err),
+            }),
+          );
+        } else if (groupKind === "types" && meta?.typesBySchema?.[schemaName] === undefined) {
+          void loadTypesForSchema(session.sessionId, null, effectiveSchema).catch((err) =>
+            pushToast({ kind: "error", title: "Failed to load types", detail: errorText(err) }),
+          );
+        } else if (groupKind === "triggers" && meta?.triggersBySchema?.[schemaName] === undefined) {
           void loadTriggersForSchema(session.sessionId, null, effectiveSchema).catch((err) =>
             pushToast({ kind: "error", title: "Failed to load triggers", detail: errorText(err) }),
           );
-        } else if (groupKind === "routines" && !meta?.routinesBySchema?.[schemaName]) {
+        } else if (
+          (groupKind === "functions" ||
+            groupKind === "procedures" ||
+            groupKind === "packages") &&
+          meta?.routinesBySchema?.[schemaName] === undefined
+        ) {
           void loadRoutinesForSchema(session.sessionId, null, effectiveSchema).catch((err) =>
             pushToast({ kind: "error", title: "Failed to load routines", detail: errorText(err) }),
           );
         }
       }
     },
-    [loadTriggersForSchema, loadRoutinesForSchema, pushToast],
+    [
+      loadTablesForSchema,
+      loadSequencesForSchema,
+      loadTypesForSchema,
+      loadTriggersForSchema,
+      loadRoutinesForSchema,
+      pushToast,
+    ],
   );
 
   const handleShowDdl = async (
@@ -907,7 +1191,11 @@ export const ObjectTree = React.memo(function ObjectTree() {
     try {
       const ddl = await api.getDdl(
         sessionId,
-        table.kind === "view" || table.kind === "materializedView" ? "view" : "table",
+        table.kind === "materializedView"
+          ? "materializedView"
+          : table.kind === "view"
+            ? "view"
+            : "table",
         table.schema ?? null,
         table.name,
       );
@@ -1000,7 +1288,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
       ],
       onConfirm: () => {
         void api
-          .truncateTable(session.sessionId, t.schema ?? null, t.name)
+          .truncateTable(session.sessionId, t.schema ?? null, t.name, true)
           .then(() => {
             useAuditStore.getState().record({
               connectionName: conn.name,
@@ -1059,10 +1347,11 @@ export const ObjectTree = React.memo(function ObjectTree() {
       ],
       onConfirm: () => {
         const op = isView
-          ? api.dropView(session.sessionId, t.schema ?? null, t.name, isMatView)
-          : api.dropTable(session.sessionId, t.schema ?? null, t.name);
+          ? api.dropView(session.sessionId, t.schema ?? null, t.name, isMatView, true)
+          : api.dropTable(session.sessionId, t.schema ?? null, t.name, true);
         void op
           .then(async () => {
+            useWorkspaceStore.getState().closeTabsForTable(session.sessionId, t.schema ?? null, t.name);
             useAuditStore.getState().record({
               connectionName: conn.name,
               environment: conn.environment,
@@ -1113,8 +1402,8 @@ export const ObjectTree = React.memo(function ObjectTree() {
       ],
       onConfirm: () => {
         const op = isMongo
-          ? api.mongoRunCommand(session.sessionId, schemaName, JSON.stringify({ dropDatabase: 1 }))
-          : api.dropSchema(session.sessionId, schemaName);
+          ? api.mongoRunCommand(session.sessionId, schemaName, JSON.stringify({ dropDatabase: 1 }), true)
+          : api.dropSchema(session.sessionId, schemaName, true);
         void op
           .then(async () => {
             useAuditStore.getState().record({
@@ -1132,49 +1421,6 @@ export const ObjectTree = React.memo(function ObjectTree() {
             pushToast({
               kind: "error",
               title: `Failed to drop ${noun} "${schemaName}"`,
-              detail: errorText(err),
-            }),
-          );
-      },
-    });
-  };
-
-  const confirmDropDatabase = (
-    conn: ConnectionConfig,
-    session: ActiveSessionInfo,
-    dbName: string,
-  ) => {
-    requestDangerConfirm({
-      title: `Drop database "${dbName}"?`,
-      description: `This permanently deletes the entire "${dbName}" database and all of its data.`,
-      connectionId: conn.id,
-      connectionName: conn.name,
-      connectionColor: conn.color,
-      databaseName: dbName,
-      environment: conn.environment,
-      readOnly: conn.readOnly,
-      requireTypeObject: dbName,
-      confirmLabel: "Drop Database",
-      warnings: [
-        {
-          kind: "DROP",
-          line: 0,
-          reason: "DROP DATABASE permanently removes the entire database.",
-          statementPreview: `DROP DATABASE ${quoteIdent(conn.engine, dbName)};`,
-          targetObject: dbName,
-        },
-      ],
-      onConfirm: () => {
-        void api
-          .dropDatabase(session.sessionId, dbName)
-          .then(async () => {
-            await loadSessionMetadata(session.sessionId, true);
-            pushToast({ kind: "success", title: `Dropped database "${dbName}"` });
-          })
-          .catch((err) =>
-            pushToast({
-              kind: "error",
-              title: `Failed to drop database "${dbName}"`,
               detail: errorText(err),
             }),
           );
@@ -1210,8 +1456,9 @@ export const ObjectTree = React.memo(function ObjectTree() {
       ],
       onConfirm: () => {
         void api
-          .mongoRunCommand(session.sessionId, db, JSON.stringify({ drop: t.name }))
+          .mongoRunCommand(session.sessionId, db, JSON.stringify({ drop: t.name }), true)
           .then(async () => {
+            useWorkspaceStore.getState().closeTabsForTable(session.sessionId, db, t.name);
             await loadTablesForSchema(session.sessionId, null, db);
             pushToast({ kind: "success", title: `Dropped collection "${t.name}"` });
           })
@@ -1290,6 +1537,22 @@ export const ObjectTree = React.memo(function ObjectTree() {
           setFocusedId(flatNodes[activeIdx + 1].id);
           virtualizer.scrollToIndex(activeIdx + 1, { align: "auto" });
         }
+      } else if (current.kind === "schemaGroup") {
+        if (!current.expanded) {
+          handleToggleSchemaGroup(
+            current.id,
+            current.groupKind,
+            current.session,
+            current.schemaName,
+            false,
+          );
+        } else if (
+          activeIdx + 1 < flatNodes.length &&
+          flatNodes[activeIdx + 1].parentId === current.id
+        ) {
+          setFocusedId(flatNodes[activeIdx + 1].id);
+          virtualizer.scrollToIndex(activeIdx + 1, { align: "auto" });
+        }
       } else if (current.kind === "table" && current.conn.engine !== "mongoDb") {
         if (!current.expanded) {
           handleToggleTableExpand(current.id, current.session.sessionId, current.table, false);
@@ -1303,6 +1566,8 @@ export const ObjectTree = React.memo(function ObjectTree() {
         setExpandedFolders((p) => ({ ...p, [current.folder.id]: false }));
       } else if (current.kind === "connection" && current.expanded) {
         setExpandedConnIds((p) => ({ ...p, [current.conn.id]: false }));
+      } else if (current.kind === "schemaGroup" && current.expanded) {
+        setExpandedSchemaGroups((p) => ({ ...p, [current.id]: false }));
       } else if (current.kind === "schema" && current.expanded) {
         handleToggleSchema(current.session, current.schemaName, true);
       } else if (current.kind === "table" && current.expanded) {
@@ -1324,6 +1589,14 @@ export const ObjectTree = React.memo(function ObjectTree() {
         void handleConnect(current.conn);
       } else if (current.kind === "schema") {
         handleToggleSchema(current.session, current.schemaName, current.expanded);
+      } else if (current.kind === "schemaGroup") {
+        handleToggleSchemaGroup(
+          current.id,
+          current.groupKind,
+          current.session,
+          current.schemaName,
+          current.expanded,
+        );
       } else if (current.kind === "table") {
         if (isModKey(e) && current.conn.engine !== "mongoDb") {
           openStructureTab({
@@ -1335,6 +1608,68 @@ export const ObjectTree = React.memo(function ObjectTree() {
         } else {
           openTableNode(current.conn, current.session, current.table, false);
         }
+      } else if (current.kind === "trigger") {
+        openQueryTab({
+          sessionId: current.session.sessionId,
+          connectionId: current.conn.id,
+          title: `Trigger: ${current.trigger.name}`,
+          sql:
+            current.trigger.definition ||
+            `-- Trigger ${current.trigger.name} (${current.trigger.timing} ${current.trigger.event}) on ${current.trigger.tableName}`,
+        });
+      } else if (current.kind === "sequence") {
+        void api
+          .getDdl(
+            current.session.sessionId,
+            "sequence",
+            current.sequence.schema ?? (current.schemaName === "default" ? null : current.schemaName),
+            current.sequence.name,
+          )
+          .then((ddl) => {
+            openQueryTab({
+              sessionId: current.session.sessionId,
+              connectionId: current.conn.id,
+              title: `Sequence: ${current.sequence.name}`,
+              sql: ddl || `-- Sequence ${current.sequence.name}`,
+            });
+          })
+          .catch(() => undefined);
+      } else if (current.kind === "customType") {
+        void api
+          .getDdl(
+            current.session.sessionId,
+            "type",
+            current.customType.schema ?? (current.schemaName === "default" ? null : current.schemaName),
+            current.customType.name,
+          )
+          .then((ddl) => {
+            openQueryTab({
+              sessionId: current.session.sessionId,
+              connectionId: current.conn.id,
+              title: `${current.customType.kind}: ${current.customType.name}`,
+              sql:
+                ddl ||
+                `-- ${current.customType.kind} ${current.customType.name}${current.customType.definition ? `: ${current.customType.definition}` : ""}`,
+            });
+          })
+          .catch(() => undefined);
+      } else if (current.kind === "routine") {
+        void api
+          .getDdl(
+            current.session.sessionId,
+            current.routine.kind,
+            current.schemaName === "default" ? null : current.schemaName,
+            current.routine.name,
+          )
+          .then((ddl) => {
+            openQueryTab({
+              sessionId: current.session.sessionId,
+              connectionId: current.conn.id,
+              title: `${current.routine.kind}: ${current.routine.name}`,
+              sql: ddl || `-- Definition unavailable for ${current.routine.name}`,
+            });
+          })
+          .catch(() => undefined);
       }
       return;
     }
@@ -1430,122 +1765,8 @@ export const ObjectTree = React.memo(function ObjectTree() {
       );
     }
 
-    if (node.kind === "dbGroup" || node.kind === "database") {
-      const { conn, session } = node;
-      const canManageDb =
-        !conn.readOnly && (conn.engine === "postgres" || conn.engine === "mySql" || conn.engine === "mssql");
-      return (
-        <>
-          {canManageDb && (
-            <ContextMenu.Item
-              onSelect={() =>
-                setInputPrompt({
-                  title: `Create Database on ${conn.name}`,
-                  label: "Database Name",
-                  placeholder: "my_new_database",
-                  confirmLabel: "Create Database",
-                  onConfirm: async (name) => {
-                    await api.createDatabase(session.sessionId, name);
-                    await loadSessionMetadata(session.sessionId, true);
-                    pushToast({ kind: "success", title: `Created database "${name}"` });
-                  },
-                })
-              }
-              className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
-            >
-              <Plus className="h-3.5 w-3.5 text-primary" />
-              Create Database...
-            </ContextMenu.Item>
-          )}
-          {node.kind === "database" && (
-            <>
-              <ContextMenu.Item
-                onSelect={async () => {
-                  try {
-                    await switchSessionDatabase(session.sessionId, node.database.name);
-                    await loadSessionMetadata(session.sessionId, true);
-                    setStatusMessage(`Switched ${conn.name} to database "${node.database.name}"`);
-                    pushToast({
-                      kind: "success",
-                      title: `Switched to database "${node.database.name}"`,
-                    });
-                  } catch (err) {
-                    pushToast({
-                      kind: "error",
-                      title: `Failed to switch to "${node.database.name}"`,
-                      detail: errorText(err),
-                    });
-                  }
-                }}
-                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
-              >
-                <PlugZap className="h-3.5 w-3.5 text-success" />
-                Switch to &ldquo;{node.database.name}&rdquo; (1-click)
-              </ContextMenu.Item>
-              <ContextMenu.Item
-                onSelect={() => {
-                  const switchSql = buildSwitchContextSql(conn.engine, node.database.name, "database");
-                  openQueryTab({
-                    sessionId: session.sessionId,
-                    connectionId: conn.id,
-                    title: `Query (${node.database.name})`,
-                    sql: switchSql ? `${switchSql}\n` : "",
-                  });
-                }}
-                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
-              >
-                <FileCode2 className="h-3.5 w-3.5 text-primary" />
-                New Query on &ldquo;{node.database.name}&rdquo;
-              </ContextMenu.Item>
-              <ContextMenu.Item
-                onSelect={async () => {
-                  const saved = await saveConnection({
-                    ...conn,
-                    id: "",
-                    name: `${conn.name} / ${node.database.name}`,
-                    database: node.database.name,
-                    password: null,
-                    hasPassword: false,
-                    visibleSchemas: null,
-                  });
-                  pushToast({
-                    kind: "success",
-                    title: `Created connection "${saved.name}"`,
-                    detail: "Re-enter password in Edit Connection if needed, then connect.",
-                  });
-                }}
-                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
-              >
-                <Database className="h-3.5 w-3.5" />
-                Save as Separate Connection
-              </ContextMenu.Item>
-              <ContextMenu.Item
-                onSelect={() => void navigator.clipboard.writeText(node.database.name)}
-                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
-              >
-                <Copy className="h-3.5 w-3.5" />
-                Copy Name
-              </ContextMenu.Item>
-              {canManageDb && !node.database.isDefault && (
-                <>
-                  <ContextMenu.Separator className="my-1 h-px bg-border" />
-                  <ContextMenu.Item
-                    onSelect={() => confirmDropDatabase(conn, session, node.database.name)}
-                    className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-danger hover:bg-danger/10"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    Drop Database...
-                  </ContextMenu.Item>
-                </>
-              )}
-            </>
-          )}
-        </>
-      );
-    }
-
     if (node.kind === "connection") {
-      const { conn, session, schemaCounts } = node;
+      const { conn, session, schemaCounts, databasePickerInfo } = node;
       const isSql = conn.engine !== "mongoDb" && conn.engine !== "redis";
       return (
         <>
@@ -1670,6 +1891,15 @@ export const ObjectTree = React.memo(function ObjectTree() {
                 <RefreshCw className="h-3.5 w-3.5" />
                 Refresh Metadata
               </ContextMenu.Item>
+              {databasePickerInfo && (
+                <ContextMenu.Item
+                  onSelect={() => setDatabasePicker({ conn, session })}
+                  className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-muted"
+                >
+                  <Database className="h-3.5 w-3.5 text-emerald-500" />
+                  Switch Database... ({databasePickerInfo.activeDb || "default"})
+                </ContextMenu.Item>
+              )}
               {schemaCounts && (
                 <ContextMenu.Item
                   onSelect={() => setSchemaPicker({ conn, session })}
@@ -2599,7 +2829,14 @@ export const ObjectTree = React.memo(function ObjectTree() {
                   }
 
                   if (node.kind === "connection") {
-                    const { conn, session, isConnecting, expanded, schemaCounts } = node;
+                    const {
+                      conn,
+                      session,
+                      isConnecting,
+                      expanded,
+                      databasePickerInfo,
+                      schemaCounts,
+                    } = node;
                     return (
                       <div
                         key={node.id}
@@ -2661,6 +2898,20 @@ export const ObjectTree = React.memo(function ObjectTree() {
                             </Badge>
                           </span>
                         </button>
+                        {session && databasePickerInfo && (
+                          <button
+                            type="button"
+                            onClick={() => setDatabasePicker({ conn, session })}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+                            }}
+                            title={`Switch database (current: ${databasePickerInfo.activeDb || "default"} · ${databasePickerInfo.count} databases)`}
+                            aria-label={`Switch database of ${conn.name}`}
+                            className="flex h-full shrink-0 items-center justify-center rounded px-1 text-muted hover:bg-surface-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/50"
+                          >
+                            <Database className="h-3 w-3" />
+                          </button>
+                        )}
                         {session && schemaCounts && (
                           <button
                             type="button"
@@ -2676,73 +2927,6 @@ export const ObjectTree = React.memo(function ObjectTree() {
                             {schemaCounts.shown}/{schemaCounts.total}
                           </button>
                         )}
-                      </div>
-                    );
-                  }
-
-                  if (node.kind === "dbGroup") {
-                    return (
-                      <div
-                        key={node.id}
-                        data-node-index={vItem.index}
-                        role="treeitem"
-                        aria-level={node.depth + 1}
-                        aria-expanded={node.expanded}
-                        style={{
-                          position: "absolute",
-                          top: 0,
-                          left: 0,
-                          width: "100%",
-                          height: vItem.size,
-                          transform: `translateY(${vItem.start}px)`,
-                          paddingLeft: indentPx,
-                        }}
-                      >
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedDbGroups((p) => ({ ...p, [node.id]: !node.expanded }))
-                          }
-                          className="flex h-full w-full items-center gap-1 rounded px-1.5 text-[11px] font-medium text-muted hover:bg-surface-muted hover:text-foreground"
-                        >
-                          {node.expanded ? (
-                            <ChevronDown className="h-3 w-3 shrink-0" />
-                          ) : (
-                            <ChevronRight className="h-3 w-3 shrink-0" />
-                          )}
-                          <Database className="h-3 w-3 shrink-0 text-emerald-500" />
-                          <span className="truncate">{node.label}</span>
-                        </button>
-                      </div>
-                    );
-                  }
-
-                  if (node.kind === "database") {
-                    return (
-                      <div
-                        key={node.id}
-                        data-node-index={vItem.index}
-                        role="treeitem"
-                        aria-level={node.depth + 1}
-                        style={{
-                          position: "absolute",
-                          top: 0,
-                          left: 0,
-                          width: "100%",
-                          height: vItem.size,
-                          transform: `translateY(${vItem.start}px)`,
-                          paddingLeft: indentPx,
-                        }}
-                      >
-                        <div className="flex h-full w-full items-center gap-1.5 rounded px-1.5 text-[11px] text-foreground/85 hover:bg-surface-muted">
-                          <Database className="h-3 w-3 shrink-0 text-muted" />
-                          <span className="truncate">{node.label}</span>
-                          {node.database.isDefault && (
-                            <Badge variant="dev" className="ml-auto text-[9px]">
-                              active
-                            </Badge>
-                          )}
-                        </div>
                       </div>
                     );
                   }
@@ -2880,7 +3064,15 @@ export const ObjectTree = React.memo(function ObjectTree() {
                             setFocusedId(node.id);
                             openTableNode(conn, session, t, false);
                           }}
-                          title={t.comment ? `${t.name} — ${t.comment}` : t.name}
+                          title={
+                            t.isPartitioned
+                              ? `${t.name} — Partitioned Table${t.comment ? ` — ${t.comment}` : ""}`
+                              : t.partitionParent
+                                ? `${t.name} — Partition of ${t.partitionParent}${t.comment ? ` — ${t.comment}` : ""}`
+                                : t.comment
+                                  ? `${t.name} — ${t.comment}`
+                                  : t.name
+                          }
                           className={cn(
                             "flex h-full min-w-0 flex-1 items-center gap-1.5 rounded px-1 text-left text-foreground/90 hover:bg-surface-muted focus-visible:ring-2 focus-visible:ring-primary/50",
                             isFocused && "bg-primary/15 text-foreground font-medium",
@@ -2888,12 +3080,32 @@ export const ObjectTree = React.memo(function ObjectTree() {
                         >
                           {t.kind === "collection" ? (
                             <Folder className="h-3 w-3 shrink-0 text-amber-500" />
-                          ) : t.kind === "view" || t.kind === "materializedView" ? (
-                            <Eye className="h-3 w-3 shrink-0 text-sky-500" />
+                          ) : t.kind === "materializedView" ? (
+                            <Layers className="h-3 w-3 shrink-0 text-teal-500" />
+                          ) : t.kind === "view" ? (
+                            <Eye className="h-3 w-3 shrink-0 text-emerald-500" />
+                          ) : t.isPartitioned ? (
+                            <Layers className="h-3 w-3 shrink-0 text-violet-500" />
                           ) : (
                             <Table2 className="h-3 w-3 shrink-0 text-muted" />
                           )}
                           <span className="truncate">{t.name}</span>
+                          {t.isPartitioned && (
+                            <span
+                              title="Partitioned parent table (open Structure → Partitions to view child partitions)"
+                              className="ml-auto shrink-0 rounded border border-violet-500/40 bg-violet-500/10 px-1 py-0 text-[9px] font-semibold uppercase tracking-wide text-violet-600 dark:text-violet-300"
+                            >
+                              PART
+                            </span>
+                          )}
+                          {!t.isPartitioned && t.partitionParent && (
+                            <span
+                              title={`Child partition of ${t.partitionParent}`}
+                              className="ml-auto max-w-20 shrink-0 truncate rounded border border-amber-500/40 bg-amber-500/10 px-1 py-0 text-[9px] font-medium text-amber-700 dark:text-amber-300"
+                            >
+                              ↳ {t.partitionParent.includes(".") ? t.partitionParent.split(".").pop() : t.partitionParent}
+                            </span>
+                          )}
                           {t.kind === "collection" && t.rowCountEstimate != null && (
                             <span className="ml-auto shrink-0 text-[10px] text-muted">
                               {t.rowCountEstimate.toLocaleString()}
@@ -2933,7 +3145,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
                           )}
                           <span className="truncate">{col.name}</span>
                         </span>
-                        <span className="shrink-0 truncate font-mono text-[10px] text-muted">
+                        <span className="shrink-0 truncate text-[10px] text-muted">
                           {col.dataType}
                         </span>
                       </div>
@@ -3008,8 +3220,22 @@ export const ObjectTree = React.memo(function ObjectTree() {
                           ) : (
                             <ChevronRight className="h-3 w-3 shrink-0" />
                           )}
-                          {node.groupKind === "triggers" ? (
+                          {node.groupKind === "tables" ? (
+                            <Table2 className="h-3 w-3 shrink-0 text-sky-500" />
+                          ) : node.groupKind === "views" ? (
+                            <Eye className="h-3 w-3 shrink-0 text-emerald-500" />
+                          ) : node.groupKind === "materializedViews" ? (
+                            <Layers className="h-3 w-3 shrink-0 text-teal-500" />
+                          ) : node.groupKind === "sequences" ? (
+                            <Hash className="h-3 w-3 shrink-0 text-indigo-500" />
+                          ) : node.groupKind === "types" ? (
+                            <Braces className="h-3 w-3 shrink-0 text-pink-500" />
+                          ) : node.groupKind === "triggers" ? (
                             <Zap className="h-3 w-3 shrink-0 text-amber-500" />
+                          ) : node.groupKind === "procedures" ? (
+                            <Workflow className="h-3 w-3 shrink-0 text-fuchsia-500" />
+                          ) : node.groupKind === "packages" ? (
+                            <Package className="h-3 w-3 shrink-0 text-orange-500" />
                           ) : (
                             <FunctionSquare className="h-3 w-3 shrink-0 text-violet-500" />
                           )}
@@ -3017,6 +3243,114 @@ export const ObjectTree = React.memo(function ObjectTree() {
                           {node.loaded && (
                             <span className="ml-auto text-[10px] opacity-75">{node.count}</span>
                           )}
+                        </button>
+                      </div>
+                    );
+                  }
+
+                  if (node.kind === "sequence") {
+                    const seq = node.sequence;
+                    return (
+                      <div
+                        key={node.id}
+                        role="treeitem"
+                        aria-level={node.depth + 1}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: "100%",
+                          height: vItem.size,
+                          transform: `translateY(${vItem.start}px)`,
+                          paddingLeft: indentPx,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const ddl = await api
+                              .getDdl(
+                                node.session.sessionId,
+                                "sequence",
+                                seq.schema ?? (node.schemaName === "default" ? null : node.schemaName),
+                                seq.name,
+                              )
+                              .catch(
+                                () =>
+                                  `-- Sequence ${seq.name}${seq.startValue ? ` START ${seq.startValue}` : ""}${seq.incrementBy ? ` INCREMENT ${seq.incrementBy}` : ""}`,
+                              );
+                            openQueryTab({
+                              sessionId: node.session.sessionId,
+                              connectionId: node.conn.id,
+                              title: `Sequence: ${seq.name}`,
+                              sql: ddl,
+                            });
+                          }}
+                          title={`Sequence ${seq.name}${seq.lastValue ? ` · last=${seq.lastValue}` : ""}${seq.incrementBy ? ` · inc=${seq.incrementBy}` : ""}`}
+                          className="flex h-full w-full items-center justify-between gap-1 rounded px-1.5 text-left text-[11px] text-foreground/85 hover:bg-surface-muted"
+                        >
+                          <span className="flex min-w-0 items-center gap-1">
+                            <Hash className="h-3 w-3 shrink-0 text-indigo-500" />
+                            <span className="truncate">{seq.name}</span>
+                          </span>
+                          {seq.lastValue != null && (
+                            <span className="shrink-0 text-[10px] text-muted">
+                              #{seq.lastValue}
+                            </span>
+                          )}
+                        </button>
+                      </div>
+                    );
+                  }
+
+                  if (node.kind === "customType") {
+                    const ct = node.customType;
+                    return (
+                      <div
+                        key={node.id}
+                        role="treeitem"
+                        aria-level={node.depth + 1}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: "100%",
+                          height: vItem.size,
+                          transform: `translateY(${vItem.start}px)`,
+                          paddingLeft: indentPx,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const ddl = await api
+                              .getDdl(
+                                node.session.sessionId,
+                                "type",
+                                ct.schema ?? (node.schemaName === "default" ? null : node.schemaName),
+                                ct.name,
+                              )
+                              .catch(
+                                () =>
+                                  `-- ${ct.kind} ${ct.name}${ct.definition ? `\n-- ${ct.definition}` : ""}`,
+                              );
+                            openQueryTab({
+                              sessionId: node.session.sessionId,
+                              connectionId: node.conn.id,
+                              title: `${ct.kind}: ${ct.name}`,
+                              sql: ddl,
+                            });
+                          }}
+                          title={`${ct.kind} ${ct.name}${ct.definition ? `: ${ct.definition}` : ""}`}
+                          className="flex h-full w-full items-center justify-between gap-1 rounded px-1.5 text-left text-[11px] text-foreground/85 hover:bg-surface-muted"
+                        >
+                          <span className="flex min-w-0 items-center gap-1">
+                            <Braces className="h-3 w-3 shrink-0 text-pink-500" />
+                            <span className="truncate">{ct.name}</span>
+                          </span>
+                          <span className="shrink-0 text-[10px] uppercase text-muted">
+                            {ct.kind}
+                          </span>
                         </button>
                       </div>
                     );
@@ -3127,6 +3461,7 @@ export const ObjectTree = React.memo(function ObjectTree() {
         )}
       </div>
 
+      <DatabasePickerModal target={databasePicker} onClose={() => setDatabasePicker(null)} />
       <SchemaPickerModal target={schemaPicker} onClose={() => setSchemaPicker(null)} />
       <InputPromptModal prompt={inputPrompt} onClose={() => setInputPrompt(null)} />
     </div>

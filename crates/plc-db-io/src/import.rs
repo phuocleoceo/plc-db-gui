@@ -53,6 +53,18 @@ pub struct ImportRequest {
     /// All or nothing: a failed or cancelled import leaves the table as it was.
     #[serde(default = "default_true")]
     pub use_transaction: bool,
+    /// Optional CSV delimiter byte (`,`, `;`, `\t`, `|`). Defaults to `,` (P3-09).
+    #[serde(default)]
+    pub delimiter: Option<String>,
+    /// Optional character encoding (`utf-8`, `windows-1252`, `iso-8859-1`, `shift_jis`, etc.).
+    #[serde(default)]
+    pub encoding: Option<String>,
+    /// Whether empty CSV/XLSX cells should become SQL `NULL` (default `true`, P1-02).
+    #[serde(default = "default_true")]
+    pub treat_empty_as_null: bool,
+    /// Optional conflict key columns for Upsert mode (P3-09).
+    #[serde(default)]
+    pub conflict_columns: Vec<String>,
 }
 
 fn default_import_batch() -> usize {
@@ -120,29 +132,48 @@ pub fn preview_import_file(
             }
         }
         ImportFormat::Json => {
-            let raw = std::fs::read_to_string(file_path)?;
-            let val: serde_json::Value = serde_json::from_str(&raw)?;
-            let arr = val
-                .as_array()
-                .ok_or_else(|| DbError::Io("JSON import expects a top-level array".into()))?;
-            let mut keys = BTreeSet::new();
-            for item in arr.iter().take(max_rows) {
-                if let Some(obj) = item.as_object() {
-                    for k in obj.keys() {
-                        keys.insert(k.clone());
+            // P1-02: Stream only the first `max_rows` elements from the top-level JSON array
+            // instead of loading the entire file into RAM.
+            use serde::de::{Deserializer as _, SeqAccess, Visitor};
+            struct PreviewVisitor {
+                max_rows: usize,
+            }
+            impl<'de> Visitor<'de> for PreviewVisitor {
+                type Value = Vec<serde_json::Map<String, serde_json::Value>>;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a top-level JSON array")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::with_capacity(self.max_rows.min(64));
+                    while out.len() < self.max_rows {
+                        match seq.next_element::<serde_json::Value>()? {
+                            Some(serde_json::Value::Object(obj)) => out.push(obj),
+                            Some(_) => continue,
+                            None => break,
+                        }
                     }
+                    Ok(out)
+                }
+            }
+            let file = BufReader::with_capacity(64 * 1024, File::open(file_path)?);
+            let mut de = serde_json::Deserializer::from_reader(file);
+            let objects = de
+                .deserialize_seq(PreviewVisitor { max_rows })
+                .map_err(|e| DbError::Io(format!("JSON import expects a top-level array: {e}")))?;
+            let mut keys = BTreeSet::new();
+            for obj in &objects {
+                for k in obj.keys() {
+                    keys.insert(k.clone());
                 }
             }
             source_columns = keys.into_iter().collect();
-            for item in arr.iter().take(max_rows) {
-                if let Some(obj) = item.as_object() {
-                    sample_rows.push(
-                        source_columns
-                            .iter()
-                            .map(|k| json_val_to_preview(obj.get(k)))
-                            .collect(),
-                    );
-                }
+            for obj in &objects {
+                sample_rows.push(
+                    source_columns
+                        .iter()
+                        .map(|k| json_val_to_preview(obj.get(k)))
+                        .collect(),
+                );
             }
         }
         ImportFormat::Xlsx => {
@@ -209,7 +240,220 @@ struct ReaderConfig {
     path: String,
     format: ImportFormat,
     source_columns: Vec<String>,
+    /// Target column SQL types aligned with `source_columns` for schema-aware coercion (P1-02).
+    target_column_types: Vec<Option<String>>,
     batch_size: usize,
+    delimiter: u8,
+    encoding: Option<String>,
+    treat_empty_as_null: bool,
+}
+
+fn parse_delimiter_byte(raw: Option<&str>) -> u8 {
+    match raw.map(str::trim) {
+        Some(";") => b';',
+        Some("\t") | Some("\\t") | Some("tab") => b'\t',
+        Some("|") => b'|',
+        _ => b',',
+    }
+}
+
+/// Coerces a CSV/XLSX text cell into a schema-appropriate `DbValue` (P1-02).
+fn coerce_text_cell(raw: Option<&str>, data_type: Option<&str>, empty_as_null: bool) -> DbValue {
+    let Some(s) = raw else {
+        return DbValue::Null;
+    };
+    if s.is_empty() {
+        return if empty_as_null {
+            DbValue::Null
+        } else {
+            DbValue::Text(String::new())
+        };
+    }
+    let dt = data_type.unwrap_or("").trim().to_ascii_lowercase();
+    if dt.is_empty() {
+        return DbValue::Text(s.to_string());
+    }
+    let trimmed = s.trim();
+    if dt == "bool" || dt == "boolean" || dt == "bit" || dt == "tinyint(1)" {
+        match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" | "yes" | "y" => return DbValue::Bool(true),
+            "false" | "f" | "0" | "no" | "n" => return DbValue::Bool(false),
+            _ => return DbValue::Text(s.to_string()),
+        }
+    }
+    if dt.contains("bigint")
+        || dt.contains("smallint")
+        || dt.contains("tinyint")
+        || dt.contains("mediumint")
+        || dt.contains("serial")
+        || dt == "int"
+        || dt == "integer"
+        || dt == "int2"
+        || dt == "int4"
+        || dt == "int8"
+        || dt.starts_with("int(")
+    {
+        if trimmed.parse::<i64>().is_ok() {
+            return DbValue::Int64(trimmed.to_string());
+        }
+    } else if dt.contains("float") || dt.contains("double") || dt.contains("real") {
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() {
+                return DbValue::Float64(f);
+            }
+        }
+    } else if dt.contains("numeric")
+        || dt.contains("decimal")
+        || dt.contains("money")
+        || dt == "number"
+    {
+        if trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
+            return DbValue::Decimal(trimmed.to_string());
+        }
+    } else if dt.contains("json") {
+        return DbValue::Json(s.to_string());
+    } else if dt.contains("uuid") || dt == "uniqueidentifier" {
+        return DbValue::Uuid(trimmed.to_string());
+    } else if dt.contains("timestamp") || dt.contains("datetime") {
+        return DbValue::Timestamp(trimmed.to_string());
+    } else if dt == "date" {
+        return DbValue::Date(trimmed.to_string());
+    } else if dt == "time" || dt.starts_with("time(") || dt.starts_with("time ") {
+        return DbValue::Time(trimmed.to_string());
+    }
+    DbValue::Text(s.to_string())
+}
+
+fn open_decoded_text_reader(
+    path: &str,
+    encoding: Option<&str>,
+) -> DbResult<Box<dyn std::io::Read>> {
+    let enc_label = encoding.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(label) = enc_label {
+        if !label.eq_ignore_ascii_case("utf-8") && !label.eq_ignore_ascii_case("utf8") {
+            let enc = encoding_rs::Encoding::for_label(label.as_bytes()).ok_or_else(|| {
+                DbError::InvalidConfig(format!("Unsupported text encoding: {label}"))
+            })?;
+            let raw = std::fs::read(path)?;
+            let (decoded, _, _) = enc.decode(&raw);
+            return Ok(Box::new(std::io::Cursor::new(
+                decoded.into_owned().into_bytes(),
+            )));
+        }
+    }
+    Ok(Box::new(File::open(path)?))
+}
+
+fn build_upsert_sql(
+    schema: Option<&str>,
+    table: &str,
+    columns: &[String],
+    values: &[DbValue],
+    conflict_cols: &[String],
+    dialect: SqlDialect,
+) -> String {
+    let base_insert = build_insert_sql(schema, table, columns, values, dialect);
+    if conflict_cols.is_empty() {
+        return base_insert;
+    }
+    let update_cols: Vec<&String> = columns
+        .iter()
+        .filter(|c| !conflict_cols.iter().any(|k| k.eq_ignore_ascii_case(c)))
+        .collect();
+    match dialect {
+        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::DuckDb => {
+            let keys: Vec<String> = conflict_cols
+                .iter()
+                .map(|c| dialect.quote_ident(c))
+                .collect();
+            if update_cols.is_empty() {
+                format!("{base_insert} ON CONFLICT ({}) DO NOTHING", keys.join(", "))
+            } else {
+                let sets: Vec<String> = update_cols
+                    .iter()
+                    .map(|c| {
+                        let q = dialect.quote_ident(c);
+                        format!("{q} = EXCLUDED.{q}")
+                    })
+                    .collect();
+                format!(
+                    "{base_insert} ON CONFLICT ({}) DO UPDATE SET {}",
+                    keys.join(", "),
+                    sets.join(", ")
+                )
+            }
+        }
+        SqlDialect::MySql => {
+            if update_cols.is_empty() {
+                base_insert.replacen("INSERT INTO", "INSERT IGNORE INTO", 1)
+            } else {
+                let sets: Vec<String> = update_cols
+                    .iter()
+                    .map(|c| {
+                        let q = dialect.quote_ident(c);
+                        format!("{q} = VALUES({q})")
+                    })
+                    .collect();
+                format!("{base_insert} ON DUPLICATE KEY UPDATE {}", sets.join(", "))
+            }
+        }
+        SqlDialect::Mssql | SqlDialect::Oracle => {
+            let target = dialect.quote_table(schema, table);
+            let src_cols: Vec<String> = columns
+                .iter()
+                .zip(values.iter())
+                .map(|(c, v)| {
+                    format!(
+                        "{} AS {}",
+                        dialect.format_literal(v),
+                        dialect.quote_ident(c)
+                    )
+                })
+                .collect();
+            let from_dual = if dialect == SqlDialect::Oracle {
+                " FROM DUAL"
+            } else {
+                ""
+            };
+            let on_clause: Vec<String> = conflict_cols
+                .iter()
+                .map(|c| {
+                    let q = dialect.quote_ident(c);
+                    format!("tgt.{q} = src.{q}")
+                })
+                .collect();
+            let ins_cols: Vec<String> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
+            let ins_vals: Vec<String> = columns
+                .iter()
+                .map(|c| format!("src.{}", dialect.quote_ident(c)))
+                .collect();
+            let matched = if update_cols.is_empty() {
+                String::new()
+            } else {
+                let sets: Vec<String> = update_cols
+                    .iter()
+                    .map(|c| {
+                        let q = dialect.quote_ident(c);
+                        format!("tgt.{q} = src.{q}")
+                    })
+                    .collect();
+                format!(" WHEN MATCHED THEN UPDATE SET {}", sets.join(", "))
+            };
+            let suffix = if dialect == SqlDialect::Mssql {
+                ";"
+            } else {
+                ""
+            };
+            format!(
+                "MERGE INTO {target} tgt USING (SELECT {}{from_dual}) src ON ({}){matched} WHEN NOT MATCHED THEN INSERT ({}) VALUES ({}){suffix}",
+                src_cols.join(", "),
+                on_clause.join(" AND "),
+                ins_cols.join(", "),
+                ins_vals.join(", ")
+            )
+        }
+        _ => base_insert,
+    }
 }
 
 /// Collects rows into batches and ships them to the importer. `push` returns
@@ -256,17 +500,14 @@ fn read_import_file(
         rows: Vec::with_capacity(cfg.batch_size),
         batch_size: cfg.batch_size,
     };
-    let text_cell = |s: Option<&str>| match s {
-        None | Some("") => DbValue::Null,
-        Some(s) => DbValue::Text(s.to_string()),
-    };
 
     match cfg.format {
         ImportFormat::Csv => {
+            let reader = open_decoded_text_reader(&cfg.path, cfg.encoding.as_deref())?;
             let mut rdr = csv::ReaderBuilder::new()
                 .has_headers(true)
-                .from_path(&cfg.path)
-                .map_err(|e| DbError::Io(e.to_string()))?;
+                .delimiter(cfg.delimiter)
+                .from_reader(reader);
             let headers: Vec<String> = rdr
                 .headers()
                 .map_err(|e| DbError::Io(e.to_string()))?
@@ -285,7 +526,11 @@ fn read_import_file(
             {
                 let vals = col_indices
                     .iter()
-                    .map(|idx| text_cell(idx.and_then(|i| rec.get(i))))
+                    .enumerate()
+                    .map(|(i, idx)| {
+                        let dt = cfg.target_column_types.get(i).and_then(|o| o.as_deref());
+                        coerce_text_cell(idx.and_then(|c| rec.get(c)), dt, cfg.treat_empty_as_null)
+                    })
                     .collect();
                 if !out.push(vals, rdr.position().byte()) {
                     return Ok(());
@@ -372,14 +617,17 @@ fn read_import_file(
             for (i, row) in iter.enumerate() {
                 let vals = col_indices
                     .iter()
-                    .map(|idx| match idx.and_then(|i| row.get(i)) {
-                        None => DbValue::Null,
-                        Some(cell) => {
-                            let s = cell.to_string();
-                            if s.is_empty() {
-                                DbValue::Null
-                            } else {
-                                DbValue::Text(s)
+                    .enumerate()
+                    .map(|(col_pos, idx)| {
+                        let dt = cfg
+                            .target_column_types
+                            .get(col_pos)
+                            .and_then(|o| o.as_deref());
+                        match idx.and_then(|i| row.get(i)) {
+                            None => DbValue::Null,
+                            Some(cell) => {
+                                let s = cell.to_string();
+                                coerce_text_cell(Some(&s), dt, cfg.treat_empty_as_null)
                             }
                         }
                     })
@@ -429,8 +677,11 @@ where
         error: None,
     };
 
-    let atomic = request.use_transaction && session.begin_transaction().await?;
+    // Check whether the session was ALREADY in manual-commit mode BEFORE opening
+    // our own import transaction (otherwise multi-engine `begin_transaction()`
+    // would make `manual` true and skip committing the import transaction).
     let manual = session.transaction_state().manual;
+    let atomic = request.use_transaction && session.begin_transaction().await?;
     let mut result = import_rows(&session, request, atomic, &cancel, &mut progress, |p| {
         let mut evt = event(p, IoJobStatus::Running);
         evt.message = Some(format!("Imported {} rows...", p.rows));
@@ -519,6 +770,22 @@ async fn import_rows(
             .await?;
     }
 
+    // Fetch table schema for schema-typed CSV/XLSX cell parsing (P1-02).
+    let type_by_col: std::collections::HashMap<String, String> = session
+        .get_table_structure(schema, table)
+        .await
+        .map(|st| {
+            st.columns
+                .into_iter()
+                .map(|c| (c.name.to_ascii_lowercase(), c.data_type))
+                .collect()
+        })
+        .unwrap_or_default();
+    let target_column_types: Vec<Option<String>> = target_cols
+        .iter()
+        .map(|c| type_by_col.get(&c.to_ascii_lowercase()).cloned())
+        .collect();
+
     // A blocking reader thread parses the file and hands over `batch_size`
     // rows at a time through a small channel, so memory stays at a couple of
     // batches whatever the file size. It stops at its next send once `rx` is gone.
@@ -530,7 +797,11 @@ async fn import_rows(
             .iter()
             .map(|m| m.source_column.clone())
             .collect(),
+        target_column_types,
         batch_size: request.batch_size.clamp(10, 5000),
+        delimiter: parse_delimiter_byte(request.delimiter.as_deref()),
+        encoding: request.encoding.clone(),
+        treat_empty_as_null: request.treat_empty_as_null,
     };
     let reader = tokio::task::spawn_blocking(move || {
         if let Err(e) = read_import_file(&reader_cfg, &tx) {
@@ -538,35 +809,55 @@ async fn import_rows(
         }
     });
 
-    // U-44: Prefer native bulk import (`COPY FROM STDIN` on Postgres, batched multi-row INSERT on MySQL/MSSQL)
+    // U-44 / P3-09: Upsert mode uses dialect-specific MERGE / ON CONFLICT; plain insert prefers native bulk import.
     while let Some(batch) = rx.recv().await {
         let batch = batch?;
         if cancel.is_cancelled() {
             return Err(DbError::Cancelled);
         }
-        let imported = session
-            .bulk_import_rows(
-                schema,
-                table,
-                &target_cols,
-                &batch.rows,
-                request.use_transaction,
-                cancel.clone(),
-            )
-            .await;
-        match imported {
-            Err(DbError::Unsupported { .. }) => {
-                let statements: Vec<String> = batch
-                    .rows
-                    .iter()
-                    .map(|row| build_insert_sql(schema, table, &target_cols, row, dialect))
-                    .collect();
-                session
-                    .execute_transaction(&statements, cancel.clone())
-                    .await?;
-            }
-            other => {
-                other?;
+        if !request.conflict_columns.is_empty() {
+            let statements: Vec<String> = batch
+                .rows
+                .iter()
+                .map(|row| {
+                    build_upsert_sql(
+                        schema,
+                        table,
+                        &target_cols,
+                        row,
+                        &request.conflict_columns,
+                        dialect,
+                    )
+                })
+                .collect();
+            session
+                .execute_transaction(&statements, cancel.clone())
+                .await?;
+        } else {
+            let imported = session
+                .bulk_import_rows(
+                    schema,
+                    table,
+                    &target_cols,
+                    &batch.rows,
+                    request.use_transaction,
+                    cancel.clone(),
+                )
+                .await;
+            match imported {
+                Err(DbError::Unsupported { .. }) => {
+                    let statements: Vec<String> = batch
+                        .rows
+                        .iter()
+                        .map(|row| build_insert_sql(schema, table, &target_cols, row, dialect))
+                        .collect();
+                    session
+                        .execute_transaction(&statements, cancel.clone())
+                        .await?;
+                }
+                other => {
+                    other?;
+                }
             }
         }
         progress.rows += batch.rows.len() as u64;
@@ -596,7 +887,11 @@ mod reader_tests {
             path: path.to_string_lossy().into_owned(),
             format,
             source_columns: vec!["id".into(), "name".into()],
+            target_column_types: vec![],
             batch_size,
+            delimiter: b',',
+            encoding: None,
+            treat_empty_as_null: true,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
         let reader = std::thread::spawn(move || read_import_file(&cfg, &tx).unwrap());
@@ -655,7 +950,11 @@ mod reader_tests {
             path: path.to_string_lossy().into_owned(),
             format: ImportFormat::Json,
             source_columns: vec!["id".into()],
+            target_column_types: vec![],
             batch_size: 10,
+            delimiter: b',',
+            encoding: None,
+            treat_empty_as_null: true,
         };
         let (tx, _rx) = tokio::sync::mpsc::channel(2);
         assert!(read_import_file(&cfg, &tx).is_err());

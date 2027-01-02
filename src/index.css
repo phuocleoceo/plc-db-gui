@@ -13,10 +13,9 @@
   --color-danger: var(--danger);
   --color-warning: var(--warning);
   --color-success: var(--success);
-  /* Single UI font for the whole app (tree, grid, tabs, forms). Monospace is
-     reserved for code surfaces: SQL editor, DDL/JSON previews, Redis console. */
+  /* Single uniform UI font for the entire app (buttons, tabs, tree, grid, editors, previews). */
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --font-mono: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif;
 }
 
 /* WCAG AA >= 4.5:1 contrast tokens for Light & Dark themes (U-30) */
@@ -103,6 +102,17 @@ body,
 }
 
 @layer base {
+  code,
+  kbd,
+  samp,
+  pre,
+  input,
+  textarea,
+  select,
+  button {
+    font-family: inherit;
+  }
+
   button:not(:disabled),
   [role="button"]:not([aria-disabled="true"]),
   [role="tab"]:not([aria-disabled="true"]),

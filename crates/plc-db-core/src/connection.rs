@@ -123,6 +123,9 @@ pub struct SshTunnelConfig {
     /// Secret stored in OS Keychain; not persisted in local SQLite DB.
     #[serde(default)]
     pub passphrase: Option<String>,
+    /// Optional SSH bastion jump host (`user@host[:port]` or `~/.ssh/config` Host alias).
+    #[serde(default)]
+    pub proxy_jump: Option<String>,
 }
 
 impl Default for SshTunnelConfig {
@@ -136,6 +139,7 @@ impl Default for SshTunnelConfig {
             private_key_path: None,
             password: None,
             passphrase: None,
+            proxy_jump: None,
         }
     }
 }
@@ -193,6 +197,19 @@ pub struct ConnectionConfig {
     /// empty): every schema.
     #[serde(default)]
     pub visible_schemas: Option<Vec<String>>,
+    /// Optional TCP connect timeout in seconds (defaults to engine default, e.g. 15s).
+    #[serde(default)]
+    pub connect_timeout_secs: Option<u32>,
+    /// Optional default query timeout in seconds (0 / None = no limit).
+    #[serde(default)]
+    pub query_timeout_secs: Option<u32>,
+    /// Optional TCP keepalive interval in seconds.
+    #[serde(default)]
+    pub keepalive_secs: Option<u32>,
+    /// Runtime-only original remote host preserved for TLS SNI / VerifyFull when
+    /// `host` is rewritten to `127.0.0.1` by an active SSH tunnel.
+    #[serde(skip)]
+    pub tls_server_name: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -213,6 +230,14 @@ impl ConnectionConfig {
 
     pub fn effective_host(&self) -> &str {
         self.host.as_deref().unwrap_or("127.0.0.1")
+    }
+
+    /// Hostname to use for TLS SNI / certificate verification (survives SSH tunnel host rewrite).
+    pub fn effective_tls_host(&self) -> &str {
+        self.tls_server_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.effective_host())
     }
 
     pub fn effective_port(&self) -> u16 {

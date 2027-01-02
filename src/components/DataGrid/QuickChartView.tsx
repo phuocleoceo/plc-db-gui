@@ -1,4 +1,3 @@
-import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { BarChart3, Download, LineChart, PieChart, TrendingUp } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { api, type ColumnMeta, type DbValue } from "../../lib/bindings";
@@ -128,14 +127,34 @@ export function QuickChartView({ columns, rows, title = "chart" }: QuickChartVie
 
   const handleExportSvg = async () => {
     if (!svgRef.current) return;
-    const chosen = await saveDialog({
-      defaultPath: `${title.replace(/[^\w.-]+/g, "_")}.svg`,
-      filters: [{ name: "SVG Image", extensions: ["svg"] }],
-    });
+    const chosen = await api.pickSaveFile(
+      `${title.replace(/[^\w.-]+/g, "_")}.svg`,
+      "SVG Image",
+      ["svg"],
+    );
     if (!chosen) return;
     try {
+      const clone = svgRef.current.cloneNode(true) as SVGSVGElement;
+      const rootStyle = getComputedStyle(document.documentElement);
+      const bg = rootStyle.getPropertyValue("--background").trim() || "#ffffff";
+      const fg = rootStyle.getPropertyValue("--foreground").trim() || "#0f172a";
+      const muted = rootStyle.getPropertyValue("--muted").trim() || "#64748b";
+      const fontFamily =
+        rootStyle.getPropertyValue("--font-sans").trim() ||
+        '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif';
+      clone.setAttribute("style", `background:${bg};color:${fg};font-family:${fontFamily};`);
+      for (const el of clone.querySelectorAll<SVGElement>("[class]")) {
+        const cls = el.getAttribute("class") ?? "";
+        if (cls.includes("fill-muted")) el.setAttribute("fill", muted);
+        else if (cls.includes("fill-foreground")) el.setAttribute("fill", fg);
+      }
+      for (const el of clone.querySelectorAll<SVGElement>("[stroke]")) {
+        const stroke = el.getAttribute("stroke") ?? "";
+        if (stroke === "var(--background)") el.setAttribute("stroke", bg);
+        else if (stroke === "currentColor") el.setAttribute("stroke", fg);
+      }
       const serializer = new XMLSerializer();
-      const markup = serializer.serializeToString(svgRef.current);
+      const markup = serializer.serializeToString(clone);
       await api.writeExportFile(chosen, markup, false);
       pushToast({ kind: "success", title: "Exported chart SVG", detail: chosen });
     } catch (err) {
@@ -217,9 +236,9 @@ export function QuickChartView({ columns, rows, title = "chart" }: QuickChartVie
             />
           </div>
 
-          <div className="flex flex-wrap items-center gap-1">
+          <div className="flex max-h-16 flex-wrap items-center gap-1 overflow-y-auto">
             <span className="text-[11px] text-muted">Y:</span>
-            {numericColNames.slice(0, 6).map((colName, i) => {
+            {numericColNames.map((colName, i) => {
               const active = effectiveY.includes(colName);
               const color = SERIES_COLORS[i % SERIES_COLORS.length];
               return (
@@ -291,7 +310,7 @@ export function QuickChartView({ columns, rows, title = "chart" }: QuickChartVie
           ))}
         </div>
         {hoverInfo && (
-          <span className="font-mono text-foreground">
+          <span className="text-foreground">
             {hoverInfo.label} · {hoverInfo.series}:{" "}
             <strong>{hoverInfo.value.toLocaleString()}</strong>
           </span>

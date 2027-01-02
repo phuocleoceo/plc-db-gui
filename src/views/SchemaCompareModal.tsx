@@ -1,12 +1,27 @@
 import { Copy, FileCode2, GitCompareArrows, Loader2 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Badge, Button, ModalDialog, Select } from "../components/ui/primitives";
 import { api, type TableAlterOp, type TableStructure } from "../lib/bindings";
 import { errorText } from "../lib/format";
+import { quoteTable } from "../lib/sqlHelpers";
 import { useConnectionStore } from "../stores/useConnectionStore";
 import { useSchemaStore } from "../stores/useSchemaStore";
 import { useUiStore } from "../stores/useUiStore";
 import { useWorkspaceStore } from "../stores/useWorkspaceStore";
+
+/** Normalizes SQL type aliases across dialects to avoid false-positive diffs (P3-08). */
+function normalizeSqlType(raw: string): string {
+  const s = raw.trim().toLowerCase().replace(/\s+/g, " ");
+  if (s === "int4" || s === "int") return "integer";
+  if (s === "int8") return "bigint";
+  if (s === "int2") return "smallint";
+  if (s === "bool") return "boolean";
+  if (s === "float8") return "double precision";
+  if (s === "float4") return "real";
+  if (s.startsWith("character varying")) return s.replace("character varying", "varchar");
+  if (s.startsWith("character(")) return s.replace("character(", "char(");
+  return s;
+}
 
 interface TableDiffItem {
   table: string;
@@ -60,8 +75,11 @@ export function SchemaCompareModal() {
   const [diffs, setDiffs] = useState<TableDiffItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const prevOpenRef = useRef(false);
   useEffect(() => {
-    if (!open) return;
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!justOpened) return;
     setError(null);
     setDiffs(null);
     if (sqlSessions.length > 0 && !sourceSessionId) {
@@ -141,20 +159,22 @@ export function SchemaCompareModal() {
       results.push(...missingDiffs);
 
       // 2. Extra in target
+      const targetEngine = activeSessions[targetSessionId]?.engine ?? "postgres";
       for (const t of dstOnlyTables) {
         if (!srcNames.has(t.name)) {
+          const qualified = quoteTable(targetEngine, dstSchemaVal, t.name);
           results.push({
             table: t.name,
             status: "extra_in_target",
             details: ["Exists only in target schema (not dropped automatically)"],
             migrationSql: [
-              `-- Table "${t.name}" exists only in target; review before dropping:\n-- DROP TABLE ${dstSchemaVal ? `"${dstSchemaVal}"."${t.name}"` : `"${t.name}"`}`,
+              `-- Table ${t.name} exists only in target; review before dropping:\n-- DROP TABLE ${qualified}`,
             ],
           });
         }
       }
 
-      // 3. Common tables -> compare columns, PK, indexes, FKs, unique constraints, comments in parallel
+      // 3. Common tables -> deep compare columns, PK, indexes, FKs, unique constraints, triggers, comments
       const common = srcOnlyTables.filter((t) => dstNames.has(t.name));
       const commonDiffs = await mapConcurrent(common, 5, async (t): Promise<TableDiffItem | null> => {
         const [srcSt, dstSt]: [TableStructure, TableStructure] = await Promise.all([
@@ -164,6 +184,7 @@ export function SchemaCompareModal() {
 
         const details: string[] = [];
         const ops: TableAlterOp[] = [];
+        const extraSql: string[] = [];
 
         const srcCols = new Map(srcSt.columns.map((c) => [c.name, c]));
         const dstCols = new Map(dstSt.columns.map((c) => [c.name, c]));
@@ -173,15 +194,28 @@ export function SchemaCompareModal() {
           if (!other) {
             details.push(`+ Add column ${name} (${col.dataType})`);
             ops.push({ op: "addColumn", column: col });
-          } else if (
-            other.dataType.toLowerCase() !== col.dataType.toLowerCase() ||
-            other.nullable !== col.nullable ||
-            (other.defaultValue ?? "") !== (col.defaultValue ?? "")
-          ) {
-            details.push(
-              `~ Alter column ${name}: ${other.dataType}${other.nullable ? "" : " NOT NULL"} → ${col.dataType}${col.nullable ? "" : " NOT NULL"}`,
-            );
-            ops.push({ op: "alterColumn", column: col });
+          } else {
+            const typeDiff = normalizeSqlType(other.dataType) !== normalizeSqlType(col.dataType);
+            const nullDiff = other.nullable !== col.nullable;
+            const defDiff = (other.defaultValue ?? "").trim() !== (col.defaultValue ?? "").trim();
+            const aiDiff = Boolean(other.isAutoIncrement) !== Boolean(col.isAutoIncrement);
+            if (typeDiff || nullDiff || defDiff || aiDiff) {
+              details.push(
+                `~ Alter column ${name}: ${other.dataType}${other.nullable ? "" : " NOT NULL"} → ${col.dataType}${col.nullable ? "" : " NOT NULL"}${aiDiff ? " [auto-inc changed]" : ""}`,
+              );
+              ops.push({ op: "alterColumn", column: col });
+            }
+            const srcColComment = (col.comment ?? "").trim();
+            const dstColComment = (other.comment ?? "").trim();
+            if (srcColComment !== dstColComment) {
+              details.push(`~ Column comment on ${name}: "${dstColComment || "(none)"}" → "${srcColComment || "(none)"}"`);
+              ops.push({
+                op: "setColumnComment",
+                name,
+                comment: srcColComment || null,
+                column: col,
+              });
+            }
           }
         }
         for (const name of dstCols.keys()) {
@@ -207,52 +241,104 @@ export function SchemaCompareModal() {
           }
         }
 
-        const srcIdxNames = new Set(srcSt.indexes.filter((i) => !i.isPrimary).map((i) => i.name));
-        const dstIdxNames = new Set(dstSt.indexes.filter((i) => !i.isPrimary).map((i) => i.name));
-        for (const idx of srcSt.indexes) {
-          if (!idx.isPrimary && !dstIdxNames.has(idx.name)) {
-            details.push(`+ Add index ${idx.name} (${idx.columns.join(", ")})`);
+        // Deep Index diff (checks columns & uniqueness, not just name)
+        const srcIdxMap = new Map(
+          srcSt.indexes.filter((i) => !i.isPrimary).map((i) => [i.name, i]),
+        );
+        const dstIdxMap = new Map(
+          dstSt.indexes.filter((i) => !i.isPrimary).map((i) => [i.name, i]),
+        );
+        for (const [name, idx] of srcIdxMap) {
+          const other = dstIdxMap.get(name);
+          if (!other) {
+            details.push(`+ Add index ${name} (${idx.columns.join(", ")})`);
+            ops.push({ op: "addIndex", index: idx });
+          } else if (
+            other.isUnique !== idx.isUnique ||
+            other.columns.join(",") !== idx.columns.join(",")
+          ) {
+            details.push(
+              `~ Modify index ${name}: (${other.columns.join(", ")}) → (${idx.columns.join(", ")})`,
+            );
+            ops.push({ op: "dropIndex", name });
             ops.push({ op: "addIndex", index: idx });
           }
         }
-        for (const idx of dstSt.indexes) {
-          if (!idx.isPrimary && !srcIdxNames.has(idx.name)) {
-            details.push(`- Drop index ${idx.name}`);
-            ops.push({ op: "dropIndex", name: idx.name });
+        for (const name of dstIdxMap.keys()) {
+          if (!srcIdxMap.has(name)) {
+            details.push(`- Drop index ${name}`);
+            ops.push({ op: "dropIndex", name });
           }
         }
 
-        // Foreign Keys diff
-        const srcFkNames = new Set(srcSt.foreignKeys.map((f) => f.name));
-        const dstFkNames = new Set(dstSt.foreignKeys.map((f) => f.name));
-        for (const fk of srcSt.foreignKeys) {
-          if (!dstFkNames.has(fk.name)) {
+        // Deep Foreign Keys diff (columns, refTable, refColumns, ON DELETE, ON UPDATE)
+        const srcFkMap = new Map(srcSt.foreignKeys.map((f) => [f.name, f]));
+        const dstFkMap = new Map(dstSt.foreignKeys.map((f) => [f.name, f]));
+        const fkSig = (f: TableStructure["foreignKeys"][number]) =>
+          `${f.columns.join(",")}->${f.refTable}(${f.refColumns.join(",")})|del:${(f.onDelete ?? "").toUpperCase()}|upd:${(f.onUpdate ?? "").toUpperCase()}`;
+        for (const [name, fk] of srcFkMap) {
+          const other = dstFkMap.get(name);
+          if (!other) {
             details.push(
-              `+ Add FK ${fk.name} (${fk.columns.join(", ")} → ${fk.refTable}(${fk.refColumns.join(", ")}))`,
+              `+ Add FK ${name} (${fk.columns.join(", ")} → ${fk.refTable}(${fk.refColumns.join(", ")}))`,
             );
+            ops.push({ op: "addForeignKey", fk });
+          } else if (fkSig(other) !== fkSig(fk)) {
+            details.push(`~ Modify FK ${name}: ${fkSig(other)} → ${fkSig(fk)}`);
+            ops.push({ op: "dropForeignKey", name });
             ops.push({ op: "addForeignKey", fk });
           }
         }
-        for (const fk of dstSt.foreignKeys) {
-          if (!srcFkNames.has(fk.name)) {
-            details.push(`- Drop FK ${fk.name}`);
-            ops.push({ op: "dropForeignKey", name: fk.name });
+        for (const name of dstFkMap.keys()) {
+          if (!srcFkMap.has(name)) {
+            details.push(`- Drop FK ${name}`);
+            ops.push({ op: "dropForeignKey", name });
           }
         }
 
         // Unique Constraints diff
-        const srcUqNames = new Set(srcSt.uniqueConstraints.map((u) => u.name));
-        const dstUqNames = new Set(dstSt.uniqueConstraints.map((u) => u.name));
-        for (const uq of srcSt.uniqueConstraints) {
-          if (!dstUqNames.has(uq.name)) {
-            details.push(`+ Add Unique ${uq.name} (${uq.columns.join(", ")})`);
+        const srcUqMap = new Map(srcSt.uniqueConstraints.map((u) => [u.name, u]));
+        const dstUqMap = new Map(dstSt.uniqueConstraints.map((u) => [u.name, u]));
+        for (const [name, uq] of srcUqMap) {
+          const other = dstUqMap.get(name);
+          if (!other) {
+            details.push(`+ Add Unique ${name} (${uq.columns.join(", ")})`);
+            ops.push({ op: "addUniqueConstraint", constraint: uq });
+          } else if (other.columns.join(",") !== uq.columns.join(",")) {
+            details.push(`~ Modify Unique ${name}: (${other.columns.join(", ")}) → (${uq.columns.join(", ")})`);
+            ops.push({ op: "dropUniqueConstraint", name });
             ops.push({ op: "addUniqueConstraint", constraint: uq });
           }
         }
-        for (const uq of dstSt.uniqueConstraints) {
-          if (!srcUqNames.has(uq.name)) {
-            details.push(`- Drop Unique ${uq.name}`);
-            ops.push({ op: "dropUniqueConstraint", name: uq.name });
+        for (const name of dstUqMap.keys()) {
+          if (!srcUqMap.has(name)) {
+            details.push(`- Drop Unique ${name}`);
+            ops.push({ op: "dropUniqueConstraint", name });
+          }
+        }
+
+        // Triggers diff (advisory DDL)
+        const srcTrMap = new Map(srcSt.triggers.map((tr) => [tr.name, tr]));
+        const dstTrMap = new Map(dstSt.triggers.map((tr) => [tr.name, tr]));
+        for (const [name, tr] of srcTrMap) {
+          const other = dstTrMap.get(name);
+          if (!other) {
+            details.push(`+ Missing trigger ${name} (${tr.timing} ${tr.event})`);
+            if (tr.definition) extraSql.push(tr.definition);
+            else extraSql.push(`-- Review and recreate trigger ${name} on ${t.name}`);
+          } else if (
+            other.timing !== tr.timing ||
+            other.event !== tr.event ||
+            (other.definition ?? "").trim() !== (tr.definition ?? "").trim()
+          ) {
+            details.push(`~ Trigger modified: ${name}`);
+            if (tr.definition) extraSql.push(`-- Updated trigger ${name}:\n${tr.definition}`);
+          }
+        }
+        for (const name of dstTrMap.keys()) {
+          if (!srcTrMap.has(name)) {
+            details.push(`- Extra trigger in target: ${name}`);
+            extraSql.push(`-- Review extra trigger in target: ${name} on ${t.name}`);
           }
         }
 
@@ -264,21 +350,55 @@ export function SchemaCompareModal() {
           ops.push({ op: "setTableComment", comment: srcComment || null });
         }
 
-        if (ops.length === 0) return null;
-        const sql = await api.previewAlterTable(targetSessionId, {
-          schema: dstSchemaVal,
-          table: t.name,
-          operations: ops,
-        });
+        if (ops.length === 0 && extraSql.length === 0) return null;
+        const sql =
+          ops.length > 0
+            ? await api.previewAlterTable(targetSessionId, {
+                schema: dstSchemaVal,
+                table: t.name,
+                operations: ops,
+              })
+            : [];
         return {
           table: t.name,
           status: "modified",
           details,
-          migrationSql: sql,
+          migrationSql: [...sql, ...extraSql],
         };
       });
       for (const item of commonDiffs) {
         if (item) results.push(item);
+      }
+
+      // 4. Views diff (P3-08)
+      const srcViews = srcTables.filter((t) => t.kind === "view" || t.kind === "materializedView");
+      const dstViews = dstTables.filter((t) => t.kind === "view" || t.kind === "materializedView");
+      const dstViewNames = new Set(dstViews.map((v) => v.name));
+      const srcViewNames = new Set(srcViews.map((v) => v.name));
+      for (const v of srcViews) {
+        if (!dstViewNames.has(v.name)) {
+          const ddl = await api
+            .getDdl(sourceSessionId, v.kind === "materializedView" ? "materializedView" : "view", srcSchemaVal, v.name)
+            .catch(() => `-- View ${v.name} missing in target`);
+          results.push({
+            table: `${v.name} (view)`,
+            status: "missing_in_target",
+            details: [`Missing ${v.kind} in target`],
+            migrationSql: [ddl],
+          });
+        }
+      }
+      for (const v of dstViews) {
+        if (!srcViewNames.has(v.name)) {
+          results.push({
+            table: `${v.name} (view)`,
+            status: "extra_in_target",
+            details: [`Extra ${v.kind} in target`],
+            migrationSql: [
+              `-- DROP ${v.kind === "materializedView" ? "MATERIALIZED VIEW" : "VIEW"} ${quoteTable(targetEngine, dstSchemaVal, v.name)}`,
+            ],
+          });
+        }
       }
 
       setDiffs(results);
@@ -433,7 +553,7 @@ export function SchemaCompareModal() {
                           : "Modified"}
                     </Badge>
                   </div>
-                  <ul className="mt-1.5 space-y-0.5 font-mono text-[11px] text-muted">
+                  <ul className="mt-1.5 space-y-0.5 text-[11px] text-muted">
                     {item.details.map((line, i) => (
                       <li key={i}>{line}</li>
                     ))}

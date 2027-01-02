@@ -4,15 +4,17 @@ use crate::{
     take_single_cell, tls::build_rustls_config, trim_page_sentinel, CancelWatcher, StructureCache,
 };
 use async_trait::async_trait;
+use base64::Engine as _;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures::{pin_mut, SinkExt, TryStreamExt};
 use plc_db_core::{
     CachedColumnMeta, CachedTableMeta, CellInspectorPayload, CheckedStatement, ColumnDef,
     ColumnMeta, ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo,
     DbDriver, DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
-    HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RoutineDef, RowBatch, RowBatcher,
-    RowLocator, SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind,
-    TableRef, TableStructure, TableSummary, TriggerDef, TruncatedKind,
+    HiddenRowIdKind, IndexDef, PartitionInfo, PartitionParentInfo, PrimaryKeyDef, QueryResult,
+    RoutineDef, RowBatch, RowBatcher, RowLocator, SchemaCache, SchemaInfo, SequenceDef, SslMode,
+    TableCountResult, TableDataRequest, TableKind, TableRef, TableStructure, TableSummary,
+    TransactionState, TriggerDef, TruncatedKind, TypeDef, UniqueConstraintDef,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset,
@@ -104,6 +106,13 @@ impl DbDriver for PostgresDriver {
         let host = config.effective_host().trim();
         pg_cfg.host(if host.is_empty() { "127.0.0.1" } else { host });
         pg_cfg.port(config.effective_port());
+        pg_cfg.connect_timeout(Duration::from_secs(u64::from(
+            config.connect_timeout_secs.unwrap_or(15).clamp(2, 120),
+        )));
+        pg_cfg.keepalives(true);
+        pg_cfg.keepalives_idle(Duration::from_secs(u64::from(
+            config.keepalive_secs.unwrap_or(30).clamp(5, 600),
+        )));
         if let Some(user) = config
             .username
             .as_deref()
@@ -790,15 +799,61 @@ const PG_PK_SQL: &str = "SELECT a.attname, ic.relname \
      WHERE i.indisprimary AND n.nspname = $1 AND c.relname = $2 \
      ORDER BY k.ord";
 
-const PG_COLUMNS_SQL: &str =
-    "SELECT c.column_name, c.data_type, c.is_nullable, c.column_default, c.ordinal_position, \
-            pg_catalog.col_description(cls.oid, a.attnum) \
-     FROM information_schema.columns c \
-     LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema \
-     LEFT JOIN pg_catalog.pg_class cls ON cls.relnamespace = n.oid AND cls.relname = c.table_name \
-     LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = cls.oid AND a.attname = c.column_name \
-     WHERE c.table_schema = $1 AND c.table_name = $2 \
-     ORDER BY c.ordinal_position";
+const PG_COLUMNS_SQL: &str = "SELECT a.attname::text, \
+            pg_catalog.format_type(a.atttypid, a.atttypmod), \
+            CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END, \
+            pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), \
+            a.attnum::int4, \
+            pg_catalog.col_description(c.oid, a.attnum), \
+            a.attidentity::text \
+     FROM pg_catalog.pg_attribute a \
+     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
+     WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
+     ORDER BY a.attnum";
+
+const PG_UNIQUE_SQL: &str = "SELECT con.conname::text, \
+            ARRAY(SELECT a.attname::text \
+                  FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) \
+                  JOIN pg_catalog.pg_attribute a \
+                    ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
+                  ORDER BY k.ord) AS cols \
+     FROM pg_catalog.pg_constraint con \
+     JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE con.contype = 'u' AND n.nspname = $1 AND c.relname = $2 \
+     ORDER BY con.conname";
+
+const PG_TABLE_TRIGGERS_SQL: &str = "SELECT t.tgname::text, \
+            pg_catalog.pg_get_triggerdef(t.oid, true) \
+     FROM pg_catalog.pg_trigger t \
+     JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE NOT t.tgisinternal AND n.nspname = $1 AND c.relname = $2 \
+     ORDER BY t.tgname";
+
+const PG_PARTITIONS_SQL: &str = "SELECT cn.nspname::text, child.relname::text, \
+            pg_catalog.pg_get_expr(child.relpartbound, child.oid), \
+            CASE WHEN child.reltuples >= 0 THEN child.reltuples::bigint END \
+     FROM pg_catalog.pg_inherits i \
+     JOIN pg_catalog.pg_class parent ON parent.oid = i.inhparent \
+     JOIN pg_catalog.pg_namespace pn ON pn.oid = parent.relnamespace \
+     JOIN pg_catalog.pg_class child ON child.oid = i.inhrelid \
+     JOIN pg_catalog.pg_namespace cn ON cn.oid = child.relnamespace \
+     WHERE pn.nspname = $1 AND parent.relname = $2 AND child.relispartition \
+     ORDER BY child.relname";
+
+const PG_PARTITION_PARENT_SQL: &str = "SELECT pn.nspname::text, parent.relname::text, \
+            pg_catalog.pg_get_partkeydef(parent.oid), \
+            pg_catalog.pg_get_expr(child.relpartbound, child.oid) \
+     FROM pg_catalog.pg_inherits i \
+     JOIN pg_catalog.pg_class child ON child.oid = i.inhrelid \
+     JOIN pg_catalog.pg_namespace cn ON cn.oid = child.relnamespace \
+     JOIN pg_catalog.pg_class parent ON parent.oid = i.inhparent \
+     JOIN pg_catalog.pg_namespace pn ON pn.oid = parent.relnamespace \
+     WHERE cn.nspname = $1 AND child.relname = $2 AND child.relispartition \
+     LIMIT 1";
 
 /// One row per FK column pair, straight from `pg_constraint` (the
 /// information_schema version joins `constraint_column_usage`, which is slow on
@@ -837,9 +892,10 @@ const PG_INDEXES_SQL: &str = "SELECT ic.relname, i.indisunique, i.indisprimary, 
      WHERE n.nspname = $1 AND c.relname = $2 \
      ORDER BY ic.relname";
 
-/// Relation kind (`r`, `p`, `v`, `m`, `f`, …) and table comment of the inspected object (U2-01).
+/// Relation kind (`r`, `p`, `v`, `m`, `f`, …), table comment, and partition key def (if partitioned).
 const PG_RELKIND_SQL: &str =
-    "SELECT c.relkind::text, pg_catalog.obj_description(c.oid, 'pg_class') \
+    "SELECT c.relkind::text, pg_catalog.obj_description(c.oid, 'pg_class'), \
+            CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) END \
      FROM pg_catalog.pg_class c \
      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
      WHERE n.nspname = $1 AND c.relname = $2";
@@ -1292,7 +1348,13 @@ impl DbSession for PostgresSession {
                 "SELECT n.nspname, c.relname, c.relkind::text, \
                         CASE WHEN c.relkind IN ('r', 'p', 'm') AND c.reltuples >= 0 \
                              THEN c.reltuples::bigint END, \
-                        obj_description(c.oid, 'pg_class') \
+                        obj_description(c.oid, 'pg_class'), \
+                        (SELECT CASE WHEN pn.nspname = n.nspname THEN p.relname \
+                                     ELSE pn.nspname || '.' || p.relname END \
+                         FROM pg_catalog.pg_inherits i \
+                         JOIN pg_catalog.pg_class p ON p.oid = i.inhparent \
+                         JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace \
+                         WHERE i.inhrelid = c.oid AND c.relispartition LIMIT 1) \
                  FROM pg_catalog.pg_class c \
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                  WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
@@ -1306,12 +1368,15 @@ impl DbSession for PostgresSession {
             .into_iter()
             .map(|r| {
                 let relkind: String = r.get(2);
+                let partition_parent: Option<String> = r.get(5);
                 TableSummary {
                     schema: Some(r.get(0)),
                     name: r.get(1),
                     kind: pg_relkind_to_table_kind(&relkind),
                     row_count_estimate: r.get::<_, Option<i64>>(3).map(|v| v.max(0) as u64),
                     comment: r.get::<_, Option<String>>(4).filter(|c| !c.is_empty()),
+                    is_partitioned: relkind == "p",
+                    partition_parent,
                 }
             })
             .collect())
@@ -1369,6 +1434,108 @@ impl DbSession for PostgresSession {
             .collect())
     }
 
+    async fn list_sequences(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+    ) -> DbResult<Vec<SequenceDef>> {
+        let target_schema = schema.unwrap_or("public");
+        let pg_seq_rows = self
+            .catalog(
+                "SELECT schemaname::text, sequencename::text, data_type::text, \
+                        start_value::text, increment_by::text, last_value::text, cycle \
+                 FROM pg_catalog.pg_sequences \
+                 WHERE schemaname = $1 \
+                 ORDER BY sequencename",
+                &[(&target_schema, PgType::TEXT)],
+            )
+            .await;
+        if let Ok(rows) = pg_seq_rows {
+            return Ok(rows
+                .into_iter()
+                .map(|r| SequenceDef {
+                    schema: Some(r.get(0)),
+                    name: r.get(1),
+                    data_type: r.get(2),
+                    start_value: r.get(3),
+                    increment_by: r.get(4),
+                    last_value: r.get(5),
+                    is_cycle: r.get(6),
+                })
+                .collect());
+        }
+        let rows = self
+            .catalog(
+                "SELECT sequence_schema::text, sequence_name::text, data_type::text, \
+                        start_value::text, increment::text, cycle_option::text \
+                 FROM information_schema.sequences \
+                 WHERE sequence_schema = $1 \
+                 ORDER BY sequence_name",
+                &[(&target_schema, PgType::TEXT)],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let cycle_str: Option<String> = r.get(5);
+                SequenceDef {
+                    schema: Some(r.get(0)),
+                    name: r.get(1),
+                    data_type: r.get(2),
+                    start_value: r.get(3),
+                    increment_by: r.get(4),
+                    last_value: None,
+                    is_cycle: cycle_str.map(|s| s.eq_ignore_ascii_case("YES")),
+                }
+            })
+            .collect())
+    }
+
+    async fn list_types(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+    ) -> DbResult<Vec<TypeDef>> {
+        let target_schema = schema.unwrap_or("public");
+        let rows = self
+            .catalog(
+                "SELECT n.nspname::text, t.typname::text, \
+                        CASE t.typtype \
+                            WHEN 'e' THEN 'ENUM' \
+                            WHEN 'd' THEN 'DOMAIN' \
+                            WHEN 'c' THEN 'COMPOSITE' \
+                            WHEN 'r' THEN 'RANGE' \
+                            ELSE 'TYPE' \
+                        END, \
+                        CASE t.typtype \
+                            WHEN 'e' THEN ( \
+                                SELECT string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder) \
+                                FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid \
+                            ) \
+                            WHEN 'd' THEN pg_catalog.format_type(t.typbasetype, t.typtypmod) \
+                            ELSE NULL \
+                        END \
+                 FROM pg_catalog.pg_type t \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+                 LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid \
+                 WHERE n.nspname = $1 \
+                   AND t.typtype IN ('e', 'd', 'c', 'r') \
+                   AND (t.typtype <> 'c' OR c.relkind = 'c') \
+                 ORDER BY t.typname",
+                &[(&target_schema, PgType::TEXT)],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| TypeDef {
+                schema: Some(r.get(0)),
+                name: r.get(1),
+                kind: r.get(2),
+                definition: r.get(3),
+            })
+            .collect())
+    }
+
     async fn get_table_structure(
         &self,
         schema: Option<&str>,
@@ -1377,18 +1544,28 @@ impl DbSession for PostgresSession {
         let target_schema = schema.unwrap_or("public");
         let name_params: [(&(dyn ToSql + Sync), PgType); 2] =
             [(&target_schema, PgType::NAME), (&table, PgType::NAME)];
-        let text_params: [(&(dyn ToSql + Sync), PgType); 2] =
-            [(&target_schema, PgType::TEXT), (&table, PgType::TEXT)];
 
-        // All five lookups are independent: issue them together so
-        // tokio-postgres pipelines them on the connection (1 RTT total instead
-        // of 5 × prepare + execute).
-        let (pk_rows, col_rows, fk_rows, idx_rows, kind_rows) = tokio::try_join!(
+        // Pipeline independent catalog lookups on the connection.
+        let (
+            pk_rows,
+            col_rows,
+            fk_rows,
+            idx_rows,
+            kind_rows,
+            uq_rows,
+            trig_rows,
+            part_rows,
+            parent_rows,
+        ) = tokio::try_join!(
             self.catalog(PG_PK_SQL, &name_params),
-            self.catalog(PG_COLUMNS_SQL, &text_params),
+            self.catalog(PG_COLUMNS_SQL, &name_params),
             self.catalog(PG_FK_SQL, &name_params),
             self.catalog(PG_INDEXES_SQL, &name_params),
             self.catalog(PG_RELKIND_SQL, &name_params),
+            self.catalog(PG_UNIQUE_SQL, &name_params),
+            self.catalog(PG_TABLE_TRIGGERS_SQL, &name_params),
+            self.catalog(PG_PARTITIONS_SQL, &name_params),
+            self.catalog(PG_PARTITION_PARENT_SQL, &name_params),
         )?;
         // Not found (e.g. a view outside `public` opened without a schema):
         // treated as a view, i.e. read-only, never as an editable table.
@@ -1400,6 +1577,10 @@ impl DbSession for PostgresSession {
             .first()
             .and_then(|r| r.get::<_, Option<String>>(1))
             .filter(|c| !c.is_empty());
+        let partition_strategy: Option<String> = kind_rows
+            .first()
+            .and_then(|r| r.get::<_, Option<String>>(2))
+            .filter(|s| !s.is_empty());
 
         let mut pk_name: Option<String> = None;
         let pk_cols: Vec<String> = pk_rows
@@ -1422,9 +1603,11 @@ impl DbSession for PostgresSession {
                 let ord: i32 = r.get(4);
                 let comment: Option<String> =
                     r.get::<_, Option<String>>(5).filter(|c| !c.is_empty());
-                let is_auto = default_value
-                    .as_deref()
-                    .is_some_and(|d| d.starts_with("nextval("));
+                let identity: String = r.get::<_, Option<String>>(6).unwrap_or_default();
+                let is_auto = matches!(identity.as_str(), "a" | "d")
+                    || default_value
+                        .as_deref()
+                        .is_some_and(|d| d.starts_with("nextval("));
                 ColumnDef {
                     is_primary_key: pk_cols.contains(&name),
                     name,
@@ -1495,6 +1678,44 @@ impl DbSession for PostgresSession {
         let hidden_row_id =
             matches!(relkind.as_str(), "r" | "p").then_some(HiddenRowIdKind::PgCtid);
 
+        let unique_constraints: Vec<UniqueConstraintDef> = uq_rows
+            .into_iter()
+            .map(|r| UniqueConstraintDef {
+                name: r.get(0),
+                columns: r.get(1),
+            })
+            .collect();
+
+        let triggers: Vec<TriggerDef> = trig_rows
+            .into_iter()
+            .map(|r| TriggerDef {
+                name: r.get(0),
+                table_name: table.to_string(),
+                timing: "TRIGGER".into(),
+                event: String::new(),
+                definition: r.get(1),
+            })
+            .collect();
+
+        let partitions: Vec<PartitionInfo> = part_rows
+            .into_iter()
+            .map(|r| PartitionInfo {
+                schema: Some(r.get(0)),
+                name: r.get(1),
+                strategy: partition_strategy.clone(),
+                expression: r.get(2),
+                row_count_estimate: r.get::<_, Option<i64>>(3).map(|v| v.max(0) as u64),
+                is_table: true,
+            })
+            .collect();
+
+        let partition_parent = parent_rows.into_iter().next().map(|r| PartitionParentInfo {
+            schema: Some(r.get(0)),
+            name: r.get(1),
+            strategy: r.get(2),
+            expression: r.get(3),
+        });
+
         Ok(TableStructure {
             schema: Some(target_schema.to_string()),
             name: table.to_string(),
@@ -1503,10 +1724,13 @@ impl DbSession for PostgresSession {
             primary_key,
             foreign_keys,
             indexes,
-            unique_constraints: vec![],
-            triggers: vec![],
+            unique_constraints,
+            triggers,
             comment: table_comment,
             hidden_row_id,
+            partition_strategy,
+            partitions,
+            partition_parent,
         })
     }
 
@@ -1535,20 +1759,157 @@ impl DbSession for PostgresSession {
         name: &str,
     ) -> DbResult<String> {
         let target_schema = schema.unwrap_or("public");
+        let q_target = SqlDialect::Postgres.quote_table(Some(target_schema), name);
         match object_type.to_lowercase().as_str() {
             "view" => {
                 let row = self
                     .client
-                    .query_one(
-                        "SELECT pg_get_viewdef($1::regclass, true)",
-                        &[&format!("\"{target_schema}\".\"{name}\"")],
-                    )
+                    .query_one("SELECT pg_get_viewdef($1::regclass, true)", &[&q_target])
                     .await
                     .map_err(pg_error_to_db_error)?;
                 let def: String = row.get(0);
-                Ok(format!(
-                    "CREATE OR REPLACE VIEW \"{target_schema}\".\"{name}\" AS\n{def}"
-                ))
+                Ok(format!("CREATE OR REPLACE VIEW {q_target} AS\n{def}"))
+            }
+            "materialized_view" | "materializedview" => {
+                let row = self
+                    .client
+                    .query_one("SELECT pg_get_viewdef($1::regclass, true)", &[&q_target])
+                    .await
+                    .map_err(pg_error_to_db_error)?;
+                let def: String = row.get(0);
+                Ok(format!("CREATE MATERIALIZED VIEW {q_target} AS\n{def}"))
+            }
+            "function" | "procedure" => {
+                let rows = self
+                    .client
+                    .query(
+                        "SELECT pg_catalog.pg_get_functiondef(p.oid) \
+                         FROM pg_catalog.pg_proc p \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                         WHERE n.nspname = $1 AND p.proname = $2",
+                        &[&target_schema, &name],
+                    )
+                    .await
+                    .map_err(pg_error_to_db_error)?;
+                let defs: Vec<String> = rows.into_iter().map(|r| r.get(0)).collect();
+                if defs.is_empty() {
+                    Ok(format!("-- Definition unavailable for {q_target}"))
+                } else {
+                    Ok(defs.join(";\n\n"))
+                }
+            }
+            "trigger" => {
+                let rows = self
+                    .client
+                    .query(
+                        "SELECT pg_catalog.pg_get_triggerdef(t.oid, true) \
+                         FROM pg_catalog.pg_trigger t \
+                         JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE NOT t.tgisinternal AND n.nspname = $1 AND t.tgname = $2",
+                        &[&target_schema, &name],
+                    )
+                    .await
+                    .map_err(pg_error_to_db_error)?;
+                let defs: Vec<String> = rows.into_iter().map(|r| r.get(0)).collect();
+                Ok(if defs.is_empty() {
+                    format!("-- Trigger definition unavailable for {q_target}")
+                } else {
+                    defs.join(";\n\n")
+                })
+            }
+            "index" => {
+                let row = self
+                    .client
+                    .query_one(
+                        "SELECT pg_catalog.pg_get_indexdef($1::regclass)",
+                        &[&q_target],
+                    )
+                    .await
+                    .map_err(pg_error_to_db_error)?;
+                Ok(row.get(0))
+            }
+            "sequence" => {
+                let row = self
+                    .client
+                    .query_opt(
+                        "SELECT data_type::text, start_value::text, increment_by::text, \
+                                min_value::text, max_value::text, cache_size::text, cycle \
+                         FROM pg_catalog.pg_sequences \
+                         WHERE schemaname = $1 AND sequencename = $2",
+                        &[&target_schema, &name],
+                    )
+                    .await
+                    .map_err(pg_error_to_db_error)?;
+                if let Some(r) = row {
+                    let data_type: String = r
+                        .get::<_, Option<String>>(0)
+                        .unwrap_or_else(|| "bigint".into());
+                    let start: String = r.get::<_, Option<String>>(1).unwrap_or_else(|| "1".into());
+                    let inc: String = r.get::<_, Option<String>>(2).unwrap_or_else(|| "1".into());
+                    let min: Option<String> = r.get(3);
+                    let max: Option<String> = r.get(4);
+                    let cache: String = r.get::<_, Option<String>>(5).unwrap_or_else(|| "1".into());
+                    let cycle: bool = r.get::<_, Option<bool>>(6).unwrap_or(false);
+                    let mut ddl = format!(
+                        "CREATE SEQUENCE {q_target}\n  AS {data_type}\n  INCREMENT BY {inc}\n  START WITH {start}"
+                    );
+                    if let Some(m) = min {
+                        ddl.push_str(&format!("\n  MINVALUE {m}"));
+                    }
+                    if let Some(m) = max {
+                        ddl.push_str(&format!("\n  MAXVALUE {m}"));
+                    }
+                    ddl.push_str(&format!(
+                        "\n  CACHE {cache}\n  {};",
+                        if cycle { "CYCLE" } else { "NO CYCLE" }
+                    ));
+                    Ok(ddl)
+                } else {
+                    Ok(format!("CREATE SEQUENCE {q_target};"))
+                }
+            }
+            "type" | "enum" | "domain" | "composite" => {
+                let row = self
+                    .client
+                    .query_opt(
+                        "SELECT t.typtype::text, \
+                                (SELECT string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder) \
+                                 FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid), \
+                                pg_catalog.format_type(t.typbasetype, t.typtypmod), \
+                                (SELECT string_agg(quote_ident(a.attname) || ' ' || pg_catalog.format_type(a.atttypid, a.atttypmod), ', ' ORDER BY a.attnum) \
+                                 FROM pg_catalog.pg_attribute a WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped) \
+                         FROM pg_catalog.pg_type t \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+                         WHERE n.nspname = $1 AND t.typname = $2",
+                        &[&target_schema, &name],
+                    )
+                    .await
+                    .map_err(pg_error_to_db_error)?;
+                if let Some(r) = row {
+                    let typtype: String = r.get(0);
+                    let enum_vals: Option<String> = r.get(1);
+                    let base_type: Option<String> = r.get(2);
+                    let comp_attrs: Option<String> = r.get(3);
+                    let ddl = match typtype.as_str() {
+                        "e" => format!(
+                            "CREATE TYPE {q_target} AS ENUM ({});",
+                            enum_vals.unwrap_or_default()
+                        ),
+                        "d" => format!(
+                            "CREATE DOMAIN {q_target} AS {};",
+                            base_type.unwrap_or_else(|| "text".into())
+                        ),
+                        "c" => format!(
+                            "CREATE TYPE {q_target} AS (\n  {}\n);",
+                            comp_attrs.unwrap_or_default()
+                        ),
+                        _ => format!("-- Custom type {q_target}"),
+                    };
+                    Ok(ddl)
+                } else {
+                    Ok(format!("-- Type definition unavailable for {q_target}"))
+                }
             }
             _ => {
                 let structure = self.get_table_structure(Some(target_schema), name).await?;
@@ -1723,6 +2084,15 @@ impl DbSession for PostgresSession {
         result
     }
 
+    fn transaction_state(&self) -> TransactionState {
+        let active = self.in_transaction.load(Ordering::Relaxed);
+        TransactionState {
+            manual: active,
+            pending: active,
+            pending_statements: u32::from(active),
+        }
+    }
+
     async fn begin_transaction(&self) -> DbResult<bool> {
         if self.in_transaction.load(Ordering::Relaxed) {
             return Err(open_transaction_error());
@@ -1742,6 +2112,16 @@ impl DbSession for PostgresSession {
         self.execute_statement("ROLLBACK", CancellationToken::new(), FetchLimits::default())
             .await
             .map(|_| ())
+    }
+
+    async fn set_auto_commit(&self, auto_commit: bool) -> DbResult<TransactionState> {
+        let active = self.in_transaction.load(Ordering::Relaxed);
+        if !auto_commit && !active {
+            let _ = self.begin_transaction().await?;
+        } else if auto_commit && active {
+            self.commit().await?;
+        }
+        Ok(self.transaction_state())
     }
 
     async fn bulk_import_rows(
@@ -1791,6 +2171,13 @@ impl DbSession for PostgresSession {
                     }
                     match cell {
                         DbValue::Null => csv_buf.push_str("\\N"),
+                        DbValue::Bytes { base64, .. } => {
+                            let raw = base64::engine::general_purpose::STANDARD
+                                .decode(base64)
+                                .unwrap_or_default();
+                            csv_buf.push_str("\\x");
+                            csv_buf.push_str(&hex::encode(raw));
+                        }
                         other => {
                             let s = other.to_display_string();
                             if s.contains(',')

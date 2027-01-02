@@ -28,6 +28,10 @@ pub fn make_test_config(engine: DatabaseEngine) -> ConnectionConfig {
         oracle_use_sid: false,
         auto_commit: false,
         visible_schemas: None,
+        connect_timeout_secs: None,
+        query_timeout_secs: None,
+        keepalive_secs: None,
+        tls_server_name: None,
         created_at: now.clone(),
         updated_at: now,
     }

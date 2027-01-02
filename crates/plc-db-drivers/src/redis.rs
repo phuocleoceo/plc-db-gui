@@ -239,8 +239,22 @@ fn parse_redis_command_line(input: &str) -> Vec<String> {
     let mut in_quote: Option<char> = None;
     // `SET k ""` has three arguments: quotes make one even when it is empty.
     let mut quoted = false;
+    let mut chars = input.trim().chars().peekable();
 
-    for ch in input.trim().chars() {
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && in_quote.is_some() {
+            if let Some(esc) = chars.next() {
+                match esc {
+                    'n' => current.push('\n'),
+                    'r' => current.push('\r'),
+                    't' => current.push('\t'),
+                    other => current.push(other),
+                }
+            } else {
+                current.push('\\');
+            }
+            continue;
+        }
         match in_quote {
             Some(q) if ch == q => in_quote = None,
             Some(_) => current.push(ch),
@@ -350,7 +364,17 @@ impl DbSession for RedisSession {
     }
 
     async fn list_databases(&self) -> DbResult<Vec<DatabaseInfo>> {
-        Ok((0..16)
+        let mut conn = self.conn.clone();
+        let db_count: i64 = redis::cmd("CONFIG")
+            .arg("GET")
+            .arg("databases")
+            .query_async::<Vec<String>>(&mut conn)
+            .await
+            .ok()
+            .and_then(|pair| pair.get(1).and_then(|v| v.parse::<i64>().ok()))
+            .unwrap_or(16)
+            .clamp(1, 256);
+        Ok((0..db_count)
             .map(|i| DatabaseInfo {
                 name: format!("db{i}"),
                 size_bytes: None,
@@ -377,6 +401,8 @@ impl DbSession for RedisSession {
                 kind: TableKind::Table,
                 row_count_estimate: k.size,
                 comment: Some(format!("{:?}", k.key_type)),
+                is_partitioned: false,
+                partition_parent: None,
             })
             .collect())
     }
@@ -398,6 +424,9 @@ impl DbSession for RedisSession {
             triggers: vec![],
             comment: None,
             hidden_row_id: None,
+            partition_strategy: None,
+            partitions: vec![],
+            partition_parent: None,
         })
     }
 
@@ -435,11 +464,40 @@ impl DbSession for RedisSession {
         if self.read_only {
             return Err(DbError::ReadOnly);
         }
-        for stmt in statements {
-            self.execute_statement(stmt, cancel.clone(), FetchLimits::default())
-                .await?;
+        if statements.is_empty() {
+            return Ok(0);
         }
-        Ok(statements.len() as u64)
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        let mut count = 0u64;
+        for stmt in statements {
+            let tokens = parse_redis_command_line(stmt);
+            if tokens.is_empty() {
+                continue;
+            }
+            let mut cmd = redis::cmd(&tokens[0]);
+            for arg in &tokens[1..] {
+                cmd.arg(arg);
+            }
+            pipe.add_command(cmd);
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let mut conn = self.conn.clone();
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(DbError::Cancelled),
+            res = pipe.query_async::<Vec<RedisVal>>(&mut conn) => {
+                res.map_err(|e| DbError::QueryFailed {
+                    message: e.to_string(),
+                    line: None,
+                    col: None,
+                    detail: None,
+                })?;
+            }
+        }
+        Ok(count)
     }
 
     async fn query_table_page(
@@ -505,8 +563,9 @@ impl DbSession for RedisSession {
                 break;
             }
         }
-        collected.truncate(max_keys);
         collected.sort();
+        collected.dedup();
+        collected.truncate(max_keys);
 
         // One pipelined round-trip for TYPE + TTL of every key, instead of 2 serial
         // round-trips per key (500 keys over a 20 ms link was ~20 s).
@@ -577,7 +636,7 @@ impl DbSession for RedisSession {
         // Redis and ship the whole key over IPC.
         let (key_type, value, total) = match ktype.as_str() {
             "string" => {
-                let (len, head): (u64, Vec<u8>) = redis::pipe()
+                let (len, mut head): (u64, Vec<u8>) = redis::pipe()
                     .cmd("STRLEN")
                     .arg(key)
                     .cmd("GETRANGE")
@@ -587,6 +646,15 @@ impl DbSession for RedisSession {
                     .query_async(&mut conn)
                     .await
                     .map_err(query_err)?;
+                // P2-07: If GETRANGE sliced inside a multi-byte UTF-8 sequence, trim up to 3
+                // trailing incomplete bytes so valid UTF-8 strings aren't flagged as binary.
+                if len > MAX_STRING_BYTES as u64 {
+                    if let Err(err) = std::str::from_utf8(&head) {
+                        if err.error_len().is_none() {
+                            head.truncate(err.valid_up_to());
+                        }
+                    }
+                }
                 (
                     RedisKeyType::String,
                     RedisValuePayload::String(text(head)),

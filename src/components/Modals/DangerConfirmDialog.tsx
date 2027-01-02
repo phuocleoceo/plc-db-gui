@@ -106,7 +106,7 @@ export function DangerConfirmDialog() {
                   [{w.kind}] {w.line > 0 ? `Line ${w.line}: ` : ""}
                   {w.reason}
                 </div>
-                <code className="mt-0.5 block truncate rounded bg-background/60 px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                <code className="mt-0.5 block truncate rounded bg-background/60 px-1.5 py-0.5 text-[11px] text-foreground">
                   {w.statementPreview}
                 </code>
               </div>
@@ -119,7 +119,7 @@ export function DangerConfirmDialog() {
           <div className="space-y-1.5 rounded border border-danger/30 bg-background/60 p-3 text-xs">
             <label htmlFor="danger-confirm-object" className="block text-foreground">
               This is a <strong className="text-danger">Production</strong> connection. Type{" "}
-              <code className="rounded bg-danger/10 px-1.5 py-0.5 font-mono font-semibold text-danger">
+              <code className="rounded bg-danger/10 px-1.5 py-0.5 font-semibold text-danger">
                 {requiredTarget}
               </code>{" "}
               to confirm:

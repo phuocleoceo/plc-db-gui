@@ -34,6 +34,38 @@ pub struct TableSummary {
     pub kind: TableKind,
     pub row_count_estimate: Option<u64>,
     pub comment: Option<String>,
+    /// `true` when this table is a partitioned parent table (e.g. Postgres `relkind = 'p'`,
+    /// MySQL/Oracle/MSSQL partitioned table).
+    #[serde(default)]
+    pub is_partitioned: bool,
+    /// Name of the parent partitioned table when this table is a child partition
+    /// (e.g. Postgres declarative partition table).
+    #[serde(default)]
+    pub partition_parent: Option<String>,
+}
+
+/// Child partition entry shown in the Structure -> Partitions tab.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionInfo {
+    pub schema: Option<String>,
+    pub name: String,
+    pub strategy: Option<String>,
+    pub expression: Option<String>,
+    pub row_count_estimate: Option<u64>,
+    /// `true` when this partition is an independently queryable table (e.g. Postgres child partition).
+    #[serde(default)]
+    pub is_table: bool,
+}
+
+/// Parent partitioned table link shown on child partition tables.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionParentInfo {
+    pub schema: Option<String>,
+    pub name: String,
+    pub strategy: Option<String>,
+    pub expression: Option<String>,
 }
 
 /// Lightweight `(schema, name)` table identifier (used for incoming FK lookup).
@@ -117,6 +149,28 @@ pub struct RoutineDef {
     pub return_type: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SequenceDef {
+    pub schema: Option<String>,
+    pub name: String,
+    pub data_type: Option<String>,
+    pub start_value: Option<String>,
+    pub increment_by: Option<String>,
+    pub last_value: Option<String>,
+    pub is_cycle: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeDef {
+    pub schema: Option<String>,
+    pub name: String,
+    /// e.g. `"ENUM"`, `"DOMAIN"`, `"COMPOSITE"`, `"OBJECT"`, `"TABLE TYPE"`, `"ALIAS"`
+    pub kind: String,
+    pub definition: Option<String>,
+}
+
 /// Physical row locator an engine exposes for a table (U2-01). Drivers fill it
 /// once in `get_table_structure`; the SQL is derived from this kind on the Rust
 /// side only, never accepted from the client.
@@ -151,6 +205,15 @@ pub struct TableStructure {
     /// (`None` = not available: views, `WITHOUT ROWID`, foreign tables, MySQL, MSSQL).
     #[serde(default)]
     pub hidden_row_id: Option<HiddenRowIdKind>,
+    /// Partitioning strategy description for a partitioned parent table (e.g. `RANGE (created_at)`).
+    #[serde(default)]
+    pub partition_strategy: Option<String>,
+    /// Child partitions belonging to this table (empty for non-partitioned tables).
+    #[serde(default)]
+    pub partitions: Vec<PartitionInfo>,
+    /// Parent partitioned table when this table is itself a child partition.
+    #[serde(default)]
+    pub partition_parent: Option<PartitionParentInfo>,
 }
 
 /// Lightweight schema metadata shipped to frontend CodeMirror 6 autocomplete.

@@ -4,6 +4,7 @@ import {
   Copy,
   FileCode2,
   KeyRound,
+  Layers,
   MessageSquareText,
   Pencil,
   Plus,
@@ -14,7 +15,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { SqlPreviewModal } from "../components/Modals/SqlPreviewModal";
 import { Badge, Button, Input, Select, Switch } from "../components/ui/primitives";
 import { makeTableId } from "../diagram/adapter";
@@ -58,12 +59,19 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
   const schemaMeta = useSchemaStore((s) => s.bySession[tab.sessionId]);
   const loadSessionMetadata = useSchemaStore((s) => s.loadSessionMetadata);
   const openTableTab = useWorkspaceStore((s) => s.openTableTab);
+  const openStructureTab = useWorkspaceStore((s) => s.openStructureTab);
   const openQueryTab = useWorkspaceStore((s) => s.openQueryTab);
   const renameTableTabs = useWorkspaceStore((s) => s.renameTableTabs);
+  const setTabDirty = useWorkspaceStore((s) => s.setTabDirty);
   const setStatusMessage = useUiStore((s) => s.setStatusMessage);
   const pushToast = useUiStore((s) => s.pushToast);
+  const requestDangerConfirm = useUiStore((s) => s.requestDangerConfirm);
+  const datalistIdPrefix = useId();
+  const colNamesListId = `${datalistIdPrefix}-col-names`;
+  const refTablesListId = `${datalistIdPrefix}-ref-tables`;
 
   const engine = session?.engine ?? "postgres";
+  const environment = session?.environment ?? "dev";
   const readOnly = session?.readOnly ?? false;
   const supportsComments = engineSupportsComments(engine);
   const canEditComments = !readOnly && supportsComments;
@@ -73,7 +81,7 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
   const [structure, setStructure] = useState<TableStructure | null>(null);
   const [ddl, setDdl] = useState<string>("");
   const [subTab, setSubTab] = useState<
-    "columns" | "pk" | "indexes" | "fks" | "unique" | "triggers" | "ddl"
+    "columns" | "pk" | "indexes" | "fks" | "unique" | "triggers" | "partitions" | "ddl"
   >("columns");
   const [pendingOps, setPendingOps] = useState<TableAlterOp[]>([]);
   const [previewSql, setPreviewSql] = useState<string[] | null>(null);
@@ -127,23 +135,35 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
 
   const load = useCallback(async () => {
     if (!tableName) return;
-    const [st, rawDdl] = await Promise.all([
-      api.getTableStructure(tab.sessionId, tab.schema ?? null, tableName),
-      api.getDdl(tab.sessionId, "table", tab.schema ?? null, tableName).catch(() => ""),
-    ]);
-    setStructure(st);
-    setDdl(rawDdl);
-    setRenameTableDraft(st.name);
-    setPkNameDraft(st.primaryKey?.name ?? `${st.name}_pkey`);
-    setPkColsDraft(
-      st.primaryKey?.columns ??
-        st.columns.filter((c) => c.isPrimaryKey).map((c) => c.name),
-    );
-  }, [tab.sessionId, tab.schema, tableName]);
+    try {
+      const [st, rawDdl] = await Promise.all([
+        api.getTableStructure(tab.sessionId, tab.schema ?? null, tableName),
+        api.getDdl(tab.sessionId, "table", tab.schema ?? null, tableName).catch(() => ""),
+      ]);
+      setStructure(st);
+      setDdl(rawDdl);
+      setRenameTableDraft(st.name);
+      setPkNameDraft(st.primaryKey?.name ?? `${st.name}_pkey`);
+      setPkColsDraft(
+        st.primaryKey?.columns ??
+          st.columns.filter((c) => c.isPrimaryKey).map((c) => c.name),
+      );
+    } catch (err) {
+      pushToast({
+        kind: "error",
+        title: `Failed to load structure for ${tableName}`,
+        detail: errorText(err),
+      });
+    }
+  }, [tab.sessionId, tab.schema, tableName, pushToast]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    setTabDirty(tab.id, pendingOps.length > 0);
+  }, [tab.id, pendingOps.length, setTabDirty]);
 
   const knownTables = useMemo(() => schemaMeta?.cache?.tables ?? [], [schemaMeta]);
 
@@ -413,12 +433,32 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
     }
   };
 
-  const handleApplyAlter = async () => {
+  const handleApplyAlter = async (confirmedProd = false) => {
     if (!previewSql) return;
+    if (environment === "prod" && !confirmedProd) {
+      requestDangerConfirm({
+        title: `Apply DDL changes to Production table "${tableName}"?`,
+        environment,
+        requireTypeObject: tableName,
+        warnings: [
+          {
+            kind: "ALTER_TABLE",
+            line: 1,
+            reason: `This will run ${previewSql.length} DDL statement(s) on Production table "${tableName}".`,
+            statementPreview: previewSql.join(";\n").slice(0, 240),
+            targetObject: tableName,
+          },
+        ],
+        onConfirm: () => {
+          void handleApplyAlter(true);
+        },
+      });
+      return;
+    }
     setApplying(true);
     try {
       const renamedOp = pendingOps.find((op) => op.op === "renameTable");
-      await api.applyDdlStatements(tab.sessionId, previewSql);
+      await api.applyDdlStatements(tab.sessionId, previewSql, confirmedProd);
       setPendingOps([]);
       setPreviewSql(null);
       setEditingCol(null);
@@ -460,6 +500,11 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
 
   const effectiveTableComment = getEffectiveTableComment(structure?.comment, pendingOps);
 
+  const partitions = structure?.partitions ?? [];
+  const partitionParent = structure?.partitionParent ?? null;
+  const hasPartitionInfo =
+    partitions.length > 0 || Boolean(partitionParent) || Boolean(structure?.partitionStrategy);
+
   const subTabs: { id: typeof subTab; label: string }[] = [
     { id: "columns", label: `Columns (${structure?.columns.length ?? 0})` },
     { id: "pk", label: `Primary Key (${effectivePkCols.length})` },
@@ -467,6 +512,16 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
     { id: "fks", label: `Foreign Keys (${structure?.foreignKeys.length ?? 0})` },
     { id: "unique", label: `Unique (${structure?.uniqueConstraints.length ?? 0})` },
     { id: "triggers", label: `Triggers (${structure?.triggers.length ?? 0})` },
+    ...(hasPartitionInfo
+      ? [
+          {
+            id: "partitions" as const,
+            label: partitionParent
+              ? "Partitions (Child)"
+              : `Partitions (${partitions.length})`,
+          },
+        ]
+      : []),
     { id: "ddl", label: "DDL" },
   ];
 
@@ -1158,7 +1213,7 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
                   </span>
                   <Input
                     value={newIdxCols}
-                    list="structure-col-names"
+                    list={colNamesListId}
                     onChange={(e) => setNewIdxCols(e.target.value)}
                     placeholder="col1, col2"
                     className="w-56"
@@ -1237,7 +1292,7 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
                   <span className="text-[11px] font-medium text-muted">Local Column(s)</span>
                   <Input
                     value={newFkCols}
-                    list="structure-col-names"
+                    list={colNamesListId}
                     onChange={(e) => setNewFkCols(e.target.value)}
                     placeholder="user_id"
                     className="w-36"
@@ -1247,7 +1302,7 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
                   <span className="text-[11px] font-medium text-muted">Ref Table</span>
                   <Input
                     value={newFkRefTable}
-                    list="structure-ref-tables"
+                    list={refTablesListId}
                     onChange={(e) => setNewFkRefTable(e.target.value)}
                     placeholder="users"
                     className="w-36"
@@ -1359,7 +1414,7 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
                   </span>
                   <Input
                     value={newUqCols}
-                    list="structure-col-names"
+                    list={colNamesListId}
                     onChange={(e) => setNewUqCols(e.target.value)}
                     placeholder="email"
                     className="w-56"
@@ -1396,12 +1451,183 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
                     </Badge>
                   </div>
                   {tr.definition && (
-                    <pre className="overflow-auto rounded bg-background p-2 font-mono text-[11px] text-foreground/90">
+                    <pre className="overflow-auto rounded bg-background p-2 text-[11px] text-foreground/90">
                       {tr.definition}
                     </pre>
                   )}
                 </div>
               ))
+            )}
+          </div>
+        )}
+
+        {/* Partitions Tab */}
+        {subTab === "partitions" && (
+          <div className="space-y-4">
+            {partitionParent && (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/5 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Layers className="h-4 w-4 text-amber-500" />
+                    <span className="font-semibold text-foreground">
+                      Parent Partitioned Table
+                    </span>
+                    <Badge variant="staging">Child Partition</Badge>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() =>
+                        openTableTab({
+                          sessionId: tab.sessionId,
+                          connectionId: tab.connectionId,
+                          schema: partitionParent.schema ?? tab.schema ?? null,
+                          table: partitionParent.name,
+                        })
+                      }
+                    >
+                      <Table2 className="h-3.5 w-3.5" /> Open Parent Data
+                    </Button>
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      onClick={() =>
+                        openStructureTab({
+                          sessionId: tab.sessionId,
+                          connectionId: tab.connectionId,
+                          schema: partitionParent.schema ?? tab.schema ?? null,
+                          table: partitionParent.name,
+                        })
+                      }
+                    >
+                      <Layers className="h-3.5 w-3.5" /> Open Parent Structure
+                    </Button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-2 pt-1 text-[11px] sm:grid-cols-3">
+                  <div>
+                    <span className="text-muted">Parent Table: </span>
+                    <span className="font-semibold text-foreground">
+                      {partitionParent.schema
+                        ? `${partitionParent.schema}.${partitionParent.name}`
+                        : partitionParent.name}
+                    </span>
+                  </div>
+                  {partitionParent.strategy && (
+                    <div>
+                      <span className="text-muted">Strategy: </span>
+                      <span className="text-primary">{partitionParent.strategy}</span>
+                    </div>
+                  )}
+                  {partitionParent.expression && (
+                    <div className="sm:col-span-3">
+                      <span className="text-muted">Partition Bound: </span>
+                      <code className="rounded bg-surface px-1.5 py-0.5 text-foreground">
+                        {partitionParent.expression}
+                      </code>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {(partitions.length > 0 || structure?.partitionStrategy) && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-surface px-3 py-2">
+                  <div className="flex items-center gap-2">
+                    <Layers className="h-4 w-4 text-violet-500" />
+                    <span className="font-semibold text-foreground">
+                      Child Partitions ({partitions.length})
+                    </span>
+                    {structure?.partitionStrategy && (
+                      <Badge variant="dev">{structure.partitionStrategy}</Badge>
+                    )}
+                  </div>
+                </div>
+
+                {partitions.length === 0 ? (
+                  <div className="rounded border border-dashed border-border py-8 text-center text-muted">
+                    No child partitions attached to this partitioned table yet.
+                  </div>
+                ) : (
+                  <table className="w-full border-collapse border border-border text-left">
+                    <thead className="bg-surface text-[11px] uppercase text-muted">
+                      <tr>
+                        <th className="border-b border-border px-2.5 py-1.5">Partition Name</th>
+                        <th className="border-b border-border px-2.5 py-1.5">Bound / Expression</th>
+                        <th className="border-b border-border px-2.5 py-1.5">Est. Rows</th>
+                        <th className="border-b border-border px-2.5 py-1.5">Type</th>
+                        <th className="border-b border-border px-2.5 py-1.5">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {partitions.map((p) => {
+                        const qualified = p.schema ? `${p.schema}.${p.name}` : p.name;
+                        return (
+                          <tr
+                            key={qualified}
+                            className="border-b border-border/60 hover:bg-surface-muted/40"
+                          >
+                            <td className="px-2.5 py-1.5 font-semibold text-foreground">
+                              {qualified}
+                            </td>
+                            <td className="max-w-md px-2.5 py-1.5 text-[11px] text-primary">
+                              {p.expression ?? "—"}
+                            </td>
+                            <td className="px-2.5 py-1.5 tabular-nums text-muted">
+                              {p.rowCountEstimate != null
+                                ? p.rowCountEstimate.toLocaleString()
+                                : "—"}
+                            </td>
+                            <td className="px-2.5 py-1.5">
+                              <Badge variant={p.isTable ? "dev" : "default"}>
+                                {p.isTable ? "Child Table" : "Storage Partition"}
+                              </Badge>
+                            </td>
+                            <td className="px-2.5 py-1.5">
+                              {p.isTable ? (
+                                <div className="flex items-center gap-1">
+                                  <Button
+                                    variant="ghost"
+                                    size="xs"
+                                    onClick={() =>
+                                      openTableTab({
+                                        sessionId: tab.sessionId,
+                                        connectionId: tab.connectionId,
+                                        schema: p.schema ?? tab.schema ?? null,
+                                        table: p.name,
+                                      })
+                                    }
+                                  >
+                                    <Table2 className="h-3 w-3" /> Data
+                                  </Button>
+                                  <Button
+                                    variant="ghost"
+                                    size="xs"
+                                    onClick={() =>
+                                      openStructureTab({
+                                        sessionId: tab.sessionId,
+                                        connectionId: tab.connectionId,
+                                        schema: p.schema ?? tab.schema ?? null,
+                                        table: p.name,
+                                      })
+                                    }
+                                  >
+                                    <Layers className="h-3 w-3" /> Structure
+                                  </Button>
+                                </div>
+                              ) : (
+                                <span className="text-[11px] text-muted">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -1437,18 +1663,18 @@ export function StructureTab({ tab }: { tab: WorkspaceTab }) {
                 <FileCode2 className="h-3.5 w-3.5" /> Open in Query Tab
               </Button>
             </div>
-            <pre className="rounded border border-border bg-surface p-3 font-mono text-xs leading-relaxed text-foreground">
+            <pre className="rounded border border-border bg-surface p-3 text-xs leading-relaxed text-foreground">
               {ddl || "-- DDL not available"}
             </pre>
           </div>
         )}
 
-        <datalist id="structure-col-names">
+        <datalist id={colNamesListId}>
           {(structure?.columns ?? []).map((c) => (
             <option key={c.name} value={c.name} />
           ))}
         </datalist>
-        <datalist id="structure-ref-tables">
+        <datalist id={refTablesListId}>
           {knownTables.map((t) => (
             <option key={`${t.schema ?? ""}.${t.name}`} value={t.name} />
           ))}

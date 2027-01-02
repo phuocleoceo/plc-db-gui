@@ -12,9 +12,9 @@ use plc_db_core::{
     CachedColumnMeta, CellInspectorPayload, CheckedStatement, ColumnDef, ColumnMeta,
     ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
     DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef, IndexDef,
-    PrimaryKeyDef, QueryResult, RoutineDef, RowBatch, RowBatcher, RowLocator, SchemaCache,
-    SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind, TableRef, TableStructure,
-    TableSummary, TriggerDef,
+    PartitionInfo, PrimaryKeyDef, QueryResult, RoutineDef, RowBatch, RowBatcher, RowLocator,
+    SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind, TableRef,
+    TableStructure, TableSummary, TransactionState, TriggerDef, UniqueConstraintDef,
 };
 use plc_db_sql::{
     build_count_sql, build_estimated_count_sql, build_select_page_sql_with_keyset,
@@ -54,6 +54,7 @@ struct UserLease<'a> {
     slot: MutexGuard<'a, Option<UserConn>>,
     user: UserConn,
     pinned: &'a AtomicBool,
+    in_transaction: &'a AtomicBool,
 }
 
 impl UserLease<'_> {
@@ -62,6 +63,7 @@ impl UserLease<'_> {
         if let Some(flags) = status_flags(&self.user.conn) {
             let transaction = flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS)
                 || !flags.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT);
+            self.in_transaction.store(transaction, Ordering::Relaxed);
             self.pinned
                 .store(transaction || self.user.stateful, Ordering::Relaxed);
         }
@@ -139,6 +141,7 @@ pub struct MySqlSession {
     /// The user connection holds state other work must see (see [`WorkConn`]). A
     /// stale `true` is harmless: it only makes that work wait its turn.
     pinned: AtomicBool,
+    in_transaction: AtomicBool,
     database: Option<String>,
     read_only: bool,
     structure_cache: StructureCache,
@@ -291,6 +294,7 @@ impl MySqlSession {
             slot,
             user,
             pinned: &self.pinned,
+            in_transaction: &self.in_transaction,
         })
     }
 
@@ -485,6 +489,9 @@ impl DbDriver for MySqlDriver {
         let mut opts = OptsBuilder::default()
             .ip_or_hostname(config.effective_host())
             .tcp_port(config.effective_port())
+            .tcp_keepalive(Some(Duration::from_secs(u64::from(
+                config.keepalive_secs.unwrap_or(30).clamp(5, 600),
+            ))))
             .client_found_rows(true);
 
         if let Some(user) = &config.username {
@@ -537,13 +544,19 @@ impl DbDriver for MySqlDriver {
             const READ_ONLY: &str = "SET SESSION TRANSACTION READ ONLY";
             match conn.query_drop(READ_ONLY).await {
                 Ok(()) => {
+                    drop(conn);
+                    let _ = pool.disconnect().await;
                     opts = opts.setup(vec![READ_ONLY]);
                     pool = Pool::new(opts.clone());
                 }
-                Err(err) => tracing::warn!("Could not make the MySQL session read-only: {err}"),
+                Err(err) => {
+                    drop(conn);
+                    tracing::warn!("Could not make the MySQL session read-only: {err}");
+                }
             }
+        } else {
+            drop(conn);
         }
-        drop(conn);
         let is_mariadb = version
             .as_deref()
             .is_some_and(|v| v.to_ascii_lowercase().contains("mariadb"));
@@ -553,6 +566,7 @@ impl DbDriver for MySqlDriver {
             opts: opts.into(),
             user: Mutex::new(None),
             pinned: AtomicBool::new(false),
+            in_transaction: AtomicBool::new(false),
             database: config.database.clone(),
             read_only: config.read_only,
             structure_cache: StructureCache::default(),
@@ -573,26 +587,133 @@ impl DbDriver for MySqlDriver {
     }
 }
 
+#[cfg(test)]
 fn mysql_val_to_db_value(val: Value, truncate_large: bool) -> DbValue {
+    mysql_val_to_db_value_typed(val, None, truncate_large)
+}
+
+/// Decodes a MySQL cell using the server's `Column` metadata (`column_type`, `flags`,
+/// `character_set`) so numeric, JSON, temporal, boolean, and binary columns preserve
+/// their exact `DbValue` variant (P2-01).
+fn mysql_val_to_db_value_typed(
+    val: Value,
+    col: Option<&mysql_async::Column>,
+    truncate_large: bool,
+) -> DbValue {
+    use mysql_async::consts::{ColumnFlags, ColumnType};
+
+    let bytes_to_db = |b: Vec<u8>| {
+        if truncate_large {
+            DbValue::bytes_for_grid(&b)
+        } else {
+            DbValue::bytes(&b)
+        }
+    };
+
     let out = match val {
         Value::NULL => DbValue::Null,
-        Value::Int(i) => DbValue::int64(i),
+        Value::Int(i) => {
+            if col.is_some_and(|c| {
+                c.column_type() == ColumnType::MYSQL_TYPE_TINY && c.column_length() == 1
+            }) {
+                DbValue::Bool(i != 0)
+            } else {
+                DbValue::int64(i)
+            }
+        }
         Value::UInt(u) => DbValue::uint64(u),
         Value::Float(f) => DbValue::Float64(f64::from(f)),
         Value::Double(d) => DbValue::Float64(d),
-        // Take ownership instead of cloning every cell; binary payloads only
-        // get base64-encoded in full when they are small enough for the grid.
-        Value::Bytes(b) => match String::from_utf8(b) {
-            Ok(s) => DbValue::Text(s),
-            Err(e) => {
-                let b = e.into_bytes();
-                if truncate_large {
-                    DbValue::bytes_for_grid(&b)
-                } else {
-                    DbValue::bytes(&b)
+        Value::Bytes(b) => {
+            if let Some(c) = col {
+                let ct = c.column_type();
+                let is_binary_charset =
+                    c.character_set() == 63 && c.flags().contains(ColumnFlags::BINARY_FLAG);
+                match ct {
+                    ColumnType::MYSQL_TYPE_BIT => {
+                        if c.column_length() == 1 && b.len() == 1 {
+                            DbValue::Bool(b[0] != 0)
+                        } else {
+                            bytes_to_db(b)
+                        }
+                    }
+                    ColumnType::MYSQL_TYPE_TINY
+                    | ColumnType::MYSQL_TYPE_SHORT
+                    | ColumnType::MYSQL_TYPE_INT24
+                    | ColumnType::MYSQL_TYPE_LONG
+                    | ColumnType::MYSQL_TYPE_LONGLONG
+                    | ColumnType::MYSQL_TYPE_YEAR => match String::from_utf8(b) {
+                        Ok(s) => {
+                            if ct == ColumnType::MYSQL_TYPE_TINY && c.column_length() == 1 {
+                                DbValue::Bool(s.trim() != "0")
+                            } else {
+                                DbValue::Int64(s)
+                            }
+                        }
+                        Err(e) => bytes_to_db(e.into_bytes()),
+                    },
+                    ColumnType::MYSQL_TYPE_FLOAT | ColumnType::MYSQL_TYPE_DOUBLE => {
+                        match String::from_utf8(b) {
+                            Ok(s) => match s.trim().parse::<f64>() {
+                                Ok(f) => DbValue::Float64(f),
+                                Err(_) => DbValue::Text(s),
+                            },
+                            Err(e) => bytes_to_db(e.into_bytes()),
+                        }
+                    }
+                    ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => {
+                        match String::from_utf8(b) {
+                            Ok(s) => DbValue::Decimal(s),
+                            Err(e) => bytes_to_db(e.into_bytes()),
+                        }
+                    }
+                    ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE => {
+                        match String::from_utf8(b) {
+                            Ok(s) => DbValue::Date(s),
+                            Err(e) => bytes_to_db(e.into_bytes()),
+                        }
+                    }
+                    ColumnType::MYSQL_TYPE_TIME | ColumnType::MYSQL_TYPE_TIME2 => {
+                        match String::from_utf8(b) {
+                            Ok(s) => DbValue::Time(s),
+                            Err(e) => bytes_to_db(e.into_bytes()),
+                        }
+                    }
+                    ColumnType::MYSQL_TYPE_DATETIME
+                    | ColumnType::MYSQL_TYPE_DATETIME2
+                    | ColumnType::MYSQL_TYPE_TIMESTAMP
+                    | ColumnType::MYSQL_TYPE_TIMESTAMP2 => match String::from_utf8(b) {
+                        Ok(s) => DbValue::Timestamp(s),
+                        Err(e) => bytes_to_db(e.into_bytes()),
+                    },
+                    ColumnType::MYSQL_TYPE_JSON => match String::from_utf8(b) {
+                        Ok(s) => DbValue::Json(s),
+                        Err(e) => bytes_to_db(e.into_bytes()),
+                    },
+                    ColumnType::MYSQL_TYPE_BLOB
+                    | ColumnType::MYSQL_TYPE_TINY_BLOB
+                    | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+                    | ColumnType::MYSQL_TYPE_LONG_BLOB
+                    | ColumnType::MYSQL_TYPE_STRING
+                    | ColumnType::MYSQL_TYPE_VAR_STRING
+                    | ColumnType::MYSQL_TYPE_VARCHAR
+                    | ColumnType::MYSQL_TYPE_GEOMETRY
+                        if is_binary_charset =>
+                    {
+                        bytes_to_db(b)
+                    }
+                    _ => match String::from_utf8(b) {
+                        Ok(s) => DbValue::Text(s),
+                        Err(e) => bytes_to_db(e.into_bytes()),
+                    },
+                }
+            } else {
+                match String::from_utf8(b) {
+                    Ok(s) => DbValue::Text(s),
+                    Err(e) => bytes_to_db(e.into_bytes()),
                 }
             }
-        },
+        }
         Value::Date(y, m, d, hh, mm, ss, us) => {
             if hh == 0 && mm == 0 && ss == 0 && us == 0 {
                 DbValue::Date(format!("{y:04}-{m:02}-{d:02}"))
@@ -732,27 +853,38 @@ impl DbSession for MySqlSession {
             .or(database)
             .or(self.database.as_deref())
             .unwrap_or("");
-        let rows: Vec<(String, String, String, Option<u64>, Option<String>)> = self
+        let rows: Vec<(String, String, String, Option<u64>, Option<String>, i64)> = self
             .query_rows(format!(
-                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_ROWS, TABLE_COMMENT \
-                 FROM information_schema.TABLES WHERE TABLE_SCHEMA = {} ORDER BY TABLE_TYPE, TABLE_NAME",
+                "SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.TABLE_TYPE, t.TABLE_ROWS, t.TABLE_COMMENT, \
+                        CASE WHEN EXISTS ( \
+                            SELECT 1 FROM information_schema.PARTITIONS p \
+                            WHERE p.TABLE_SCHEMA = t.TABLE_SCHEMA \
+                              AND p.TABLE_NAME = t.TABLE_NAME \
+                              AND p.PARTITION_NAME IS NOT NULL \
+                        ) THEN 1 ELSE 0 END AS is_part \
+                 FROM information_schema.TABLES t WHERE t.TABLE_SCHEMA = {} \
+                 ORDER BY t.TABLE_TYPE, t.TABLE_NAME",
                 schema_expr(target_db)
             ))
             .await?;
 
         Ok(rows
             .into_iter()
-            .map(|(schema, name, kind_str, count, comment)| TableSummary {
-                schema: Some(schema),
-                name,
-                kind: if kind_str.contains("VIEW") {
-                    TableKind::View
-                } else {
-                    TableKind::Table
+            .map(
+                |(schema, name, kind_str, count, comment, is_part)| TableSummary {
+                    schema: Some(schema),
+                    name,
+                    kind: if kind_str.contains("VIEW") {
+                        TableKind::View
+                    } else {
+                        TableKind::Table
+                    },
+                    row_count_estimate: count,
+                    comment: comment.filter(|c| !c.is_empty()),
+                    is_partitioned: is_part != 0,
+                    partition_parent: None,
                 },
-                row_count_estimate: count,
-                comment: comment.filter(|c| !c.is_empty()),
-            })
+            )
             .collect())
     }
 
@@ -971,6 +1103,56 @@ impl DbSession for MySqlSession {
             })
         };
 
+        let part_rows: Vec<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<u64>,
+        )> = self
+            .query_rows(format!(
+                "SELECT PARTITION_NAME, PARTITION_METHOD, PARTITION_EXPRESSION, \
+                        PARTITION_DESCRIPTION, TABLE_ROWS \
+                 FROM information_schema.PARTITIONS \
+                 WHERE TABLE_SCHEMA = {schema_sql} AND TABLE_NAME = {table_sql} \
+                   AND PARTITION_NAME IS NOT NULL \
+                 ORDER BY PARTITION_ORDINAL_POSITION"
+            ))
+            .await
+            .unwrap_or_default();
+
+        let partition_strategy = part_rows.first().and_then(|(_, method, expr, _, _)| {
+            match (method.as_deref(), expr.as_deref()) {
+                (Some(m), Some(e)) if !e.is_empty() => Some(format!("{m} ({e})")),
+                (Some(m), _) => Some(m.to_string()),
+                _ => None,
+            }
+        });
+        let partitions: Vec<PartitionInfo> = part_rows
+            .into_iter()
+            .map(|(name, method, _expr, desc, rows)| PartitionInfo {
+                schema: if db.is_empty() {
+                    None
+                } else {
+                    Some(db.to_string())
+                },
+                name,
+                strategy: method,
+                expression: desc,
+                row_count_estimate: rows,
+                is_table: false,
+            })
+            .collect();
+
+        let unique_constraints: Vec<UniqueConstraintDef> = idx_map
+            .values()
+            .filter(|i| i.is_unique && !i.is_primary)
+            .map(|i| UniqueConstraintDef {
+                name: i.name.clone(),
+                columns: i.columns.clone(),
+            })
+            .collect();
+
         Ok(TableStructure {
             schema: if db.is_empty() {
                 None
@@ -983,11 +1165,14 @@ impl DbSession for MySqlSession {
             primary_key,
             foreign_keys,
             indexes: idx_map.into_values().collect(),
-            unique_constraints: vec![],
+            unique_constraints,
             triggers: vec![],
             comment: table_comment,
             // InnoDB exposes no row id: tables without a key match by value.
             hidden_row_id: None,
+            partition_strategy,
+            partitions,
+            partition_parent: None,
         })
     }
 
@@ -1019,7 +1204,7 @@ impl DbSession for MySqlSession {
 
     async fn get_ddl(
         &self,
-        _object_type: &str,
+        object_type: &str,
         schema: Option<&str>,
         name: &str,
     ) -> DbResult<String> {
@@ -1029,12 +1214,19 @@ impl DbSession for MySqlSession {
             .await
             .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
         let target = SqlDialect::MySql.quote_table(schema, name);
-        let row: Option<Row> = conn
-            .query_first(format!("SHOW CREATE TABLE {target}"))
-            .await
-            .map_err(map_mysql_err)?;
+        let (sql, col_idx) = match object_type.to_ascii_lowercase().as_str() {
+            "view" => (format!("SHOW CREATE VIEW {target}"), 1usize),
+            "function" => (format!("SHOW CREATE FUNCTION {target}"), 2usize),
+            "procedure" => (format!("SHOW CREATE PROCEDURE {target}"), 2usize),
+            "trigger" => (format!("SHOW CREATE TRIGGER {target}"), 2usize),
+            _ => (format!("SHOW CREATE TABLE {target}"), 1usize),
+        };
+        let row: Option<Row> = conn.query_first(sql).await.map_err(map_mysql_err)?;
         let ddl = row
-            .and_then(|r| r.get::<String, usize>(1))
+            .and_then(|r| {
+                r.get::<String, usize>(col_idx)
+                    .or_else(|| r.get::<String, usize>(1))
+            })
             .unwrap_or_else(|| "-- DDL unavailable".into());
         Ok(ddl)
     }
@@ -1145,6 +1337,15 @@ impl DbSession for MySqlSession {
         }
     }
 
+    fn transaction_state(&self) -> TransactionState {
+        let active = self.in_transaction.load(Ordering::Relaxed);
+        TransactionState {
+            manual: active,
+            pending: active,
+            pending_statements: u32::from(active),
+        }
+    }
+
     async fn begin_transaction(&self) -> DbResult<bool> {
         let mut lease = self.lease_user(&CancellationToken::new()).await?;
         let conn = &mut lease.user.conn;
@@ -1169,6 +1370,16 @@ impl DbSession for MySqlSession {
 
     async fn rollback(&self) -> DbResult<()> {
         self.control_transaction("ROLLBACK").await
+    }
+
+    async fn set_auto_commit(&self, auto_commit: bool) -> DbResult<TransactionState> {
+        let active = self.in_transaction.load(Ordering::Relaxed);
+        if !auto_commit && !active {
+            let _ = self.begin_transaction().await?;
+        } else if auto_commit && active {
+            self.commit().await?;
+        }
+        Ok(self.transaction_state())
     }
 
     async fn bulk_import_rows(
@@ -1385,10 +1596,12 @@ impl DbSession for MySqlSession {
         let val = take_single_cell(
             rows.into_iter()
                 .map(|r| {
+                    let cols = r.columns_ref().to_vec();
                     r.unwrap()
                         .into_iter()
+                        .enumerate()
                         .take(1)
-                        .map(|v| mysql_val_to_db_value(v, false))
+                        .map(|(idx, v)| mysql_val_to_db_value_typed(v, cols.get(idx), false))
                         .collect()
                 })
                 .collect(),
@@ -1497,10 +1710,14 @@ impl MySqlSession {
                                     break;
                                 }
                             }
+                            let cols_ref = r.columns_ref().to_vec();
                             let vals: Vec<DbValue> = r
                                 .unwrap()
                                 .into_iter()
-                                .map(|v| mysql_val_to_db_value(v, grid))
+                                .enumerate()
+                                .map(|(ci, v)| {
+                                    mysql_val_to_db_value_typed(v, cols_ref.get(ci), grid)
+                                })
                                 .collect();
                             rows.push(vals);
                         }
@@ -1587,10 +1804,13 @@ impl MySqlSession {
             let mut receiver_gone = false;
             if let Some(mut stream) = result_set.stream::<Row>().await? {
                 while let Some(row) = stream.next().await {
-                    let vals = row?
+                    let r = row?;
+                    let cols_ref = r.columns_ref().to_vec();
+                    let vals = r
                         .unwrap()
                         .into_iter()
-                        .map(|v| mysql_val_to_db_value(v, false))
+                        .enumerate()
+                        .map(|(ci, v)| mysql_val_to_db_value_typed(v, cols_ref.get(ci), false))
                         .collect();
                     if let Some(batch) = batcher.push(vals) {
                         if out.send(batch).await.is_err() {

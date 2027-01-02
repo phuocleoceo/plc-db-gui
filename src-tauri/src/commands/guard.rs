@@ -11,6 +11,21 @@ pub async fn ensure_writable(state: &AppState, session_id: &str) -> Result<(), E
     Ok(())
 }
 
+/// Enforces both read-only protection AND explicit Production confirmation (P0-03).
+pub async fn ensure_destructive_allowed(
+    state: &AppState,
+    session_id: &str,
+    confirmed_prod: bool,
+    reason: &str,
+) -> Result<(), ErrorPayload> {
+    ensure_writable(state, session_id).await?;
+    let config = state.get_session_config(session_id).await?;
+    if config.environment == EnvironmentTag::Prod && !confirmed_prod {
+        return Err(ErrorPayload::new("PROD_CONFIRMATION_REQUIRED", reason));
+    }
+    Ok(())
+}
+
 /// Refuses statements that may write on a read-only connection, and destructive
 /// ones on a Production connection unless `confirmed`.
 pub async fn check_statements(

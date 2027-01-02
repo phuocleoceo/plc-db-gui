@@ -1,5 +1,8 @@
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -17,6 +20,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Table2,
   Trash2,
   X,
@@ -106,11 +110,33 @@ export function MongoView({
   const [newIndexName, setNewIndexName] = useState("");
   const [newIndexUnique, setNewIndexUnique] = useState(false);
 
-  // Aggregation state
+  // Aggregation state (P3-09: Stage Builder + Raw JSON + Explain + Export)
+  interface AggStageItem {
+    id: string;
+    operator: string;
+    bodyJson: string;
+    enabled: boolean;
+  }
+  const AGG_TEMPLATES: Record<string, string> = {
+    $match: '{\n  "status": "active"\n}',
+    $project: '{\n  "_id": 1,\n  "name": 1\n}',
+    $group: '{\n  "_id": "$category",\n  "count": { "$sum": 1 }\n}',
+    $sort: '{\n  "_id": -1\n}',
+    $limit: "20",
+    $skip: "0",
+    $unwind: '"$tags"',
+    $lookup: '{\n  "from": "other_collection",\n  "localField": "refId",\n  "foreignField": "_id",\n  "as": "joined"\n}',
+  };
+  const [aggMode, setAggMode] = useState<"builder" | "raw">("builder");
+  const [aggStages, setAggStages] = useState<AggStageItem[]>([
+    { id: "s1", operator: "$match", bodyJson: "{}", enabled: true },
+    { id: "s2", operator: "$limit", bodyJson: "20", enabled: true },
+  ]);
   const [pipelineJson, setPipelineJson] = useState(
     '[\n  { "$match": {} },\n  { "$limit": 20 }\n]',
   );
   const [aggDocs, setAggDocs] = useState<JsonValue[] | null>(null);
+  const [aggExplain, setAggExplain] = useState<JsonValue | null>(null);
   const [aggLoading, setAggLoading] = useState(false);
   const [aggError, setAggError] = useState<string | null>(null);
 
@@ -240,12 +266,39 @@ export function MongoView({
     }
   };
 
-  const handleDropIndex = async (indexName: string) => {
+  const handleDropIndex = async (indexName: string, confirmedProd = false) => {
+    if (session?.environment === "prod" && !confirmedProd) {
+      requestDangerConfirm({
+        title: `Drop MongoDB index "${indexName}" on Production?`,
+        description: `This drops index "${indexName}" from ${database}.${collection}.`,
+        connectionId: tab.connectionId,
+        connectionName: session?.connectionName,
+        connectionColor: session?.color ?? null,
+        databaseName: database,
+        environment: session?.environment,
+        readOnly,
+        confirmLabel: "Drop Index",
+        warnings: [
+          {
+            kind: "DROP",
+            line: 0,
+            reason: "Dropping an index on Production can impact query latency.",
+            statementPreview: `db.${collection}.dropIndex(${JSON.stringify(indexName)})`,
+            targetObject: indexName,
+          },
+        ],
+        onConfirm: () => {
+          void handleDropIndex(indexName, true);
+        },
+      });
+      return;
+    }
     try {
       await api.mongoRunCommand(
         tab.sessionId,
         database,
         JSON.stringify({ dropIndexes: collection, index: indexName }),
+        confirmedProd,
       );
       pushToast({ kind: "success", title: `Dropped index "${indexName}"` });
       await loadIndexes();
@@ -254,23 +307,75 @@ export function MongoView({
     }
   };
 
-  const handleRunAggregation = async () => {
+  const buildPipelineFromStages = (stages: AggStageItem[]): unknown[] => {
+    const out: unknown[] = [];
+    for (const s of stages) {
+      if (!s.enabled) continue;
+      const body = JSON.parse(s.bodyJson.trim() || "{}");
+      out.push({ [s.operator]: body });
+    }
+    return out;
+  };
+
+  const syncStagesToJson = (nextStages: AggStageItem[]) => {
+    setAggStages(nextStages);
+    try {
+      setPipelineJson(JSON.stringify(buildPipelineFromStages(nextStages), null, 2));
+    } catch {
+      // Keep previous JSON while user is typing invalid stage JSON
+    }
+  };
+
+  const handleRunAggregation = async (explain = false) => {
     setAggLoading(true);
     setAggError(null);
+    setAggExplain(null);
     try {
-      const pipeline = JSON.parse(pipelineJson) as unknown[];
+      const pipeline =
+        aggMode === "builder"
+          ? buildPipelineFromStages(aggStages)
+          : (JSON.parse(pipelineJson) as unknown[]);
       if (!Array.isArray(pipeline)) throw new Error("Pipeline must be a JSON array of stages.");
-      const raw = await api.mongoRunCommand(
-        tab.sessionId,
-        database,
-        JSON.stringify({ aggregate: collection, pipeline, cursor: {} }),
-      );
-      const parsed = JSON.parse(raw) as { cursor?: { firstBatch?: JsonValue[] } };
-      setAggDocs(parsed.cursor?.firstBatch ?? []);
+      if (explain) {
+        const raw = await api.mongoRunCommand(
+          tab.sessionId,
+          database,
+          JSON.stringify({
+            explain: { aggregate: collection, pipeline, cursor: {} },
+            verbosity: "executionStats",
+          }),
+        );
+        setAggExplain(JSON.parse(raw) as JsonValue);
+        setAggDocs(null);
+      } else {
+        const raw = await api.mongoRunCommand(
+          tab.sessionId,
+          database,
+          JSON.stringify({ aggregate: collection, pipeline, cursor: {} }),
+        );
+        const parsed = JSON.parse(raw) as { cursor?: { firstBatch?: JsonValue[] } };
+        setAggDocs(parsed.cursor?.firstBatch ?? []);
+      }
     } catch (err) {
       setAggError(errorText(err));
     } finally {
       setAggLoading(false);
+    }
+  };
+
+  const handleExportAggResults = async () => {
+    if (!aggDocs) return;
+    const chosen = await api.pickSaveFile(`${collection}_aggregate.json`, "JSON", ["json"]);
+    if (!chosen) return;
+    try {
+      await api.writeExportFile(chosen, JSON.stringify(aggDocs, null, 2), false);
+      pushToast({
+        kind: "success",
+        title: `Exported ${aggDocs.length} aggregation doc(s)`,
+        detail: chosen,
+      });
+    } catch (err) {
+      pushToast({ kind: "error", title: "Export failed", detail: errorText(err) });
     }
   };
 
@@ -285,7 +390,15 @@ export function MongoView({
       : (result?.docs.length ?? 0) === pageSize;
 
   // ─── Mutations ─────────────────────────────────────────────────────────────
-  const idFilter = (doc: JsonObject) => JSON.stringify({ _id: doc._id });
+  const hasDocumentId = (doc: JsonObject) => "_id" in doc && doc._id !== undefined;
+  const idFilter = (doc: JsonObject) => {
+    if (!hasDocumentId(doc)) {
+      throw new Error(
+        "Document has no _id (remove _id: 0 from projection to edit or delete this document).",
+      );
+    }
+    return JSON.stringify({ _id: doc._id });
+  };
 
   const handleSaveDocument = async (original: JsonObject, value: JsonValue) => {
     if (!isPlainObject(value))
@@ -341,6 +454,14 @@ export function MongoView({
   };
 
   const handleDeleteDocument = (doc: JsonObject) => {
+    if (!hasDocumentId(doc)) {
+      pushToast({
+        kind: "warning",
+        title: "Cannot delete document without _id",
+        detail: "Remove _id: 0 from your projection before editing or deleting documents.",
+      });
+      return;
+    }
     const idText = previewJson(doc._id ?? null);
     requestDangerConfirm({
       title: "Delete document?",
@@ -369,6 +490,7 @@ export function MongoView({
               database,
               collection,
               idFilter(doc),
+              true,
             );
             countedRef.current = null;
             pushToast({
@@ -549,7 +671,7 @@ export function MongoView({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") runQuery();
                 }}
-                className="min-w-44 flex-1 font-mono"
+                className="min-w-44 flex-1"
                 placeholder='{"status": "active", "age": {"$gt": 18}}'
                 spellCheck={false}
               />
@@ -563,7 +685,7 @@ export function MongoView({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") runQuery();
                 }}
-                className="w-40 font-mono"
+                className="w-40"
                 placeholder='{"name": 1}'
                 spellCheck={false}
               />
@@ -577,7 +699,7 @@ export function MongoView({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") runQuery();
                 }}
-                className="w-36 font-mono"
+                className="w-36"
                 placeholder='{"_id": -1}'
                 spellCheck={false}
               />
@@ -648,7 +770,7 @@ export function MongoView({
                   return (
                     <tr key={name} className="border-b border-border/60">
                       <td className="px-2.5 py-1.5 font-semibold">{name}</td>
-                      <td className="px-2.5 py-1.5 font-mono text-primary">
+                      <td className="px-2.5 py-1.5 text-primary">
                         {JSON.stringify(idxObj.key ?? {})}
                       </td>
                       <td className="px-2.5 py-1.5">
@@ -681,7 +803,7 @@ export function MongoView({
                     value={newIndexKeys}
                     onChange={(e) => setNewIndexKeys(e.target.value)}
                     placeholder='{"email": 1}'
-                    className="w-56 font-mono"
+                    className="w-56"
                   />
                 </label>
                 <label className="space-y-1">
@@ -705,34 +827,215 @@ export function MongoView({
           </div>
         ) : mongoTab === "aggregate" ? (
           <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-3">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-foreground">
-                Aggregation Pipeline (JSON array of stages)
-              </span>
-              <Button
-                variant="primary"
-                size="xs"
-                disabled={aggLoading}
-                onClick={() => void handleRunAggregation()}
-              >
-                {aggLoading ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Play className="h-3.5 w-3.5" />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-foreground">Aggregation Pipeline</span>
+                <div className="flex rounded border border-border p-0.5 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => setAggMode("builder")}
+                    className={cn(
+                      "rounded px-2 py-0.5 font-medium",
+                      aggMode === "builder"
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted hover:text-foreground",
+                    )}
+                  >
+                    Stage Builder
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      try {
+                        setPipelineJson(JSON.stringify(buildPipelineFromStages(aggStages), null, 2));
+                      } catch {
+                        /* keep existing */
+                      }
+                      setAggMode("raw");
+                    }}
+                    className={cn(
+                      "rounded px-2 py-0.5 font-medium",
+                      aggMode === "raw"
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted hover:text-foreground",
+                    )}
+                  >
+                    Raw JSON
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {aggMode === "builder" && (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() =>
+                      syncStagesToJson([
+                        ...aggStages,
+                        {
+                          id: `s-${Date.now()}`,
+                          operator: "$match",
+                          bodyJson: AGG_TEMPLATES.$match,
+                          enabled: true,
+                        },
+                      ])
+                    }
+                  >
+                    <Plus className="h-3 w-3" /> Add Stage
+                  </Button>
                 )}
-                Run Pipeline
-              </Button>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={aggLoading}
+                  onClick={() => void handleRunAggregation(true)}
+                  title="Explain pipeline executionStats"
+                >
+                  <Sparkles className="h-3.5 w-3.5" /> Explain
+                </Button>
+                {aggDocs && aggDocs.length > 0 && (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => void handleExportAggResults()}
+                  >
+                    <Download className="h-3.5 w-3.5" /> Export JSON
+                  </Button>
+                )}
+                <Button
+                  variant="primary"
+                  size="xs"
+                  disabled={aggLoading}
+                  onClick={() => void handleRunAggregation(false)}
+                >
+                  {aggLoading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5" />
+                  )}
+                  Run Pipeline
+                </Button>
+              </div>
             </div>
-            <Textarea
-              value={pipelineJson}
-              onChange={(e) => setPipelineJson(e.target.value)}
-              rows={6}
-              className="font-mono text-xs"
-              spellCheck={false}
-            />
+
+            {aggMode === "builder" ? (
+              <div className="space-y-2">
+                {aggStages.map((stage, idx) => (
+                  <div
+                    key={stage.id}
+                    className={cn(
+                      "rounded border border-border bg-surface p-2",
+                      !stage.enabled && "opacity-55",
+                    )}
+                  >
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Switch
+                          checked={stage.enabled}
+                          onCheckedChange={(enabled) =>
+                            syncStagesToJson(
+                              aggStages.map((s) => (s.id === stage.id ? { ...s, enabled } : s)),
+                            )
+                          }
+                        />
+                        <span className="text-[10px] font-semibold text-muted">Stage {idx + 1}</span>
+                        <Select
+                          size="xs"
+                          className="w-32"
+                          value={stage.operator}
+                          onValueChange={(op) =>
+                            syncStagesToJson(
+                              aggStages.map((s) =>
+                                s.id === stage.id
+                                  ? { ...s, operator: op, bodyJson: AGG_TEMPLATES[op] ?? "{}" }
+                                  : s,
+                              ),
+                            )
+                          }
+                          options={Object.keys(AGG_TEMPLATES).map((op) => ({
+                            value: op,
+                            label: op,
+                          }))}
+                        />
+                      </div>
+                      <div className="flex items-center gap-0.5">
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          disabled={idx === 0}
+                          onClick={() => {
+                            const copy = [...aggStages];
+                            [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
+                            syncStagesToJson(copy);
+                          }}
+                          title="Move up"
+                        >
+                          <ArrowUp className="h-3 w-3" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          disabled={idx === aggStages.length - 1}
+                          onClick={() => {
+                            const copy = [...aggStages];
+                            [copy[idx], copy[idx + 1]] = [copy[idx + 1], copy[idx]];
+                            syncStagesToJson(copy);
+                          }}
+                          title="Move down"
+                        >
+                          <ArrowDown className="h-3 w-3" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() =>
+                            syncStagesToJson(aggStages.filter((s) => s.id !== stage.id))
+                          }
+                          title="Remove stage"
+                        >
+                          <Trash2 className="h-3 w-3 text-danger" />
+                        </Button>
+                      </div>
+                    </div>
+                    <Textarea
+                      value={stage.bodyJson}
+                      onChange={(e) =>
+                        syncStagesToJson(
+                          aggStages.map((s) =>
+                            s.id === stage.id ? { ...s, bodyJson: e.target.value } : s,
+                          ),
+                        )
+                      }
+                      rows={3}
+                      className="text-xs"
+                      spellCheck={false}
+                    />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <Textarea
+                value={pipelineJson}
+                onChange={(e) => setPipelineJson(e.target.value)}
+                rows={6}
+                className="text-xs"
+                spellCheck={false}
+              />
+            )}
+
             {aggError && (
               <div className="rounded border border-danger/40 bg-danger/10 p-2 text-danger">
                 {aggError}
+              </div>
+            )}
+            {aggExplain && (
+              <div className="min-h-0 flex-1 space-y-2 overflow-auto">
+                <div className="text-[11px] font-semibold text-primary">
+                  Execution Stats (Explain)
+                </div>
+                <div className="rounded border border-border bg-surface p-2">
+                  <JsonTreeView value={aggExplain} defaultExpandDepth={2} />
+                </div>
               </div>
             )}
             {aggDocs && (
@@ -788,19 +1091,16 @@ export function MongoView({
               No documents match this query.
             </div>
           ) : viewMode === "tree" ? (
-            <div className={cn("space-y-2 p-3", loading && "opacity-60")}>
-              {result.docs.map((doc, idx) => (
-                <DocumentCard
-                  key={`${page}-${idx}-${previewJson(doc._id ?? idx, 64)}`}
-                  doc={doc}
-                  index={page * pageSize + idx + 1}
-                  readOnly={readOnly}
-                  onOpen={() => void openDoc(doc)}
-                  onCopy={() => void copyDocument(doc)}
-                  onDelete={() => handleDeleteDocument(doc)}
-                />
-              ))}
-            </div>
+            <VirtualizedDocumentList
+              docs={result.docs}
+              page={page}
+              pageSize={pageSize}
+              loading={loading}
+              readOnly={readOnly}
+              onOpen={(doc) => void openDoc(doc)}
+              onCopy={(doc) => void copyDocument(doc)}
+              onDelete={(doc) => handleDeleteDocument(doc)}
+            />
           ) : (
             <DocumentsTable
               docs={result.docs}
@@ -934,6 +1234,8 @@ function DocumentCard({
   onCopy: () => void;
   onDelete: () => void;
 }) {
+  const hasId = "_id" in doc && doc._id !== undefined;
+  const canEdit = !readOnly && hasId;
   return (
     <div className="group rounded-md border border-border bg-surface">
       <div
@@ -941,8 +1243,8 @@ function DocumentCard({
         onDoubleClick={onOpen}
       >
         <span className="tabular-nums">#{fmtCount(index)}</span>
-        {"_id" in doc && (
-          <span className="truncate font-mono text-foreground/80">
+        {hasId && (
+          <span className="truncate text-foreground/80">
             {previewJson(doc._id, 80)}
           </span>
         )}
@@ -951,8 +1253,15 @@ function DocumentCard({
           <Button
             variant="ghost"
             size="xs"
+            disabled={!readOnly && !hasId}
             onClick={onOpen}
-            title={readOnly ? "View" : "Edit"}
+            title={
+              readOnly
+                ? "View"
+                : hasId
+                  ? "Edit"
+                  : "Document has no _id (remove _id: 0 from projection to edit)"
+            }
           >
             {readOnly ? (
               <Eye className="h-3 w-3" />
@@ -973,8 +1282,13 @@ function DocumentCard({
             <Button
               variant="ghost"
               size="xs"
+              disabled={!canEdit}
               onClick={onDelete}
-              title="Delete document"
+              title={
+                hasId
+                  ? "Delete document"
+                  : "Document has no _id (remove _id: 0 from projection to delete)"
+              }
             >
               <Trash2 className="h-3 w-3 text-danger" />
             </Button>
@@ -983,6 +1297,69 @@ function DocumentCard({
       </div>
       <div className="px-1.5 py-1">
         <JsonTreeView value={doc} defaultExpandDepth={1} />
+      </div>
+    </div>
+  );
+}
+
+function VirtualizedDocumentList({
+  docs,
+  page,
+  pageSize,
+  loading,
+  readOnly,
+  onOpen,
+  onCopy,
+  onDelete,
+}: {
+  docs: JsonObject[];
+  page: number;
+  pageSize: number;
+  loading: boolean;
+  readOnly: boolean;
+  onOpen: (doc: JsonObject) => void;
+  onCopy: (doc: JsonObject) => void;
+  onDelete: (doc: JsonObject) => void;
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const virtualizer = useVirtualizer({
+    count: docs.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 136,
+    overscan: 6,
+  });
+
+  return (
+    <div ref={scrollRef} className={cn("h-full overflow-auto p-3", loading && "opacity-60")}>
+      <div style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}>
+        {virtualizer.getVirtualItems().map((vItem) => {
+          const idx = vItem.index;
+          const doc = docs[idx];
+          return (
+            <div
+              key={`${page}-${idx}-${previewJson(doc._id ?? idx, 64)}`}
+              data-index={idx}
+              ref={virtualizer.measureElement}
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                width: "100%",
+                transform: `translateY(${vItem.start}px)`,
+              }}
+              className="pb-2"
+            >
+              <DocumentCard
+                doc={doc}
+                index={page * pageSize + idx + 1}
+                readOnly={readOnly}
+                onOpen={() => onOpen(doc)}
+                onCopy={() => onCopy(doc)}
+                onDelete={() => onDelete(doc)}
+              />
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -999,6 +1376,7 @@ function DocumentsTable({
   dimmed: boolean;
   onOpen: (doc: JsonObject) => void;
 }) {
+  const scrollRef = useRef<HTMLDivElement>(null);
   const columns = useMemo(() => {
     const seen = new Set<string>();
     const cols: string[] = [];
@@ -1014,55 +1392,85 @@ function DocumentsTable({
     return cols.slice(0, MAX_TABLE_COLUMNS);
   }, [docs]);
 
+  const virtualizer = useVirtualizer({
+    count: docs.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 25,
+    overscan: 20,
+  });
+
+  const vItems = virtualizer.getVirtualItems();
+  const paddingTop = vItems.length > 0 ? vItems[0].start : 0;
+  const paddingBottom =
+    vItems.length > 0
+      ? Math.max(0, virtualizer.getTotalSize() - vItems[vItems.length - 1].end)
+      : 0;
+
   return (
-    <table
-      className={cn(
-        "min-w-full border-collapse font-mono text-[11px]",
-        dimmed && "opacity-60",
-      )}
-    >
-      <thead className="sticky top-0 z-1 bg-surface">
-        <tr>
-          <th className="border-b border-r border-border px-2 py-1 text-right font-sans font-medium text-muted">
-            #
-          </th>
-          {columns.map((c) => (
-            <th
-              key={c}
-              className="whitespace-nowrap border-b border-r border-border px-2 py-1 text-left font-sans font-semibold text-foreground"
-            >
-              {c}
+    <div ref={scrollRef} className="h-full overflow-auto">
+      <table
+        className={cn(
+          "min-w-full border-collapse text-[11px]",
+          dimmed && "opacity-60",
+        )}
+      >
+        <thead className="sticky top-0 z-1 bg-surface">
+          <tr>
+            <th className="border-b border-r border-border px-2 py-1 text-right font-medium text-muted">
+              #
             </th>
-          ))}
-        </tr>
-      </thead>
-      <tbody>
-        {docs.map((doc, i) => (
-          <tr
-            key={i}
-            onDoubleClick={() => onOpen(doc)}
-            className="cursor-default odd:bg-background even:bg-surface/50 hover:bg-primary/5"
-            title="Double-click to open"
-          >
-            <td className="border-b border-r border-border px-2 py-0.5 text-right font-sans text-muted tabular-nums">
-              {offset + i + 1}
-            </td>
             {columns.map((c) => (
-              <td
+              <th
                 key={c}
-                className="max-w-[320px] truncate whitespace-nowrap border-b border-r border-border px-2 py-0.5"
+                className="whitespace-nowrap border-b border-r border-border px-2 py-1 text-left font-semibold text-foreground"
               >
-                {c in doc ? (
-                  <CellValue value={doc[c]} />
-                ) : (
-                  <span className="text-muted/50">—</span>
-                )}
-              </td>
+                {c}
+              </th>
             ))}
           </tr>
-        ))}
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          {paddingTop > 0 && (
+            <tr>
+              <td colSpan={columns.length + 1} style={{ height: `${paddingTop}px` }} />
+            </tr>
+          )}
+          {vItems.map((vRow) => {
+            const i = vRow.index;
+            const doc = docs[i];
+            return (
+              <tr
+                key={i}
+                onDoubleClick={() => onOpen(doc)}
+                className="cursor-default odd:bg-background even:bg-surface/50 hover:bg-primary/5"
+                title="Double-click to open"
+              >
+                <td className="border-b border-r border-border px-2 py-0.5 text-right text-muted tabular-nums">
+                  {offset + i + 1}
+                </td>
+                {columns.map((c) => (
+                  <td
+                    key={c}
+                    className="max-w-[320px] truncate whitespace-nowrap border-b border-r border-border px-2 py-0.5"
+                  >
+                    {c in doc ? (
+                      <CellValue value={doc[c]} />
+                    ) : (
+                      <span className="text-muted/50">—</span>
+                    )}
+                  </td>
+                ))}
+              </tr>
+            );
+          })}
+          {paddingBottom > 0 && (
+            <tr>
+              <td colSpan={columns.length + 1} style={{ height: `${paddingBottom}px` }} />
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </div>
   );
 }
 

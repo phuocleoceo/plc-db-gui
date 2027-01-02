@@ -47,6 +47,10 @@ fn import(path: &Path, truncate: bool, use_transaction: bool) -> ImportRequest {
         batch_size: 100,
         truncate_before_import: truncate,
         use_transaction,
+        delimiter: None,
+        encoding: None,
+        treat_empty_as_null: true,
+        conflict_columns: vec![],
     }
 }
 

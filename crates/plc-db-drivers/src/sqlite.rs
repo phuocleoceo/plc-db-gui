@@ -11,7 +11,7 @@ use plc_db_core::{
     DbDriver, DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
     HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RowBatch, RowBatcher, RowLocator,
     SchemaCache, SchemaInfo, TableCountResult, TableDataRequest, TableKind, TableRef,
-    TableStructure, TableSummary, TriggerDef,
+    TableStructure, TableSummary, TransactionState, TriggerDef, UniqueConstraintDef,
 };
 use plc_db_sql::{
     build_count_sql, build_select_page_sql_with_keyset, sqlite_rowid_alias, SqlDialect,
@@ -408,35 +408,78 @@ impl DbSession for SqliteSession {
     }
 
     async fn list_databases(&self) -> DbResult<Vec<DatabaseInfo>> {
-        let size_bytes = std::fs::metadata(&self.file_path).ok().map(|m| m.len());
-        Ok(vec![DatabaseInfo {
-            name: "main".into(),
-            size_bytes,
-            is_default: true,
-        }])
+        let conn = Arc::clone(&self.conn);
+        let default_path = self.file_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+            let mut stmt = guard
+                .prepare("PRAGMA database_list")
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let name: String = r.get(1)?;
+                    let file: String = r.get(2)?;
+                    Ok((name, file))
+                })
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (name, file) = row.map_err(|e| DbError::Internal(e.to_string()))?;
+                let path_str = if file.is_empty() && name == "main" {
+                    default_path.as_str()
+                } else {
+                    file.as_str()
+                };
+                let size_bytes = std::fs::metadata(path_str).ok().map(|m| m.len());
+                out.push(DatabaseInfo {
+                    is_default: name == "main",
+                    name,
+                    size_bytes,
+                });
+            }
+            if out.is_empty() {
+                out.push(DatabaseInfo {
+                    name: "main".into(),
+                    size_bytes: std::fs::metadata(&default_path).ok().map(|m| m.len()),
+                    is_default: true,
+                });
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?
     }
 
     async fn list_schemas(&self, _database: Option<&str>) -> DbResult<Vec<SchemaInfo>> {
-        Ok(vec![SchemaInfo {
-            name: "main".into(),
-            database: Some("main".into()),
-        }])
+        let dbs = self.list_databases().await?;
+        Ok(dbs
+            .into_iter()
+            .map(|d| SchemaInfo {
+                database: Some(d.name.clone()),
+                name: d.name,
+            })
+            .collect())
     }
 
     async fn list_tables(
         &self,
         _database: Option<&str>,
-        _schema: Option<&str>,
+        schema: Option<&str>,
     ) -> DbResult<Vec<TableSummary>> {
         let conn = Arc::clone(&self.conn);
+        let schema_name = schema.unwrap_or("main").to_string();
         tokio::task::spawn_blocking(move || {
             let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
+            let catalog = match schema_name.as_str() {
+                "temp" => "sqlite_temp_master".to_string(),
+                s => format!("\"{}\".sqlite_master", s.replace('"', "\"\"")),
+            };
             let mut stmt = guard
-                .prepare(
-                    "SELECT name, type FROM sqlite_master \
+                .prepare(&format!(
+                    "SELECT name, type FROM {catalog} \
                      WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
-                     ORDER BY type, name",
-                )
+                     ORDER BY type, name"
+                ))
                 .map_err(|e| DbError::Internal(e.to_string()))?;
             let rows = stmt
                 .query_map([], |r| {
@@ -448,11 +491,13 @@ impl DbSession for SqliteSession {
                         TableKind::Table
                     };
                     Ok(TableSummary {
-                        schema: Some("main".into()),
+                        schema: Some(schema_name.clone()),
                         name,
                         kind,
                         row_count_estimate: None,
                         comment: None,
+                        is_partitioned: false,
+                        partition_parent: None,
                     })
                 })
                 .map_err(|e| DbError::Internal(e.to_string()))?;
@@ -513,12 +558,16 @@ impl DbSession for SqliteSession {
             let guard = conn.lock().map_err(|e| DbError::Internal(e.to_string()))?;
             let escaped = table_name.replace('"', "\"\"");
 
-            // Columns
+            // Columns (use table_xinfo to include generated columns & schema prefix, P2-05)
+            let schema_prefix = schema_name
+                .as_deref()
+                .map(|s| format!("\"{}\".", s.replace('"', "\"\"")))
+                .unwrap_or_default();
             let mut cols = Vec::new();
             let mut pk_cols: Vec<(i32, String)> = Vec::new();
             {
                 let mut stmt = guard
-                    .prepare(&format!("PRAGMA table_info(\"{escaped}\")"))
+                    .prepare(&format!("PRAGMA {schema_prefix}table_xinfo(\"{escaped}\")"))
                     .map_err(|e| DbError::Internal(e.to_string()))?;
                 let rows = stmt
                     .query_map([], |r| {
@@ -528,12 +577,17 @@ impl DbSession for SqliteSession {
                         let notnull: i32 = r.get(3)?;
                         let dflt: Option<String> = r.get(4)?;
                         let pk: i32 = r.get(5)?;
-                        Ok((cid, name, data_type, notnull == 0, dflt, pk))
+                        let hidden: i32 = r.get(6)?;
+                        Ok((cid, name, data_type, notnull == 0, dflt, pk, hidden))
                     })
                     .map_err(|e| DbError::Internal(e.to_string()))?;
                 for row in rows {
-                    let (cid, name, data_type, nullable, default_value, pk) =
+                    let (cid, name, data_type, nullable, default_value, pk, hidden) =
                         row.map_err(|e| DbError::Internal(e.to_string()))?;
+                    // hidden == 1 is SQLite internal hidden column; 2/3 are virtual/stored generated
+                    if hidden == 1 {
+                        continue;
+                    }
                     if pk > 0 {
                         pk_cols.push((pk, name.clone()));
                     }
@@ -700,6 +754,15 @@ impl DbSession for SqliteSession {
                 Some((object_type, sql)) if object_type == "table" => (TableKind::Table, sql),
                 _ => (TableKind::View, None),
             };
+            // Detect INTEGER PRIMARY KEY AUTOINCREMENT from table DDL (P2-05)
+            if create_sql
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_uppercase().contains("AUTOINCREMENT"))
+            {
+                if let Some(pk_col) = cols.iter_mut().find(|c| c.is_primary_key) {
+                    pk_col.is_auto_increment = true;
+                }
+            }
             let without_rowid = create_sql.as_deref().is_some_and(is_without_rowid_sql);
             let hidden_row_id = if kind == TableKind::Table && !without_rowid {
                 sqlite_rowid_alias(cols.iter().map(|c: &ColumnDef| c.name.as_str())).map(|alias| {
@@ -711,6 +774,36 @@ impl DbSession for SqliteSession {
                 None
             };
 
+            let unique_constraints: Vec<UniqueConstraintDef> = indexes
+                .iter()
+                .filter(|i| i.is_unique && !i.is_primary && !i.is_partial)
+                .map(|i| UniqueConstraintDef {
+                    name: i.name.clone(),
+                    columns: i.columns.clone(),
+                })
+                .collect();
+
+            let mut triggers = Vec::new();
+            for catalog in &catalogs {
+                if let Ok(mut t_stmt) = guard.prepare(&format!(
+                    "SELECT name, sql FROM {catalog} WHERE type = 'trigger' AND tbl_name = ?1"
+                )) {
+                    if let Ok(rows) = t_stmt.query_map([&table_name], |r| {
+                        Ok(TriggerDef {
+                            name: r.get(0)?,
+                            table_name: table_name.clone(),
+                            timing: "TRIGGER".into(),
+                            event: String::new(),
+                            definition: r.get(1)?,
+                        })
+                    }) {
+                        for row in rows.flatten() {
+                            triggers.push(row);
+                        }
+                    }
+                }
+            }
+
             Ok(TableStructure {
                 schema: schema_name,
                 name: table_name,
@@ -719,10 +812,13 @@ impl DbSession for SqliteSession {
                 primary_key,
                 foreign_keys,
                 indexes,
-                unique_constraints: vec![],
-                triggers: vec![],
+                unique_constraints,
+                triggers,
                 comment: None,
                 hidden_row_id,
+                partition_strategy: None,
+                partitions: vec![],
+                partition_parent: None,
             })
         })
         .await
@@ -974,6 +1070,19 @@ impl DbSession for SqliteSession {
         .await
     }
 
+    fn transaction_state(&self) -> TransactionState {
+        let active = self
+            .conn
+            .try_lock()
+            .map(|c| !c.is_autocommit())
+            .unwrap_or(false);
+        TransactionState {
+            manual: active,
+            pending: active,
+            pending_statements: u32::from(active),
+        }
+    }
+
     async fn begin_transaction(&self) -> DbResult<bool> {
         self.with_conn(&CancellationToken::new(), |conn| {
             if !conn.is_autocommit() {
@@ -991,6 +1100,16 @@ impl DbSession for SqliteSession {
 
     async fn rollback(&self) -> DbResult<()> {
         self.run_batch_sql("ROLLBACK").await
+    }
+
+    async fn set_auto_commit(&self, auto_commit: bool) -> DbResult<TransactionState> {
+        let active = self.transaction_state().pending;
+        if !auto_commit && !active {
+            let _ = self.begin_transaction().await?;
+        } else if auto_commit && active {
+            self.commit().await?;
+        }
+        Ok(self.transaction_state())
     }
 
     async fn execute_checked_transaction(
@@ -1241,12 +1360,18 @@ impl DbSession for SqliteSession {
                     ..
                 },
                 _,
-            )) => Ok(TableCountResult {
-                count: None,
-                estimated: false,
-                timed_out: true,
-                elapsed_ms: start.elapsed().as_millis() as u64,
-            }),
+            )) => {
+                if cancel.is_cancelled() {
+                    Err(DbError::Cancelled)
+                } else {
+                    Ok(TableCountResult {
+                        count: None,
+                        estimated: false,
+                        timed_out: true,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                    })
+                }
+            }
             Err(e) => Err(DbError::Internal(e.to_string())),
         }
     }

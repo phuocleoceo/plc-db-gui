@@ -220,9 +220,18 @@ export function buildConnectionUri(conn: ConnectionConfig): string {
   return `${scheme}://${user}${host}${port}${path}`;
 }
 
+export type SqlParamType = "auto" | "string" | "number" | "null" | "raw";
+
+function matchDollarQuoteTag(sql: string, pos: number): string | null {
+  if (sql[pos] !== "$") return null;
+  const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(pos));
+  return m ? m[0] : null;
+}
+
 /**
  * Extracts unique SQL parameter placeholders (`:name`, `@name`, `$1`) outside
- * single/double-quoted strings, line comments (`--`), and block comments (`/* ... *\/`).
+ * single/double-quoted strings (including MySQL `\'`), dollar-quoted strings (`$$...$$`),
+ * line comments (`--`), and block comments (`/* ... *\/`).
  * Ignores PostgreSQL type casts like `::text` or `::jsonb`.
  */
 export function extractSqlParameters(sql: string): string[] {
@@ -247,11 +256,13 @@ export function extractSqlParameters(sql: string): string[] {
       i += 2;
       continue;
     }
-    // Single-quoted string
+    // Single-quoted string (supports both '' and MySQL \')
     if (ch === "'") {
       i += 1;
       while (i < len) {
-        if (sql[i] === "'" && sql[i + 1] === "'") {
+        if (sql[i] === "\\" && i + 1 < len) {
+          i += 2;
+        } else if (sql[i] === "'" && sql[i + 1] === "'") {
           i += 2;
         } else if (sql[i] === "'") {
           i += 1;
@@ -276,6 +287,15 @@ export function extractSqlParameters(sql: string): string[] {
         }
       }
       continue;
+    }
+    // Postgres dollar-quoted string (`$$...$$` or `$tag$...$tag$`, P3-03)
+    if (ch === "$") {
+      const tag = matchDollarQuoteTag(sql, i);
+      if (tag) {
+        const closeIdx = sql.indexOf(tag, i + tag.length);
+        i = closeIdx >= 0 ? closeIdx + tag.length : len;
+        continue;
+      }
     }
     // Postgres type cast `::type`
     if (ch === ":" && next === ":") {
@@ -311,13 +331,14 @@ export function extractSqlParameters(sql: string): string[] {
 
 /**
  * Replaces parameter placeholders with safely formatted SQL literals outside
- * quotes and comments. Raw numeric values and `NULL` / `TRUE` / `FALSE` are kept
- * unquoted; strings are single-quoted with escaping.
+ * quotes, dollar-quotes, and comments (P3-03).
+ * Preserves leading-zero strings like `"00123"` as quoted strings in `auto` mode.
  */
 export function substituteSqlParameters(
   sql: string,
   values: Record<string, string>,
   rawMode?: Record<string, boolean>,
+  paramTypes?: Record<string, SqlParamType>,
 ): string {
   let out = "";
   let i = 0;
@@ -325,11 +346,19 @@ export function substituteSqlParameters(
 
   const formatVal = (token: string): string => {
     const raw = values[token] ?? "";
-    if (rawMode?.[token]) return raw;
+    const explicitType = paramTypes?.[token] ?? (rawMode?.[token] ? "raw" : "auto");
+    if (explicitType === "raw") return raw;
+    if (explicitType === "null") return "NULL";
+    if (explicitType === "string") return `'${raw.replace(/'/g, "''")}'`;
+    if (explicitType === "number") {
+      const t = raw.trim();
+      return /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(t) ? t : `'${raw.replace(/'/g, "''")}'`;
+    }
     const trimmed = raw.trim();
     if (trimmed === "" || trimmed.toUpperCase() === "NULL") return "NULL";
     if (/^(TRUE|FALSE)$/i.test(trimmed)) return trimmed.toUpperCase();
-    if (/^-?\d+(\.\d+)?$/.test(trimmed)) return trimmed;
+    // Preserve leading-zero numeric codes (e.g. "00123") as strings!
+    if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) return trimmed;
     return `'${raw.replace(/'/g, "''")}'`;
   };
 
@@ -355,7 +384,8 @@ export function substituteSqlParameters(
       const start = i;
       i += 1;
       while (i < len) {
-        if (sql[i] === "'" && sql[i + 1] === "'") i += 2;
+        if (sql[i] === "\\" && i + 1 < len) i += 2;
+        else if (sql[i] === "'" && sql[i + 1] === "'") i += 2;
         else if (sql[i] === "'") {
           i += 1;
           break;
@@ -376,6 +406,16 @@ export function substituteSqlParameters(
       }
       out += sql.slice(start, i);
       continue;
+    }
+    if (ch === "$") {
+      const tag = matchDollarQuoteTag(sql, i);
+      if (tag) {
+        const closeIdx = sql.indexOf(tag, i + tag.length);
+        const end = closeIdx >= 0 ? closeIdx + tag.length : len;
+        out += sql.slice(i, end);
+        i = end;
+        continue;
+      }
     }
     if (ch === ":" && next === ":") {
       out += "::";

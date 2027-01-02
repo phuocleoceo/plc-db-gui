@@ -1,5 +1,6 @@
 import { Save } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { errorText } from "../../lib/format";
 import { isModKey } from "../../lib/shortcuts";
 import { useUiStore } from "../../stores/useUiStore";
 import { Button, ModalDialog } from "../ui/primitives";
@@ -37,6 +38,12 @@ export function CloseTabDialog() {
     try {
       await prompt.onSave();
       closePrompt();
+    } catch (err) {
+      useUiStore.getState().pushToast({
+        kind: "error",
+        title: `Failed to save "${prompt.title}"`,
+        detail: errorText(err),
+      });
     } finally {
       setSaving(false);
     }

@@ -3,7 +3,7 @@
 ## 1. Yêu cầu môi trường
 
 - **Rust (stable)** qua [rustup.rs](https://rustup.rs/)
-- **Node.js (≥ 20)** (kèm sẵn `npm`)
+- **Node.js (≥ 24)** (kèm sẵn `npm`)
 - **macOS:** `xcode-select --install`
 - **Windows:** Visual Studio C++ Build Tools (*Desktop development with C++*) + WebView2 Runtime (có sẵn trên Windows 10/11)
 - **Linux (Ubuntu / Debian 22.04+):**

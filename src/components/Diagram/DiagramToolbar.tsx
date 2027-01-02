@@ -254,7 +254,7 @@ export function DiagramToolbar({
         >
           <ZoomOut className="h-3.5 w-3.5" />
         </Button>
-        <span className="w-10 text-center font-mono text-[11px] text-muted tabular-nums select-none">
+        <span className="w-10 text-center text-[11px] text-muted tabular-nums select-none">
           {Math.round(zoom * 100)}%
         </span>
         <Button

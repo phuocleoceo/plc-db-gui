@@ -80,12 +80,12 @@ impl SqlDialect {
         matches!(self, Self::Oracle)
     }
 
-    /// Clause appended after a LIKE pattern escaped with backslashes. Oracle has
-    /// no default LIKE escape character, so it must be declared explicitly.
+    /// Clause appended after a LIKE pattern escaped with backslashes. Engines without
+    /// a default backslash escape require an explicit `ESCAPE '\'` clause.
     pub fn like_escape_clause(self) -> &'static str {
         match self {
-            Self::Oracle => " ESCAPE '\\'",
-            _ => "",
+            Self::Oracle | Self::Sqlite | Self::Mssql | Self::DuckDb => " ESCAPE '\\'",
+            Self::Postgres | Self::MySql | Self::ClickHouse => "",
         }
     }
 
@@ -104,13 +104,18 @@ impl SqlDialect {
         match value {
             DbValue::Null => "NULL".to_string(),
             DbValue::Bool(b) => self.bool_literal(*b).to_string(),
-            DbValue::Int64(s) | DbValue::Decimal(s) => {
-                // Validate numeric string to prevent injection
-                if s.chars()
-                    .all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
-                    && !s.is_empty()
-                {
-                    s.clone()
+            DbValue::Int64(s) => {
+                let trimmed = s.trim();
+                if trimmed.parse::<i128>().is_ok() {
+                    trimmed.to_string()
+                } else {
+                    self.quote_string(s)
+                }
+            }
+            DbValue::Decimal(s) => {
+                let trimmed = s.trim();
+                if is_valid_sql_decimal(trimmed) {
+                    trimmed.to_string()
                 } else {
                     self.quote_string(s)
                 }
@@ -206,4 +211,84 @@ fn oracle_datetime_literal(raw: &str, timestamp: bool) -> Option<String> {
     };
     // `TIMESTAMP '… +07:00'` is a valid TIMESTAMP WITH TIME ZONE literal too.
     Some(format!("TIMESTAMP '{body}'"))
+}
+
+/// Validates a SQL decimal / scientific numeric literal (`^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$`).
+pub(crate) fn is_valid_sql_decimal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let has_int = i > int_start;
+    let mut has_frac = false;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        has_frac = i > frac_start;
+    }
+    if !has_int && !has_frac {
+        return false;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_literal_rejects_malformed_numeric_injection() {
+        assert_eq!(
+            SqlDialect::Postgres.format_literal(&DbValue::Int64("--".into())),
+            "'--'"
+        );
+        assert_eq!(
+            SqlDialect::Postgres.format_literal(&DbValue::Int64("1--2".into())),
+            "'1--2'"
+        );
+        assert_eq!(
+            SqlDialect::Postgres.format_literal(&DbValue::Int64("-42".into())),
+            "-42"
+        );
+        assert_eq!(
+            SqlDialect::Postgres.format_literal(&DbValue::Decimal("1e-5".into())),
+            "1e-5"
+        );
+        assert_eq!(
+            SqlDialect::Postgres.format_literal(&DbValue::Decimal("1..2".into())),
+            "'1..2'"
+        );
+        assert_eq!(
+            SqlDialect::Postgres.format_literal(&DbValue::Decimal(".".into())),
+            "'.'"
+        );
+        assert_eq!(
+            SqlDialect::Postgres.format_literal(&DbValue::Decimal("1e".into())),
+            "'1e'"
+        );
+    }
 }

@@ -39,9 +39,10 @@ use plc_db_core::{
     CachedColumnMeta, CellInspectorPayload, CheckedStatement, ColumnDef, ColumnMeta,
     ConnectionConfig, ConnectionTestResult, CountMode, DatabaseEngine, DatabaseInfo, DbDriver,
     DbError, DbResult, DbSession, DbValue, ExplainResult, FetchLimits, ForeignKeyDef,
-    HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RowBatch, RowBatcher, RowLocator,
-    SchemaCache, SchemaInfo, SslMode, TableCountResult, TableDataRequest, TableKind, TableRef,
-    TableStructure, TableSummary, TransactionState, TruncatedKind, UniqueConstraintDef,
+    HiddenRowIdKind, IndexDef, PrimaryKeyDef, QueryResult, RoutineDef, RowBatch, RowBatcher,
+    RowLocator, SchemaCache, SchemaInfo, SequenceDef, SslMode, TableCountResult, TableDataRequest,
+    TableKind, TableRef, TableStructure, TableSummary, TransactionState, TriggerDef, TruncatedKind,
+    TypeDef, UniqueConstraintDef,
 };
 use plc_db_sql::{
     build_column_comment_sql, build_count_sql, build_oracle_select_page_sql_bound,
@@ -89,7 +90,7 @@ impl DbDriver for OracleDriver {
             conn: RwLock::new(Arc::new(conn)),
             config: config.clone(),
             read_only: config.read_only,
-            auto_commit: config.auto_commit,
+            auto_commit: AtomicBool::new(config.auto_commit),
             explicit_tx: AtomicBool::new(false),
             tx: Mutex::new(SessionTracker::default()),
             current_schema: Mutex::new(current_schema),
@@ -252,16 +253,20 @@ const ALL_REFERENCING_SQL: &str = "SELECT DISTINCT c.OWNER, c.TABLE_NAME \
        AND r.OWNER = :1 AND r.TABLE_NAME = :2 \
      ORDER BY 1, 2";
 
-const USER_TABLES_SQL: &str = "SELECT TABLE_NAME, 'T', NUM_ROWS FROM USER_TABLES \
+const USER_TABLES_SQL: &str = "SELECT TABLE_NAME, 'T', NUM_ROWS, PARTITIONED FROM USER_TABLES \
      WHERE NESTED = 'NO' AND SECONDARY = 'N' AND DROPPED = 'NO' \
      UNION ALL \
-     SELECT VIEW_NAME, 'V', NULL FROM USER_VIEWS \
+     SELECT VIEW_NAME, 'V', NULL, 'NO' FROM USER_VIEWS \
+     UNION ALL \
+     SELECT MVIEW_NAME, 'M', NULL, 'NO' FROM USER_MVIEWS \
      ORDER BY 1";
 
-const ALL_TABLES_SQL: &str = "SELECT TABLE_NAME, 'T', NUM_ROWS FROM ALL_TABLES \
+const ALL_TABLES_SQL: &str = "SELECT TABLE_NAME, 'T', NUM_ROWS, PARTITIONED FROM ALL_TABLES \
      WHERE OWNER = :1 AND NESTED = 'NO' AND SECONDARY = 'N' AND DROPPED = 'NO' \
      UNION ALL \
-     SELECT VIEW_NAME, 'V', NULL FROM ALL_VIEWS WHERE OWNER = :2 \
+     SELECT VIEW_NAME, 'V', NULL, 'NO' FROM ALL_VIEWS WHERE OWNER = :2 \
+     UNION ALL \
+     SELECT MVIEW_NAME, 'M', NULL, 'NO' FROM ALL_MVIEWS WHERE OWNER = :3 \
      ORDER BY 1";
 
 /// Optimizer row count of one table (-1: never analyzed, or not a table).
@@ -402,7 +407,7 @@ pub struct OracleSession {
     conn: RwLock<Arc<Connection>>,
     config: ConnectionConfig,
     read_only: bool,
-    auto_commit: bool,
+    auto_commit: AtomicBool,
     /// Between `begin_transaction` and `commit` / `rollback`: auto-commit is paused.
     explicit_tx: AtomicBool,
     tx: Mutex<SessionTracker>,
@@ -783,7 +788,7 @@ async fn fetch_rows(
 impl OracleSession {
     /// Whether each statement is committed right after it ran.
     fn commits_each(&self) -> bool {
-        self.auto_commit && !self.explicit_tx.load(Ordering::Relaxed)
+        self.auto_commit.load(Ordering::Relaxed) && !self.explicit_tx.load(Ordering::Relaxed)
     }
 
     fn resolve_schema(&self, schema: Option<&str>) -> String {
@@ -1364,23 +1369,196 @@ impl DbSession for OracleSession {
             self.fetch_session_rows(&conn, USER_TABLES_SQL, &[], None, None)
                 .await?
         } else {
-            let binds = [param(&owner), param(&owner)];
+            let binds = [param(&owner), param(&owner), param(&owner)];
             self.fetch_session_rows(&conn, ALL_TABLES_SQL, &binds, None, None)
                 .await?
         };
         Ok(fetched
             .rows
             .iter()
-            .map(|r| TableSummary {
+            .map(|r| {
+                let tag = str_at(r, 1);
+                TableSummary {
+                    schema: Some(owner.clone()),
+                    name: str_at(r, 0),
+                    kind: match tag.as_str() {
+                        "V" => TableKind::View,
+                        "M" => TableKind::MaterializedView,
+                        _ => TableKind::Table,
+                    },
+                    row_count_estimate: int_at(r, 2).and_then(|n| u64::try_from(n).ok()),
+                    comment: None,
+                    is_partitioned: str_at(r, 3).eq_ignore_ascii_case("YES"),
+                    partition_parent: None,
+                }
+            })
+            .collect())
+    }
+
+    async fn list_triggers(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+    ) -> DbResult<Vec<TriggerDef>> {
+        self.maybe_recycle().await?;
+        let owner = self.resolve_schema(schema);
+        let conn = self.live_conn().await?;
+        let fetched = if owner == self.session_user {
+            self.fetch_session_rows(
+                &conn,
+                "SELECT TRIGGER_NAME, TABLE_NAME, TRIGGER_TYPE, TRIGGERING_EVENT \
+                 FROM USER_TRIGGERS ORDER BY TRIGGER_NAME",
+                &[],
+                None,
+                None,
+            )
+            .await?
+        } else {
+            self.fetch_session_rows(
+                &conn,
+                "SELECT TRIGGER_NAME, TABLE_NAME, TRIGGER_TYPE, TRIGGERING_EVENT \
+                 FROM ALL_TRIGGERS WHERE OWNER = :1 ORDER BY TRIGGER_NAME",
+                &[param(&owner)],
+                None,
+                None,
+            )
+            .await?
+        };
+        Ok(fetched
+            .rows
+            .iter()
+            .map(|r| TriggerDef {
+                name: str_at(r, 0),
+                table_name: str_at(r, 1),
+                timing: str_at(r, 2),
+                event: str_at(r, 3),
+                definition: None,
+            })
+            .collect())
+    }
+
+    async fn list_routines(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+    ) -> DbResult<Vec<RoutineDef>> {
+        self.maybe_recycle().await?;
+        let owner = self.resolve_schema(schema);
+        let conn = self.live_conn().await?;
+        let fetched = if owner == self.session_user {
+            self.fetch_session_rows(
+                &conn,
+                "SELECT OBJECT_NAME, OBJECT_TYPE FROM USER_OBJECTS \
+                 WHERE OBJECT_TYPE IN ('FUNCTION', 'PROCEDURE', 'PACKAGE') \
+                 ORDER BY OBJECT_TYPE, OBJECT_NAME",
+                &[],
+                None,
+                None,
+            )
+            .await?
+        } else {
+            self.fetch_session_rows(
+                &conn,
+                "SELECT OBJECT_NAME, OBJECT_TYPE FROM ALL_OBJECTS \
+                 WHERE OWNER = :1 AND OBJECT_TYPE IN ('FUNCTION', 'PROCEDURE', 'PACKAGE') \
+                 ORDER BY OBJECT_TYPE, OBJECT_NAME",
+                &[param(&owner)],
+                None,
+                None,
+            )
+            .await?
+        };
+        Ok(fetched
+            .rows
+            .iter()
+            .map(|r| RoutineDef {
                 schema: Some(owner.clone()),
                 name: str_at(r, 0),
-                kind: if str_at(r, 1) == "V" {
-                    TableKind::View
-                } else {
-                    TableKind::Table
-                },
-                row_count_estimate: int_at(r, 2).and_then(|n| u64::try_from(n).ok()),
-                comment: None,
+                kind: str_at(r, 1),
+                return_type: None,
+            })
+            .collect())
+    }
+
+    async fn list_sequences(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+    ) -> DbResult<Vec<SequenceDef>> {
+        self.maybe_recycle().await?;
+        let owner = self.resolve_schema(schema);
+        let conn = self.live_conn().await?;
+        let fetched = if owner == self.session_user {
+            self.fetch_session_rows(
+                &conn,
+                "SELECT SEQUENCE_NAME, MIN_VALUE, INCREMENT_BY, LAST_NUMBER, CYCLE_FLAG \
+                 FROM USER_SEQUENCES ORDER BY SEQUENCE_NAME",
+                &[],
+                None,
+                None,
+            )
+            .await?
+        } else {
+            self.fetch_session_rows(
+                &conn,
+                "SELECT SEQUENCE_NAME, MIN_VALUE, INCREMENT_BY, LAST_NUMBER, CYCLE_FLAG \
+                 FROM ALL_SEQUENCES WHERE SEQUENCE_OWNER = :1 ORDER BY SEQUENCE_NAME",
+                &[param(&owner)],
+                None,
+                None,
+            )
+            .await?
+        };
+        Ok(fetched
+            .rows
+            .iter()
+            .map(|r| SequenceDef {
+                schema: Some(owner.clone()),
+                name: str_at(r, 0),
+                data_type: Some("NUMBER".into()),
+                start_value: opt_str_at(r, 1),
+                increment_by: opt_str_at(r, 2),
+                last_value: opt_str_at(r, 3),
+                is_cycle: opt_str_at(r, 4).map(|s| s.eq_ignore_ascii_case("Y")),
+            })
+            .collect())
+    }
+
+    async fn list_types(
+        &self,
+        _database: Option<&str>,
+        schema: Option<&str>,
+    ) -> DbResult<Vec<TypeDef>> {
+        self.maybe_recycle().await?;
+        let owner = self.resolve_schema(schema);
+        let conn = self.live_conn().await?;
+        let fetched = if owner == self.session_user {
+            self.fetch_session_rows(
+                &conn,
+                "SELECT TYPE_NAME, TYPECODE FROM USER_TYPES ORDER BY TYPE_NAME",
+                &[],
+                None,
+                None,
+            )
+            .await?
+        } else {
+            self.fetch_session_rows(
+                &conn,
+                "SELECT TYPE_NAME, TYPECODE FROM ALL_TYPES WHERE OWNER = :1 ORDER BY TYPE_NAME",
+                &[param(&owner)],
+                None,
+                None,
+            )
+            .await?
+        };
+        Ok(fetched
+            .rows
+            .iter()
+            .map(|r| TypeDef {
+                schema: Some(owner.clone()),
+                name: str_at(r, 0),
+                kind: opt_str_at(r, 1).unwrap_or_else(|| "OBJECT".into()),
+                definition: None,
             })
             .collect())
     }
@@ -1541,6 +1719,83 @@ impl DbSession for OracleSession {
             entry.columns.push(col);
         }
 
+        // Fetch Oracle partitions & partitioning strategy when table is partitioned.
+        let (partition_strategy, partitions) = if kind == TableKind::Table {
+            let conn = self.live_conn().await?;
+            let strategy = if own {
+                self.fetch_session_rows(
+                    &conn,
+                    "SELECT PARTITIONING_TYPE FROM USER_PART_TABLES WHERE TABLE_NAME = :1",
+                    &[param(table)],
+                    Some(1),
+                    None,
+                )
+                .await
+                .ok()
+            } else {
+                self.fetch_session_rows(
+                    &conn,
+                    "SELECT PARTITIONING_TYPE FROM ALL_PART_TABLES WHERE OWNER = :1 AND TABLE_NAME = :2",
+                    &[param(&owner), param(table)],
+                    Some(1),
+                    None,
+                )
+                .await
+                .ok()
+            }
+            .and_then(|f| f.rows.first().map(|r| str_at(r, 0)))
+            .filter(|s| !s.is_empty());
+
+            let parts = if strategy.is_some() {
+                let p_res = if own {
+                    self.fetch_session_rows(
+                        &conn,
+                        "SELECT PARTITION_NAME, TABLESPACE_NAME, NUM_ROWS \
+                         FROM USER_TAB_PARTITIONS WHERE TABLE_NAME = :1 \
+                         ORDER BY PARTITION_POSITION",
+                        &[param(table)],
+                        None,
+                        None,
+                    )
+                    .await
+                    .ok()
+                } else {
+                    self.fetch_session_rows(
+                        &conn,
+                        "SELECT PARTITION_NAME, TABLESPACE_NAME, NUM_ROWS \
+                         FROM ALL_TAB_PARTITIONS WHERE TABLE_OWNER = :1 AND TABLE_NAME = :2 \
+                         ORDER BY PARTITION_POSITION",
+                        &[param(&owner), param(table)],
+                        None,
+                        None,
+                    )
+                    .await
+                    .ok()
+                };
+                p_res
+                    .map(|f| {
+                        f.rows
+                            .iter()
+                            .map(|r| plc_db_core::PartitionInfo {
+                                schema: Some(owner.clone()),
+                                name: str_at(r, 0),
+                                strategy: strategy.clone(),
+                                expression: opt_str_at(r, 1).map(|ts| format!("TABLESPACE {ts}")),
+                                row_count_estimate: int_at(r, 2)
+                                    .and_then(|n| u64::try_from(n).ok()),
+                                is_table: false,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            };
+            (strategy, parts)
+        } else {
+            (None, vec![])
+        };
+
         Ok(TableStructure {
             schema: Some(owner),
             name: table.to_string(),
@@ -1554,6 +1809,9 @@ impl DbSession for OracleSession {
             comment: table_comment,
             // Materialized views have a ROWID too, but stay read-only.
             hidden_row_id: (kind == TableKind::Table).then_some(HiddenRowIdKind::OracleRowid),
+            partition_strategy,
+            partitions,
+            partition_parent: None,
         })
     }
 
@@ -1588,10 +1846,18 @@ impl DbSession for OracleSession {
         name: &str,
     ) -> DbResult<String> {
         let owner = self.resolve_schema(schema);
-        let kind = if object_type.eq_ignore_ascii_case("view") {
-            "VIEW"
-        } else {
-            "TABLE"
+        let kind = match object_type.to_ascii_lowercase().as_str() {
+            "view" => "VIEW",
+            "materialized_view" | "materializedview" => "MATERIALIZED_VIEW",
+            "trigger" => "TRIGGER",
+            "function" => "FUNCTION",
+            "procedure" => "PROCEDURE",
+            "package" => "PACKAGE",
+            "index" => "INDEX",
+            "sequence" => "SEQUENCE",
+            "type" | "object" | "collection" => "TYPE",
+            "synonym" => "SYNONYM",
+            _ => "TABLE",
         };
         let mut ddl = {
             let conn = self.live_conn().await?;
@@ -1688,6 +1954,8 @@ impl DbSession for OracleSession {
                 kind,
                 row_count_estimate: None,
                 comment: None,
+                is_partitioned: false,
+                partition_parent: None,
             });
         }
         Ok(SchemaCache {
@@ -1865,8 +2133,10 @@ impl DbSession for OracleSession {
         let dialect = SqlDialect::Oracle;
         let target = dialect.quote_table(schema, table);
         let cols: Vec<String> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
-        let into = format!("INTO {target} ({}) VALUES ", cols.join(", "));
-        // Multi-row INSERT ALL (Oracle has no multi-row VALUES before 23ai).
+        let col_list = cols.join(", ");
+        let into = format!("INTO {target} ({col_list}) VALUES ");
+        // Prefer fast multi-row INSERT ALL; if table has an IDENTITY column or sequence
+        // trigger (ORA-32795 / ORA-02287), fall back to PL/SQL BEGIN ... END; batch blocks (P2-04).
         let statements: Vec<String> = rows
             .chunks(200)
             .map(|chunk| {
@@ -1881,7 +2151,35 @@ impl DbSession for OracleSession {
                 format!("INSERT ALL {} SELECT 1 FROM DUAL", parts.join(" "))
             })
             .collect();
-        self.execute_transaction(&statements, cancel).await
+        match self.execute_transaction(&statements, cancel.clone()).await {
+            Ok(n) => Ok(n),
+            Err(err)
+                if err.to_string().contains("ORA-32795")
+                    || err.to_string().contains("ORA-02287") =>
+            {
+                let mut plsql_blocks = Vec::new();
+                let mut block = String::from("BEGIN\n");
+                for row in rows {
+                    let vals: Vec<String> = row.iter().map(|v| dialect.format_literal(v)).collect();
+                    let stmt = format!(
+                        "  INSERT INTO {target} ({col_list}) VALUES ({});\n",
+                        vals.join(", ")
+                    );
+                    if block.len() + stmt.len() > 128 * 1024 && block.len() > 6 {
+                        block.push_str("END;");
+                        plsql_blocks.push(block);
+                        block = String::from("BEGIN\n");
+                    }
+                    block.push_str(&stmt);
+                }
+                if block.len() > 6 {
+                    block.push_str("END;");
+                    plsql_blocks.push(block);
+                }
+                self.execute_transaction(&plsql_blocks, cancel).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn query_table_page(
@@ -2132,10 +2430,19 @@ impl DbSession for OracleSession {
             .map(|t| (t.pending, t.pending_statements))
             .unwrap_or_default();
         TransactionState {
-            manual: !self.auto_commit,
+            manual: !self.auto_commit.load(Ordering::Relaxed)
+                || self.explicit_tx.load(Ordering::Relaxed),
             pending,
             pending_statements,
         }
+    }
+
+    async fn set_auto_commit(&self, auto_commit: bool) -> DbResult<TransactionState> {
+        self.auto_commit.store(auto_commit, Ordering::Relaxed);
+        if auto_commit && self.transaction_state().pending {
+            self.commit().await?;
+        }
+        Ok(self.transaction_state())
     }
 
     async fn commit(&self) -> DbResult<()> {

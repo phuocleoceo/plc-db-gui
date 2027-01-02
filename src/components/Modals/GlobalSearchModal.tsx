@@ -60,11 +60,15 @@ export function GlobalSearchModal() {
     }
   };
 
+  const prevOpenRef = useRef(false);
   useEffect(() => {
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
     if (!open) {
       cancelActiveSearch();
       return;
     }
+    if (!justOpened) return;
     const initial =
       (selectedSessionId && sqlSessions.some((s) => s.sessionId === selectedSessionId)
         ? selectedSessionId
@@ -73,6 +77,8 @@ export function GlobalSearchModal() {
     setDataSchema(schemaBySession[initial]?.schemas[0]?.name ?? "");
     setDataError(null);
   }, [open, selectedSessionId, sqlSessions, schemaBySession]);
+
+  useEffect(() => () => cancelActiveSearch(), []);
 
   const session = activeSessions[sessionId];
   const meta = schemaBySession[sessionId];
@@ -128,6 +134,7 @@ export function GlobalSearchModal() {
           maxHitsPerTable: 10,
         },
         (evt) => {
+          if (activeExecIdRef.current !== execId) return;
           if (evt.event === "progress") {
             setDataProgress(
               `Scanning ${evt.data.scanned}/${evt.data.total}: ${evt.data.table}...`,
@@ -298,7 +305,7 @@ export function GlobalSearchModal() {
                           )}
                         </span>
                         {hit.dataType && (
-                          <span className="font-mono text-[10px] text-muted">{hit.dataType}</span>
+                          <span className="text-[10px] text-muted">{hit.dataType}</span>
                         )}
                         {hit.isPrimaryKey && <Badge variant="staging">PK</Badge>}
                       </div>
@@ -381,7 +388,7 @@ export function GlobalSearchModal() {
                           {hit.schema ? `${hit.schema}.${hit.table}` : hit.table}
                           <span className="text-primary">.{hit.column}</span>
                         </div>
-                        <div className="truncate font-mono text-[11px] text-muted">
+                        <div className="truncate text-[11px] text-muted">
                           {hit.matchedValue}
                         </div>
                       </div>

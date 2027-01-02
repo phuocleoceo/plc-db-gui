@@ -157,22 +157,44 @@ fn detect_syntax_error(trimmed: &str) -> Option<(String, usize)> {
 /// - `BETWEEN 10 AND 20`
 /// - Plain text `foo` defaults to case-insensitive contains (`ILIKE '%foo%'`)
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterScalar {
+    pub value: String,
+    pub quoted: bool,
+}
+
+impl FilterScalar {
+    pub fn unquoted(value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            quoted: false,
+        }
+    }
+
+    pub fn quoted(value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            quoted: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilterExpr {
     IsNull,
     IsNotNull,
-    Eq(String),
-    Neq(String),
-    Gt(String),
-    Gte(String),
-    Lt(String),
-    Lte(String),
+    Eq(FilterScalar),
+    Neq(FilterScalar),
+    Gt(FilterScalar),
+    Gte(FilterScalar),
+    Lt(FilterScalar),
+    Lte(FilterScalar),
     Contains(String),
     NotContains(String),
     StartsWith(String),
     EndsWith(String),
-    In(Vec<String>),
-    NotIn(Vec<String>),
-    Between(String, String),
+    In(Vec<FilterScalar>),
+    NotIn(Vec<FilterScalar>),
+    Between(FilterScalar, FilterScalar),
 }
 
 /// Parses an Excel-like filter expression into a `FilterExpr` AST using `winnow`.
@@ -270,17 +292,17 @@ fn parse_between(input: &mut &str) -> ModalResult<FilterExpr> {
 
 fn parse_contains(input: &mut &str) -> ModalResult<FilterExpr> {
     let (_, _, val) = ('~', multispace0, parse_rest_value).parse_next(input)?;
-    Ok(FilterExpr::Contains(val))
+    Ok(FilterExpr::Contains(val.value))
 }
 
 fn parse_not_contains(input: &mut &str) -> ModalResult<FilterExpr> {
     let (_, _, val) = ("!~", multispace0, parse_rest_value).parse_next(input)?;
-    Ok(FilterExpr::NotContains(val))
+    Ok(FilterExpr::NotContains(val.value))
 }
 
 fn parse_starts_with(input: &mut &str) -> ModalResult<FilterExpr> {
     let (_, val) = ('^', parse_rest_value).parse_next(input)?;
-    Ok(FilterExpr::StartsWith(val))
+    Ok(FilterExpr::StartsWith(val.value))
 }
 
 fn parse_comparison(input: &mut &str) -> ModalResult<FilterExpr> {
@@ -299,47 +321,103 @@ fn parse_comparison(input: &mut &str) -> ModalResult<FilterExpr> {
     Ok(expr)
 }
 
-fn parse_list_item(input: &mut &str) -> ModalResult<String> {
+fn parse_list_item(input: &mut &str) -> ModalResult<FilterScalar> {
     alt((
-        delimited('\'', take_while(0.., |c| c != '\''), '\'').map(str::to_string),
-        delimited('"', take_while(0.., |c| c != '"'), '"').map(str::to_string),
-        take_while(1.., |c: char| c != ',' && c != ')').map(|s: &str| s.trim().to_string()),
+        delimited('\'', take_while(0.., |c| c != '\''), '\'')
+            .map(|s: &str| FilterScalar::quoted(s)),
+        delimited('"', take_while(0.., |c| c != '"'), '"').map(|s: &str| FilterScalar::quoted(s)),
+        take_while(1.., |c: char| c != ',' && c != ')')
+            .map(|s: &str| FilterScalar::unquoted(s.trim())),
     ))
     .parse_next(input)
 }
 
-fn parse_token_value(input: &mut &str) -> ModalResult<String> {
+fn parse_token_value(input: &mut &str) -> ModalResult<FilterScalar> {
     alt((
-        delimited('\'', take_while(0.., |c| c != '\''), '\'').map(str::to_string),
-        take_while(1.., |c: char| !c.is_whitespace()).map(str::to_string),
+        delimited('\'', take_while(0.., |c| c != '\''), '\'')
+            .map(|s: &str| FilterScalar::quoted(s)),
+        take_while(1.., |c: char| !c.is_whitespace()).map(FilterScalar::unquoted),
     ))
     .parse_next(input)
 }
 
-fn parse_rest_value(input: &mut &str) -> ModalResult<String> {
+fn parse_rest_value(input: &mut &str) -> ModalResult<FilterScalar> {
     let quoted = opt(delimited('\'', take_while(0.., |c| c != '\''), '\'')).parse_next(input)?;
     if let Some(q) = quoted {
-        return Ok(q.to_string());
+        return Ok(FilterScalar::quoted(q));
     }
     let raw = take_while(1.., |_| true).parse_next(input)?;
-    Ok(raw.trim().to_string())
+    Ok(FilterScalar::unquoted(raw.trim()))
 }
 
-fn format_scalar_value(val: &str, dialect: SqlDialect) -> String {
+fn format_scalar_value(scalar: &FilterScalar, dialect: SqlDialect) -> String {
+    if scalar.quoted {
+        return dialect.quote_string(&scalar.value);
+    }
+    let val = scalar.value.as_str();
     if val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("false") {
         let is_true = val.eq_ignore_ascii_case("true");
         return dialect.bool_literal(is_true).into();
     }
-    if val.parse::<i64>().is_ok() || val.parse::<f64>().is_ok() {
+    if val.parse::<i64>().is_ok() || val.parse::<f64>().is_ok_and(f64::is_finite) {
         return val.to_string();
     }
     dialect.quote_string(val)
 }
 
-fn escape_like_pattern(val: &str) -> String {
-    val.replace('\\', "\\\\")
+pub fn escape_like_pattern_for_dialect(val: &str, dialect: SqlDialect) -> String {
+    let escaped = val
+        .replace('\\', "\\\\")
         .replace('%', "\\%")
-        .replace('_', "\\_")
+        .replace('_', "\\_");
+    if dialect == SqlDialect::Mssql {
+        escaped.replace('[', "\\[")
+    } else {
+        escaped
+    }
+}
+
+/// Builds a safe, dialect-quoted `LIKE` / `ILIKE` substring pattern literal
+/// (`'%escaped%'` plus any required `ESCAPE '\'` clause).
+pub fn build_like_pattern(dialect: SqlDialect, needle: &str) -> String {
+    let escaped = escape_like_pattern_for_dialect(needle, dialect);
+    let wrapped = format!("%{escaped}%");
+    let quoted = if dialect == SqlDialect::Mssql {
+        format!("N{}", dialect.quote_string(&wrapped))
+    } else {
+        dialect.quote_string(&wrapped)
+    };
+    format!("{quoted}{}", dialect.like_escape_clause())
+}
+
+/// Builds a safe case-insensitive substring predicate for global search across columns.
+pub fn build_search_like_predicate(dialect: SqlDialect, quoted_col: &str, needle: &str) -> String {
+    match dialect {
+        SqlDialect::Postgres => {
+            let pat = build_like_pattern(dialect, needle);
+            format!("CAST({quoted_col} AS TEXT) ILIKE {pat}")
+        }
+        SqlDialect::MySql => {
+            let lower_needle = needle.to_lowercase();
+            let pat = build_like_pattern(dialect, &lower_needle);
+            format!("LOWER(CAST({quoted_col} AS CHAR)) LIKE {pat}")
+        }
+        SqlDialect::Mssql => {
+            let lower_needle = needle.to_lowercase();
+            let pat = build_like_pattern(dialect, &lower_needle);
+            format!("LOWER(CAST({quoted_col} AS NVARCHAR(MAX))) LIKE {pat}")
+        }
+        SqlDialect::Oracle => {
+            let upper_needle = needle.to_uppercase();
+            let pat = build_like_pattern(dialect, &upper_needle);
+            format!("UPPER(TO_CHAR({quoted_col})) LIKE {pat}")
+        }
+        SqlDialect::Sqlite | SqlDialect::DuckDb | SqlDialect::ClickHouse => {
+            let lower_needle = needle.to_lowercase();
+            let pat = build_like_pattern(dialect, &lower_needle);
+            format!("LOWER(CAST({quoted_col} AS TEXT)) LIKE {pat}")
+        }
+    }
 }
 
 /// Compiles a `FilterExpr` AST into a safe SQL predicate for `column`.
@@ -376,19 +454,19 @@ pub fn compile_filter_expr(column: &str, expr: &FilterExpr, dialect: SqlDialect)
         FilterExpr::Lte(v) => format!("{col} <= {}", format_scalar_value(v, dialect)),
         FilterExpr::Contains(v) => format!(
             "{like_col} {like_op} {}",
-            like_pat(format!("%{}%", escape_like_pattern(v)))
+            like_pat(format!("%{}%", escape_like_pattern_for_dialect(v, dialect)))
         ),
         FilterExpr::NotContains(v) => format!(
             "{like_col} NOT {like_op} {}",
-            like_pat(format!("%{}%", escape_like_pattern(v)))
+            like_pat(format!("%{}%", escape_like_pattern_for_dialect(v, dialect)))
         ),
         FilterExpr::StartsWith(v) => format!(
             "{like_col} {like_op} {}",
-            like_pat(format!("{}%", escape_like_pattern(v)))
+            like_pat(format!("{}%", escape_like_pattern_for_dialect(v, dialect)))
         ),
         FilterExpr::EndsWith(v) => format!(
             "{like_col} {like_op} {}",
-            like_pat(format!("%{}", escape_like_pattern(v)))
+            like_pat(format!("%{}", escape_like_pattern_for_dialect(v, dialect)))
         ),
         FilterExpr::In(vals) => {
             let formatted: Vec<String> = vals
@@ -442,11 +520,15 @@ mod tests {
     fn parses_excel_like_filters() {
         assert_eq!(
             parse_filter_expression("=42").unwrap(),
-            FilterExpr::Eq("42".into())
+            FilterExpr::Eq(FilterScalar::unquoted("42"))
+        );
+        assert_eq!(
+            parse_filter_expression("='42'").unwrap(),
+            FilterExpr::Eq(FilterScalar::quoted("42"))
         );
         assert_eq!(
             parse_filter_expression(">100").unwrap(),
-            FilterExpr::Gt("100".into())
+            FilterExpr::Gt(FilterScalar::unquoted("100"))
         );
         assert_eq!(
             parse_filter_expression("~alice").unwrap(),
@@ -459,11 +541,59 @@ mod tests {
         );
         assert_eq!(
             parse_filter_expression("IN (1, 2, 'three')").unwrap(),
-            FilterExpr::In(vec!["1".into(), "2".into(), "three".into()])
+            FilterExpr::In(vec![
+                FilterScalar::unquoted("1"),
+                FilterScalar::unquoted("2"),
+                FilterScalar::quoted("three"),
+            ])
         );
         assert_eq!(
             parse_filter_expression("BETWEEN 10 AND 20").unwrap(),
-            FilterExpr::Between("10".into(), "20".into())
+            FilterExpr::Between(FilterScalar::unquoted("10"), FilterScalar::unquoted("20"))
+        );
+    }
+
+    #[test]
+    fn search_like_predicate_blocks_mysql_backslash_sqli_and_escapes_wildcards() {
+        let pred = build_search_like_predicate(SqlDialect::MySql, "`name`", r"\' OR 1=1 --");
+        // LIKE escaping doubles `\` -> `\\`, and MySQL string quoting doubles each `\` again -> `\\\\`.
+        assert!(pred.contains(r"'%\\\\'' or 1=1 --%'"), "got: {pred}");
+
+        let wild = build_search_like_predicate(SqlDialect::Sqlite, "\"code\"", "100%_test");
+        assert_eq!(
+            wild,
+            r#"LOWER(CAST("code" AS TEXT)) LIKE '%100\%\_test%' ESCAPE '\'"#
+        );
+
+        let mssql = build_search_like_predicate(SqlDialect::Mssql, "[name]", "a[b]%");
+        assert_eq!(
+            mssql,
+            r#"LOWER(CAST([name] AS NVARCHAR(MAX))) LIKE N'%a\[b]\%%' ESCAPE '\'"#
+        );
+    }
+
+    #[test]
+    fn quotes_non_finite_floats_and_preserves_quoted_scalars() {
+        let filters = vec![
+            ColumnFilter {
+                column: "label".into(),
+                expression: "=NaN".into(),
+            },
+            ColumnFilter {
+                column: "code".into(),
+                expression: "='42'".into(),
+            },
+            ColumnFilter {
+                column: "flag".into(),
+                expression: "='true'".into(),
+            },
+        ];
+        let sql = build_where_clause(&filters, SqlDialect::Postgres)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sql,
+            "\"label\" = 'NaN' AND \"code\" = '42' AND \"flag\" = 'true'"
         );
     }
 

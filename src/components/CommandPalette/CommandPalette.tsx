@@ -1,3 +1,4 @@
+import * as Dialog from "@radix-ui/react-dialog";
 import { Command } from "cmdk";
 import {
   Activity,
@@ -26,7 +27,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { errorText } from "../../lib/format";
 import { formatShortcut } from "../../lib/shortcuts";
 import { useChangesetStore } from "../../stores/useChangesetStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
@@ -66,6 +68,7 @@ export function CommandPalette() {
   const selectSession = useConnectionStore((s) => s.selectSession);
 
   const schemaBySession = useSchemaStore((s) => s.bySession);
+  const loadSessionMetadata = useSchemaStore((s) => s.loadSessionMetadata);
   const tabs = useWorkspaceStore((s) => s.tabs);
   const openTableTab = useWorkspaceStore((s) => s.openTableTab);
   const openStructureTab = useWorkspaceStore((s) => s.openStructureTab);
@@ -73,47 +76,70 @@ export function CommandPalette() {
   const openDiagramTab = useWorkspaceStore((s) => s.openDiagramTab);
   const openMonitorTab = useWorkspaceStore((s) => s.openMonitorTab);
   const openQueryBuilderTab = useWorkspaceStore((s) => s.openQueryBuilderTab);
+  const restoreDrafts = useWorkspaceStore((s) => s.restoreDrafts);
   const closedTabs = useWorkspaceStore((s) => s.closedTabs);
   const reopenLastClosedTab = useWorkspaceStore((s) => s.reopenLastClosedTab);
   const closeAllTabs = useWorkspaceStore((s) => s.closeAllTabs);
   const discardChangesetTab = useChangesetStore((s) => s.discardTab);
+
+  const [search, setSearch] = useState("");
+
+  useEffect(() => {
+    if (!open) setSearch("");
+  }, [open]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setOpen(!open);
-      } else if (open && e.key === "Escape") {
-        e.preventDefault();
-        setOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, setOpen]);
 
-  if (!open) return null;
-
   const activeSession = selectedSessionId ? activeSessions[selectedSessionId] : undefined;
-  const activeTables = selectedSessionId
-    ? schemaBySession[selectedSessionId]?.cache?.tables ?? []
-    : [];
+  const activeTables = useMemo(
+    () => (selectedSessionId ? (schemaBySession[selectedSessionId]?.cache?.tables ?? []) : []),
+    [selectedSessionId, schemaBySession],
+  );
+  // P1-08: Filter across ALL tables first, then cap rendered items at 60.
+  const filteredActiveTables = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return activeTables.slice(0, 60);
+    return activeTables
+      .filter((t) => {
+        const full = t.schema ? `${t.schema}.${t.name}`.toLowerCase() : t.name.toLowerCase();
+        return full.includes(q);
+      })
+      .slice(0, 60);
+  }, [activeTables, search]);
+
+  const isDarkEffective =
+    theme === "dark" ||
+    (theme === "system" &&
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches);
+
   const hasUnpinnedTabs = tabs.some((t) => !t.pinned);
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 pt-[14vh] backdrop-blur-xs"
-      onClick={() => setOpen(false)}
-    >
-      <div
-        className="w-full max-w-xl overflow-hidden rounded-xl border border-border bg-surface shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
+    <Dialog.Root open={open} onOpenChange={setOpen}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs" />
+        <Dialog.Content
+          aria-describedby={undefined}
+          className="fixed left-1/2 top-[14vh] z-50 w-full max-w-xl -translate-x-1/2 overflow-hidden rounded-xl border border-border bg-surface shadow-2xl focus:outline-none"
+        >
+          <Dialog.Title className="sr-only">Command Palette</Dialog.Title>
         <Command className="flex flex-col">
           <div className="flex items-center border-b border-border px-3">
             <Search className="mr-2 h-4 w-4 text-muted" />
             <Command.Input
               autoFocus
+              value={search}
+              onValueChange={setSearch}
               placeholder="Jump to table, switch connection, or run command..."
               className="h-10 w-full bg-transparent text-sm text-foreground placeholder:text-muted focus:outline-none"
             />
@@ -309,12 +335,12 @@ export function CommandPalette() {
 
               <Command.Item
                 onSelect={() => {
-                  setTheme(theme === "dark" ? "light" : "dark");
+                  setTheme(isDarkEffective ? "light" : "dark");
                   setOpen(false);
                 }}
                 className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
               >
-                {theme === "dark" ? (
+                {isDarkEffective ? (
                   <Sun className="h-3.5 w-3.5 text-muted" />
                 ) : (
                   <Moon className="h-3.5 w-3.5 text-muted" />
@@ -453,12 +479,12 @@ export function CommandPalette() {
               </Command.Item>
             </Command.Group>
 
-            {activeSession && activeTables.length > 0 && (
+            {activeSession && filteredActiveTables.length > 0 && (
               <Command.Group
-                heading="Tables"
+                heading={`Tables (${activeTables.length})`}
                 className="mt-1 px-2 py-1 text-[11px] font-semibold text-muted"
               >
-                {activeTables.slice(0, 60).map((t) => (
+                {filteredActiveTables.map((t) => (
                   <Command.Item
                     key={`${t.schema ?? ""}.${t.name}`}
                     value={`${t.schema ?? ""} ${t.name}`}
@@ -520,7 +546,20 @@ export function CommandPalette() {
                         if (existing) {
                           selectSession(existing.sessionId);
                         } else {
-                          await connect(conn.id);
+                          try {
+                            const session = await connect(conn.id);
+                            if (session.engine !== "redis") {
+                              void loadSessionMetadata(session.sessionId);
+                            }
+                            void restoreDrafts(session.sessionId, conn.id);
+                            pushToast({ kind: "success", title: `Connected to ${conn.name}` });
+                          } catch (err) {
+                            pushToast({
+                              kind: "error",
+                              title: `Failed to connect to ${conn.name}`,
+                              detail: errorText(err),
+                            });
+                          }
                         }
                       }}
                       className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-foreground aria-selected:bg-surface-muted"
@@ -539,7 +578,8 @@ export function CommandPalette() {
             )}
           </Command.List>
         </Command>
-      </div>
-    </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

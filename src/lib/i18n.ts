@@ -1,3 +1,4 @@
+import { useCallback } from "react";
 import { useUiStore } from "../stores/useUiStore";
 
 export type UiLanguage = "en" | "vi";
@@ -34,6 +35,10 @@ const DICTIONARY: Record<UiLanguage, Record<string, string>> = {
     "settings.timeout": "Timeout Guard",
     "settings.done": "Done",
     "tree.filterPlaceholder": "Filter connections, schemas, tables...",
+    "tree.tables": "Tables",
+    "tree.views": "Views",
+    "tree.triggers": "Triggers",
+    "tree.routines": "Functions & Procedures",
     "query.runCurrent": "Run Current",
     "query.runAll": "Run All",
     "query.explain": "Explain",
@@ -44,6 +49,7 @@ const DICTIONARY: Record<UiLanguage, Record<string, string>> = {
     "query.save": "Save",
     "table.data": "Data",
     "table.structure": "Structure",
+    "table.partitions": "Partitions",
     "table.refresh": "Refresh",
     "table.addRow": "Add Row",
     "table.columns": "Columns",
@@ -88,6 +94,10 @@ const DICTIONARY: Record<UiLanguage, Record<string, string>> = {
     "settings.timeout": "Giới hạn Timeout",
     "settings.done": "Xong",
     "tree.filterPlaceholder": "Lọc kết nối, schema, bảng...",
+    "tree.tables": "Bảng (Tables)",
+    "tree.views": "Khung nhìn (Views)",
+    "tree.triggers": "Triggers",
+    "tree.routines": "Hàm & Thủ tục",
     "query.runCurrent": "Chạy lệnh hiện tại",
     "query.runAll": "Chạy tất cả",
     "query.explain": "Phân tích",
@@ -98,6 +108,7 @@ const DICTIONARY: Record<UiLanguage, Record<string, string>> = {
     "query.save": "Lưu",
     "table.data": "Dữ liệu",
     "table.structure": "Cấu trúc",
+    "table.partitions": "Phân vùng (Partitions)",
     "table.refresh": "Làm mới",
     "table.addRow": "Thêm dòng",
     "table.columns": "Cột",
@@ -118,5 +129,8 @@ export function translate(lang: UiLanguage, key: string, fallback?: string): str
 
 export function useT() {
   const language = useUiStore((s) => s.language);
-  return (key: string, fallback?: string) => translate(language, key, fallback);
+  return useCallback(
+    (key: string, fallback?: string) => translate(language, key, fallback),
+    [language],
+  );
 }

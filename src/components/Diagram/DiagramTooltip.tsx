@@ -214,16 +214,16 @@ export function DiagramTooltip({ containerRef, disabled }: DiagramTooltipProps) 
             {data.badges.map((b) => (
               <span
                 key={b}
-                className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${BADGE_CLASS[b] ?? "bg-surface-muted text-muted"}`}
+                className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${BADGE_CLASS[b] ?? "bg-surface-muted text-muted"}`}
               >
                 {BADGE_LABEL[b] ?? b}
               </span>
             ))}
-            <span className="font-mono text-[12.5px] font-semibold break-all">{data.name}</span>
+            <span className="text-[12.5px] font-semibold break-all">{data.name}</span>
           </div>
 
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
-            <span className="font-mono text-muted">{data.type}</span>
+            <span className="text-muted">{data.type}</span>
             <span className={data.notNull ? "font-medium text-danger" : "text-muted"}>
               {data.notNull ? "NOT NULL" : "Nullable"}
             </span>
@@ -231,13 +231,13 @@ export function DiagramTooltip({ containerRef, disabled }: DiagramTooltipProps) 
           </div>
 
           {data.defaultValue && (
-            <div className="mt-1 font-mono text-[11px] break-all text-muted">
+            <div className="mt-1 text-[11px] break-all text-muted">
               Default: <span className="text-foreground">{data.defaultValue}</span>
             </div>
           )}
 
           {data.fkTargets && data.fkTargets.length > 0 && (
-            <div className="mt-1.5 space-y-0.5 border-t border-border pt-1.5 font-mono text-[11px]">
+            <div className="mt-1.5 space-y-0.5 border-t border-border pt-1.5 text-[11px]">
               {data.fkTargets.map((target, idx) => (
                 <div key={idx} className="break-all text-primary">
                   → {target}
@@ -257,7 +257,7 @@ export function DiagramTooltip({ containerRef, disabled }: DiagramTooltipProps) 
       {data.kind === "table" && (
         <>
           <div className="flex items-center gap-2">
-            <span className="font-mono text-[12.5px] font-semibold break-all">{data.name}</span>
+            <span className="text-[12.5px] font-semibold break-all">{data.name}</span>
             {data.tableKind && (
               <span className="rounded bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium uppercase text-muted">
                 {data.tableKind}
@@ -287,12 +287,12 @@ export function DiagramTooltip({ containerRef, disabled }: DiagramTooltipProps) 
       {data.kind === "relation" && (
         <>
           <div className="flex items-center justify-between gap-3">
-            <span className="font-mono text-[11.5px] font-semibold break-all">{data.name}</span>
-            <span className="shrink-0 rounded bg-primary/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-primary">
+            <span className="text-[11.5px] font-semibold break-all">{data.name}</span>
+            <span className="shrink-0 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-bold text-primary">
               {data.cardinality}
             </span>
           </div>
-          <div className="mt-1 font-mono text-[11px] break-all text-muted">
+          <div className="mt-1 text-[11px] break-all text-muted">
             <span className="text-foreground">{data.from}</span> →{" "}
             <span className="text-foreground">{data.to}</span>
           </div>

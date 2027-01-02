@@ -3,11 +3,91 @@ use plc_db_core::{DbError, ErrorPayload};
 use plc_db_storage::SecretVault;
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::State;
+use url::Url;
 
 const AI_API_KEY_VAULT_KEY: &str = "ai_assistant:api_key";
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower == "localhost" {
+        return true;
+    }
+    lower.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_blocked_ssrf_host(host: &str) -> bool {
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "instance-data"
+    ) {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => {
+                let oct = v4.octets();
+                // Unspecified 0.0.0.0/8, cloud metadata / link-local 169.254.0.0/16
+                if v4.is_unspecified() || v4.is_link_local() || oct[0] == 0 {
+                    return true;
+                }
+            }
+            IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                // Unspecified ::, link-local fe80::/10
+                if v6.is_unspecified() || (seg0 & 0xffc0) == 0xfe80 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Validates AI provider endpoint against SSRF and plaintext secret exfiltration (P0-04).
+fn validate_ai_endpoint(provider: &str, endpoint: &str) -> Result<(Url, bool), DbError> {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| DbError::InvalidConfig(format!("Invalid AI endpoint URL: {e}")))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(DbError::InvalidConfig(
+            "AI endpoint must use http:// or https://".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| DbError::InvalidConfig("AI endpoint is missing a hostname".into()))?;
+    if is_blocked_ssrf_host(host) {
+        return Err(DbError::InvalidConfig(format!(
+            "AI endpoint host '{host}' is blocked for security reasons."
+        )));
+    }
+    let loopback = is_loopback_host(host);
+    if scheme == "http" && !loopback {
+        return Err(DbError::InvalidConfig(
+            "Non-local AI endpoints must use https:// to protect credentials in transit.".into(),
+        ));
+    }
+
+    // Only forward the stored OS Keychain key to hosts allowed for the selected provider.
+    let provider_lower = provider.to_ascii_lowercase();
+    let host_lower = host.to_ascii_lowercase();
+    let allow_stored_key = match provider_lower.as_str() {
+        "ollama" => false,
+        "openai" => host_lower == "api.openai.com" || host_lower.ends_with(".openai.azure.com"),
+        "anthropic" => host_lower == "api.anthropic.com",
+        "gemini" => host_lower == "generativelanguage.googleapis.com",
+        // Custom OpenAI-compatible endpoints (must already be https or loopback)
+        _ => true,
+    };
+
+    Ok((parsed, allow_stored_key))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -83,14 +163,11 @@ pub async fn ai_chat_completion(
     let vault = Arc::clone(&state.vault);
     blocking(move || {
         let endpoint = request.endpoint.trim().trim_end_matches('/');
-        if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
-            return Err(DbError::InvalidConfig(
-                "AI endpoint must start with http:// or https://".into(),
-            ));
-        }
+        let (_, allow_stored_key) = validate_ai_endpoint(&request.provider, endpoint)?;
 
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(90)))
+            .max_redirects(0)
             .http_status_as_error(false)
             .build()
             .new_agent();
@@ -115,7 +192,7 @@ pub async fn ai_chat_completion(
             } else {
                 Some(t)
             }
-        } else if !is_ollama {
+        } else if allow_stored_key {
             vault.get_secret(AI_API_KEY_VAULT_KEY).ok().flatten()
         } else {
             None
@@ -191,4 +268,30 @@ pub async fn ai_chat_completion(
     })
     .await
     .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_endpoint_validation_blocks_ssrf_and_plaintext_remote_http() {
+        assert!(validate_ai_endpoint("openai", "http://169.254.169.254/latest").is_err());
+        assert!(validate_ai_endpoint("custom", "https://169.254.169.254/latest").is_err());
+        assert!(validate_ai_endpoint("custom", "http://evil.example.com/v1").is_err());
+        assert!(validate_ai_endpoint("custom", "https://metadata.google.internal").is_err());
+
+        let (_, allow_key) = validate_ai_endpoint("openai", "https://evil.example.com/v1").unwrap();
+        assert!(
+            !allow_key,
+            "must not forward OpenAI keychain key to unrelated host"
+        );
+
+        let (_, allow_openai) =
+            validate_ai_endpoint("openai", "https://api.openai.com/v1").unwrap();
+        assert!(allow_openai);
+
+        let (_, allow_ollama) = validate_ai_endpoint("ollama", "http://127.0.0.1:11434").unwrap();
+        assert!(!allow_ollama);
+    }
 }

@@ -80,7 +80,7 @@ export function SqlPreviewModal({
         </div>
       )}
 
-      <pre className="max-h-96 overflow-auto rounded border border-border bg-input p-3 font-mono text-xs leading-relaxed text-foreground">
+      <pre className="max-h-96 overflow-auto rounded border border-border bg-input p-3 text-xs leading-relaxed text-foreground">
         {sql || "-- No SQL statements generated"}
       </pre>
 
